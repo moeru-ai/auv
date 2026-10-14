@@ -50,10 +50,27 @@ pub(crate) struct InputSession {
   /// Cumulative high-resolution units, used to emit legacy notches when the
   /// running total crosses a notch boundary.
   hi_res_total: (i64, i64),
+  /// `None` reloads output geometry and keymap from Wayland for every action.
+  layout_cache: Option<LayoutCache>,
+}
+
+/// Output geometry and XKB keymap reused for the lifetime of one session.
+///
+/// NOTICE(uinput-layout-cache): opt-in through
+/// `LinuxDriver::with_uinput_layout_cache`. Without it, each move or click
+/// lists Wayland outputs and each modifier click or keyboard action reads the
+/// keymap again (one Wayland connection and roundtrip each). The cache does not
+/// observe output hotplug, resolution changes, or layout switches: those take
+/// effect only in a new input session. Default-on needs an owner decision plus
+/// `wl_output` and `wl_keyboard.keymap` change tracking.
+#[derive(Debug, Default)]
+struct LayoutCache {
+  output: Option<Rect>,
+  keymap: Option<Keymap>,
 }
 
 impl InputSession {
-  pub fn open(pacing: InputPacing) -> DriverResult<Self> {
+  pub fn open(pacing: InputPacing, cache_layout: bool) -> DriverResult<Self> {
     let keymap = Keymap::load()?;
     let keys: AttributeSet<KeyCode> = keymap.keys().chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
     let axes: AttributeSet<RelativeAxisCode> = [
@@ -84,7 +101,39 @@ impl InputSession {
       keys,
       wheel_remainder: (0.0, 0.0),
       hi_res_total: (0, 0),
+      layout_cache: cache_layout.then_some(LayoutCache {
+        output: None,
+        keymap: Some(keymap),
+      }),
     })
+  }
+
+  /// The compositor keymap, from the session cache when enabled.
+  pub fn keymap(&mut self) -> DriverResult<Keymap> {
+    let Some(cache) = &mut self.layout_cache else {
+      return Keymap::load();
+    };
+    if cache.keymap.is_none() {
+      cache.keymap = Some(Keymap::load()?);
+    }
+    Ok(cache.keymap.clone().expect("keymap was cached above"))
+  }
+
+  fn output_frame(&mut self) -> DriverResult<Rect> {
+    if let Some(frame) = self.layout_cache.as_ref().and_then(|cache| cache.output) {
+      return Ok(frame);
+    }
+    let displays = list_displays()?.displays;
+    // TODO: per-output absolute-device mapping differs across compositors.
+    // Multi-output delivery awaits an explicit mapping contract and live tests.
+    if displays.len() != 1 {
+      return Err(invalid_input("uinput absolute pointer currently requires one Wayland output"));
+    }
+    let frame = displays[0].frame;
+    if let Some(cache) = &mut self.layout_cache {
+      cache.output = Some(frame);
+    }
+    Ok(frame)
   }
 
   pub fn button(&mut self, button: auv_driver_common::MouseButton, down: bool) -> DriverResult<()> {
@@ -97,13 +146,7 @@ impl InputSession {
   }
 
   pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
-    let displays = list_displays()?.displays;
-    // TODO: per-output absolute-device mapping differs across compositors.
-    // Multi-output delivery awaits an explicit mapping contract and live tests.
-    if displays.len() != 1 {
-      return Err(invalid_input("uinput absolute pointer currently requires one Wayland output"));
-    }
-    let events = motion_events(point, displays[0].frame)?;
+    let events = motion_events(point, self.output_frame()?)?;
     self.device.emit(&events).map_err(|error| backend(format!("move uinput pointer: {error}")))
   }
 
@@ -114,7 +157,7 @@ impl InputSession {
     let modifiers = if modifiers.is_empty() {
       Vec::new()
     } else {
-      let layout = Keymap::load()?;
+      let layout = self.keymap()?;
       self.validate_keys(&layout, modifiers)?;
       modifiers.iter().map(|symbol| layout.stroke(*symbol).map(|stroke| stroke.key)).collect::<DriverResult<Vec<_>>>()?
     };

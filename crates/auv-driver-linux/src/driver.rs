@@ -18,6 +18,7 @@ pub enum InputBackend {
 pub struct LinuxDriver {
   input_backend: InputBackend,
   input_pacing: InputPacing,
+  uinput_layout_cache: bool,
   portal_state_root: Option<PathBuf>,
   #[cfg(target_os = "linux")]
   portal_app_id: Option<ashpd::AppID>,
@@ -40,6 +41,14 @@ impl LinuxDriver {
   /// opened sessions. The default keeps every backend wait unchanged.
   pub fn with_input_pacing(mut self, pacing: InputPacing) -> Self {
     self.input_pacing = pacing;
+    self
+  }
+
+  /// Reuses the uinput output geometry and keymap within one input session
+  /// instead of reading them from Wayland for every action. Off by default:
+  /// the cache misses output and layout changes until a new session opens.
+  pub fn with_uinput_layout_cache(mut self, enabled: bool) -> Self {
+    self.uinput_layout_cache = enabled;
     self
   }
 
@@ -82,6 +91,7 @@ pub(crate) struct LinuxDriverSessionState {
   pub(crate) input_session: Option<Arc<Mutex<crate::input::InputSession>>>,
   pub(crate) input_backend: InputBackend,
   pub(crate) input_pacing: InputPacing,
+  pub(crate) uinput_layout_cache: bool,
   pub(crate) screencast_session: Option<ScreenCastSession>,
   pub(crate) restore_tokens: Option<RestoreTokenStore>,
   #[cfg(target_os = "linux")]
@@ -108,6 +118,7 @@ impl Driver for LinuxDriver {
       state: Arc::new(Mutex::new(LinuxDriverSessionState {
         input_backend: self.input_backend,
         input_pacing: self.input_pacing,
+        uinput_layout_cache: self.uinput_layout_cache,
         restore_tokens: self.portal_state_root.clone().map(RestoreTokenStore::new),
         portal_app_id: self.portal_app_id.clone(),
         ..Default::default()

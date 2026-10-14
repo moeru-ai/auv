@@ -26,7 +26,7 @@ pub(crate) enum InputSession {
 }
 
 impl InputSession {
-  fn held_keys(&self, symbols: &[i32]) -> DriverResult<Vec<HeldKey>> {
+  fn held_keys(&mut self, symbols: &[i32]) -> DriverResult<Vec<HeldKey>> {
     match self {
       Self::Portal(session) => {
         #[cfg(target_os = "linux")]
@@ -41,7 +41,7 @@ impl InputSession {
       }
       #[cfg(target_os = "linux")]
       Self::Uinput(session) => {
-        let layout = crate::native::keymap::Keymap::load()?;
+        let layout = session.keymap()?;
         session.validate_keys(&layout, symbols)?;
         Ok(layout.held_keys(symbols)?.into_iter().map(HeldKey::Key).collect())
       }
@@ -60,7 +60,7 @@ impl InputSession {
     }
   }
 
-  pub(crate) fn keyboard_layout(&self) -> DriverResult<KeyboardLayout> {
+  pub(crate) fn keyboard_layout(&mut self) -> DriverResult<KeyboardLayout> {
     match self {
       Self::Portal(session) => {
         #[cfg(target_os = "linux")]
@@ -73,7 +73,7 @@ impl InputSession {
         result
       }
       #[cfg(target_os = "linux")]
-      Self::Uinput(_) => crate::native::keymap::Keymap::load().map(KeyboardLayout::Keymap),
+      Self::Uinput(session) => session.keymap().map(KeyboardLayout::Keymap),
     }
   }
 
@@ -353,7 +353,9 @@ fn input_session(state: &Arc<Mutex<LinuxDriverSessionState>>) -> DriverResult<Ar
         InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref(), state.input_pacing)?)
       }
       #[cfg(target_os = "linux")]
-      InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open(state.input_pacing)?),
+      InputBackend::Uinput => {
+        InputSession::Uinput(crate::native::uinput::InputSession::open(state.input_pacing, state.uinput_layout_cache)?)
+      }
       #[cfg(not(target_os = "linux"))]
       InputBackend::Uinput => return Err(DriverError::unsupported("Linux uinput")),
     };

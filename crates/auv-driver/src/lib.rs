@@ -53,6 +53,13 @@ impl LocalDriver {
     self
   }
 
+  /// Reuses uinput output geometry and keymap within one Linux input session.
+  #[cfg(target_os = "linux")]
+  pub fn with_linux_uinput_layout_cache(mut self, enabled: bool) -> Self {
+    self.inner = self.inner.with_uinput_layout_cache(enabled);
+    self
+  }
+
   #[cfg(target_os = "linux")]
   pub fn with_linux_portal_app_id(mut self, app_id: String) -> DriverResult<Self> {
     self.inner = self.inner.with_portal_app_id(app_id)?;
