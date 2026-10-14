@@ -1390,6 +1390,7 @@ fn macos_input_waits_keep_their_default_values() {
   assert_eq!(pacing.resolve(InputPacingField::PrimerSettle, COMPATIBLE_CLICK_PRIMER_SETTLE), Duration::from_millis(100));
   assert_eq!(pacing.resolve(InputPacingField::KeyStepGap, FOREGROUND_KEY_STEP_GAP), Duration::from_millis(50));
   assert_eq!(pacing.resolve(InputPacingField::KeyStepGap, WINDOW_DELETE_STEP_GAP), Duration::from_millis(100));
+  assert_eq!(pacing.resolve(InputPacingField::PasteHold, PASTE_READ_HOLD), Duration::from_millis(150));
 
   let session = MacosDriverSession {
     pacing: InputPacing::minimal(),

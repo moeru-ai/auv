@@ -43,6 +43,11 @@ pub struct InputPacing {
   /// paste, submit). macOS foreground: 50 ms; macOS window-targeted: 100 ms
   /// after the delete step.
   pub key_step_gap: Option<Duration>,
+  /// Time pasted text stays on the clipboard after the paste shortcut, before
+  /// the user's clipboard is restored. macOS: 150 ms. Windows: 500 ms when a
+  /// process other than the foreground application read the text first.
+  /// Zero can restore the clipboard before the target reads the pasted text.
+  pub paste_hold: Option<Duration>,
 }
 
 /// One named pacing field, used for environment overrides and reports.
@@ -55,10 +60,11 @@ pub enum InputPacingField {
   PrimerSettle,
   ActivationSettle,
   KeyStepGap,
+  PasteHold,
 }
 
 impl InputPacingField {
-  pub const ALL: [Self; 7] = [
+  pub const ALL: [Self; 8] = [
     Self::DeviceReady,
     Self::PointerSettle,
     Self::ModifierSettle,
@@ -66,6 +72,7 @@ impl InputPacingField {
     Self::PrimerSettle,
     Self::ActivationSettle,
     Self::KeyStepGap,
+    Self::PasteHold,
   ];
 
   /// Environment variable that overrides this field in milliseconds.
@@ -78,6 +85,7 @@ impl InputPacingField {
       Self::PrimerSettle => "AUV_INPUT_PACING_PRIMER_SETTLE_MS",
       Self::ActivationSettle => "AUV_INPUT_PACING_ACTIVATION_SETTLE_MS",
       Self::KeyStepGap => "AUV_INPUT_PACING_KEY_STEP_GAP_MS",
+      Self::PasteHold => "AUV_INPUT_PACING_PASTE_HOLD_MS",
     }
   }
 }
@@ -106,6 +114,7 @@ impl InputPacing {
       InputPacingField::PrimerSettle => self.primer_settle,
       InputPacingField::ActivationSettle => self.activation_settle,
       InputPacingField::KeyStepGap => self.key_step_gap,
+      InputPacingField::PasteHold => self.paste_hold,
     }
   }
 
@@ -118,6 +127,7 @@ impl InputPacing {
       InputPacingField::PrimerSettle => &mut self.primer_settle,
       InputPacingField::ActivationSettle => &mut self.activation_settle,
       InputPacingField::KeyStepGap => &mut self.key_step_gap,
+      InputPacingField::PasteHold => &mut self.paste_hold,
     };
     *slot = Some(value);
   }

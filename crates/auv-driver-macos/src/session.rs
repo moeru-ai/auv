@@ -57,6 +57,12 @@ const COMPATIBLE_CLICK_PRIMER_SETTLE: Duration = Duration::from_millis(100);
 // `InputPacing::key_step_gap` overrides both.
 const FOREGROUND_KEY_STEP_GAP: Duration = Duration::from_millis(50);
 const WINDOW_DELETE_STEP_GAP: Duration = Duration::from_millis(100);
+// NOTICE(macos-paste-read-hold): the target reads the pasteboard
+// asynchronously after Cmd+V, and the user's snapshot is restored right after.
+// This hold gives the target time to read the pasted text first.
+// `InputPacing::paste_hold` overrides it; zero can restore the user's
+// clipboard before the target reads.
+const PASTE_READ_HOLD: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug)]
 pub struct WindowApi<'a> {
@@ -2956,12 +2962,8 @@ fn paste_text_impl(options: PasteTextOptions, target: Option<(i64, i64)>, pacing
     // Built-in clipboard shortcuts already have known virtual keys; use the
     // same combination event builder without reparsing shortcut strings.
     crate::native::input::press_keys(target, vec![55, 9]).map_err(backend)?;
-    // NOTICE(macos-paste-read-hold): the target reads the pasteboard
-    // asynchronously after Cmd+V; the snapshot is restored after this
-    // closure. This hold protects clipboard contents, not input delivery, so
-    // `InputPacing` does not override it. Windows has a related
-    // `PASTE_UNATTRIBUTED_HOLD`.
-    thread::sleep(Duration::from_millis(150));
+    // See `PASTE_READ_HOLD`.
+    sleep_if_nonzero(pacing.resolve(InputPacingField::PasteHold, PASTE_READ_HOLD));
     if let Some(key_code) = submit_key_code {
       sleep_if_nonzero(key_step_gap);
       crate::native::input::press_keys(target, vec![key_code]).map_err(backend)?;

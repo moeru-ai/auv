@@ -33,15 +33,11 @@ impl LocalDriver {
   /// Overrides fixed waits inside input backends for newly opened sessions.
   /// `InputPacing::default()` keeps every backend wait unchanged.
   pub fn with_input_pacing(mut self, pacing: InputPacing) -> Self {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
       self.inner = self.inner.with_input_pacing(pacing);
     }
-    // NOTICE(windows-input-pacing): Windows SendInput and background input
-    // insert no fixed waits between injected events; only caller-supplied
-    // click intervals and settles remain. Pacing therefore has no Windows
-    // consumer. Wire it through when a Windows path gains a fixed wait.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = pacing;
     self
   }

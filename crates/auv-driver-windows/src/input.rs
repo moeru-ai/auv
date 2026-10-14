@@ -321,7 +321,7 @@ impl InputApi<'_> {
           type_text(&text, options).map_err(|cause| keyboard_failure(cause, index, completed.clone(), 0))?
         }
         KeyboardInput::PasteText { options, .. } => {
-          paste_text(options).map_err(|cause| keyboard_failure(cause, index, completed.clone(), 0))?
+          paste_text(options, &self.session.pacing).map_err(|cause| keyboard_failure(cause, index, completed.clone(), 0))?
         }
       };
 
@@ -379,6 +379,7 @@ const PASTE_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long pasted text stays on the clipboard after a process other than the foreground one
 /// asked for it first. After that first request Windows serves the text without asking again, so
 /// the foreground application's own read is no longer seen and a fixed hold stands in for it.
+/// `InputPacing::paste_hold` overrides it.
 const PASTE_UNATTRIBUTED_HOLD: Duration = Duration::from_millis(500);
 
 /// One paste at a time: each takes the clipboard from the user and gives it back.
@@ -416,7 +417,8 @@ fn paste_read(read: Option<ClipboardRead>, sent: Instant, foreground: Option<u32
 /// The text is lent by delayed rendering ([`crate::clipboard::lend_text`]), so the application's
 /// request for it is observed. That request is consumption of the clipboard, not proof that the
 /// text landed, so the result stays unverified.
-pub fn paste_text(options: PasteTextOptions) -> DriverResult<InputActionResult> {
+pub fn paste_text(options: PasteTextOptions, pacing: &auv_driver_common::InputPacing) -> DriverResult<InputActionResult> {
+  let unattributed_hold = pacing.resolve(auv_driver_common::InputPacingField::PasteHold, PASTE_UNATTRIBUTED_HOLD);
   let submit_key = text_submit_virtual_key(options.submit)?;
   let _paste = PASTE.lock().unwrap_or_else(PoisonError::into_inner);
   let snapshot = crate::clipboard::snapshot_rich()?;
@@ -438,7 +440,7 @@ pub fn paste_text(options: PasteTextOptions) -> DriverResult<InputActionResult> 
     paste()?;
     let read = paste_read(loan.wait_for_read(PASTE_READ_TIMEOUT), sent, foreground);
     if matches!(read, PasteRead::Other { .. }) {
-      std::thread::sleep(PASTE_UNATTRIBUTED_HOLD);
+      sleep_if_nonzero(unattributed_hold);
     }
     Ok((loan, read))
   })();
@@ -461,7 +463,7 @@ pub fn paste_text(options: PasteTextOptions) -> DriverResult<InputActionResult> 
       format!(
         "{reader} read the pasted text first, {} ms after Ctrl+V; the clipboard was restored {} ms later",
         after.as_millis(),
-        PASTE_UNATTRIBUTED_HOLD.as_millis()
+        unattributed_hold.as_millis()
       )
     }
     PasteRead::Unread => {

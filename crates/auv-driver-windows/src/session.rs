@@ -61,7 +61,7 @@ pub struct VisionApi<'a> {
 /// accessibility-targeted input path.
 #[derive(Clone, Copy, Debug)]
 pub struct InputApi<'a> {
-  _session: &'a WindowsDriverSession,
+  pub(crate) session: &'a WindowsDriverSession,
 }
 
 /// Text and rich clipboard snapshot/restore/set capabilities.
@@ -118,7 +118,7 @@ impl WindowsDriverSession {
   }
 
   pub fn input(&self) -> InputApi<'_> {
-    InputApi { _session: self }
+    InputApi { session: self }
   }
 
   pub fn clipboard(&self) -> ClipboardApi<'_> {
@@ -631,7 +631,7 @@ impl InputApi<'_> {
   /// Pastes text into the foreground control through the clipboard, then restores the clipboard
   /// once the foreground application has read the text.
   pub fn paste_text(&self, options: PasteTextOptions) -> DriverResult<InputActionResult> {
-    paste_text(options)
+    paste_text(options, &self.session.pacing)
   }
 
   /// Issues the system copy shortcut (Ctrl+C) against the foreground target.
