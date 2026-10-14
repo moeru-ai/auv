@@ -15,6 +15,7 @@ use auv_driver_common::input::{
   PressKeysOptions, Scroll, ScrollDeliveryCandidate, ScrollOptions, TextSubmit, TypeTextOptions, WaitOptions, WindowClickStrategy,
   WindowInput,
 };
+use auv_driver_common::input_pacing::{InputPacing, InputPacingField};
 use auv_driver_common::permission::{PermissionProbe, PermissionStatus};
 use auv_driver_common::selector::{AppSelector, TextMatcher, WindowSelector};
 use auv_driver_common::vision::{OcrMatch, OcrMatches, RecognizedText, TextRecognition, TextRecognitionOptions};
@@ -35,6 +36,27 @@ use crate::types::{WindowRef as NativeWindowRef, WindowSelection};
 
 #[cfg(feature = "overlay")]
 use auv_driver_overlay::{Overlay, ShowOptions};
+
+// Activation settle before a foreground window click or drag through the
+// global HID route. `InputPacing::activation_settle` overrides it.
+const FOREGROUND_ACTIVATION_SETTLE: Duration = Duration::from_millis(50);
+// NOTICE(macos-click-pointer-settle): see `Pointer.swift` `click_point`: some
+// canvas-backed controls ignore a press posted immediately after a cursor warp.
+// The Chromium-compatible window click uses the same wait after its move event.
+// `InputPacing::pointer_settle` overrides it.
+const CLICK_POINTER_SETTLE: Duration = Duration::from_millis(15);
+// Down-to-up gap of the Chromium-compatible primer and target click pairs.
+// `InputPacing::button_hold` overrides it.
+const COMPATIBLE_CLICK_BUTTON_HOLD: Duration = Duration::from_millis(1);
+// Wait after the Chromium-compatible off-screen primer click, before the
+// target click (see `Pointer.swift` `runCompatibilityWindowClick`).
+// `InputPacing::primer_settle` overrides it.
+const COMPATIBLE_CLICK_PRIMER_SETTLE: Duration = Duration::from_millis(100);
+// Gaps between select-all, delete, type, paste, and submit key steps of one
+// text edit. The window-targeted path waits longer after delete.
+// `InputPacing::key_step_gap` overrides both.
+const FOREGROUND_KEY_STEP_GAP: Duration = Duration::from_millis(50);
+const WINDOW_DELETE_STEP_GAP: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 pub struct WindowApi<'a> {
@@ -78,6 +100,10 @@ pub struct OverlayApi<'a> {
 }
 
 impl MacosDriverSession {
+  fn activation_settle(&self) -> Duration {
+    self.pacing.resolve(InputPacingField::ActivationSettle, FOREGROUND_ACTIVATION_SETTLE)
+  }
+
   // Session APIs are grouped by automation target, not by native backend
   // mechanism. Window operations are relative to an application window;
   // input remains a lower-level escape hatch for raw pointer, keyboard, and
@@ -576,7 +602,7 @@ impl WindowApi<'_> {
       // it before forwarding input to its guest. ForegroundPreferred must use
       // the global HID route first; remove this note only if the native route
       // gains consumption evidence rather than dispatch-only success.
-      let lease = self.prepare_for_input(window, foreground_prepare_options(Duration::from_millis(50)))?;
+      let lease = self.prepare_for_input(window, foreground_prepare_options(self.session.activation_settle()))?;
       let action_result = self.session.input().click_at(screen_point.point(), options.button, options.click, options.modifiers);
       let restore_result = self.restore_input(lease);
       action_result?;
@@ -618,6 +644,11 @@ impl WindowApi<'_> {
       click_interval_ms,
       window_strategy_code,
       options.modifiers,
+      crate::native::input::CompatibleClickPacing {
+        pointer_settle: self.session.pacing.resolve(InputPacingField::PointerSettle, CLICK_POINTER_SETTLE),
+        button_hold: self.session.pacing.resolve(InputPacingField::ButtonHold, COMPATIBLE_CLICK_BUTTON_HOLD),
+        primer_settle: self.session.pacing.resolve(InputPacingField::PrimerSettle, COMPATIBLE_CLICK_PRIMER_SETTLE),
+      },
     )
     .map_err(backend)?;
     Ok(InputActionResult::single_success(InputDeliveryPath::WindowTargetedMouse))
@@ -750,7 +781,7 @@ impl WindowInput for WindowApi<'_> {
     }
     // Same preparation as a foreground window click: a PID-targeted gesture can
     // be ignored by an inactive application, so foreground uses the HID route.
-    let lease = self.prepare_for_input(window, foreground_prepare_options(Duration::from_millis(50)))?;
+    let lease = self.prepare_for_input(window, foreground_prepare_options(self.session.activation_settle()))?;
     movement.target = Some(InputTarget::Foreground);
     let drag_result = self.session.input().drag_mouse(movement, button);
     let restore_result = self.restore_input(lease);
@@ -973,7 +1004,7 @@ impl InputApi<'_> {
               }
             }
             KeyboardInput::TypeText { text, options } => match recipient {
-              Some((pid, number)) => match type_text_in_window(pid, number, text, *options) {
+              Some((pid, number)) => match type_text_in_window(pid, number, text, *options, &self.session.pacing) {
                 Ok(()) => InputActionResult::single_success(InputDeliveryPath::WindowTargetedKeyboard),
                 // Preserve opt-in clipboard fallback after text delivery failure,
                 // never after recipient preparation failure.
@@ -986,6 +1017,7 @@ impl InputApi<'_> {
                       settle: options.settle,
                     },
                     recipient,
+                    &self.session.pacing,
                   )?;
                   action.attempts.insert(0, InputAttempt::failure(InputDeliveryPath::WindowTargetedKeyboard, error.to_string()));
                   action
@@ -993,11 +1025,11 @@ impl InputApi<'_> {
                 Err(error) => return Err(error),
               },
               None => {
-                type_text_foreground(text, *options)?;
+                type_text_foreground(text, *options, &self.session.pacing)?;
                 foreground_system_events_result(DisturbanceLevel::None, DisturbanceLevel::Unknown, DisturbanceLevel::None)
               }
             },
-            KeyboardInput::PasteText { options, .. } => paste_text_impl(options.clone(), recipient)?,
+            KeyboardInput::PasteText { options, .. } => paste_text_impl(options.clone(), recipient, &self.session.pacing)?,
           };
           if let Some((pid, number)) = recipient {
             action.focus_disturbance = if foreground {
@@ -1065,7 +1097,6 @@ impl InputApi<'_> {
     modifiers: auv_driver_common::ClickModifiers,
   ) -> DriverResult<InputActionResult> {
     let _desktop = auv_driver_common::mouse_input::reserve_desktop_input()?;
-    let _ = self.session;
     let (count, interval) = click_parts(&click)?;
     crate::native::pointer::click_point(
       point.x,
@@ -1078,6 +1109,7 @@ impl InputApi<'_> {
       count,
       interval,
       modifiers,
+      self.session.pacing.resolve(InputPacingField::PointerSettle, CLICK_POINTER_SETTLE),
     )
     .map_err(backend)?;
     Ok(foreground_system_events_result(DisturbanceLevel::Temporary, DisturbanceLevel::Unknown, DisturbanceLevel::None))
@@ -1114,12 +1146,11 @@ impl InputApi<'_> {
   }
 
   pub fn type_text(&self, text: &str, options: TypeTextOptions) -> DriverResult<InputActionResult> {
-    let _ = self.session;
     // TODO(foreground-input-target-lease): target-aware foreground typing is
     // deferred until an owner-approved slice connects active-control input to
     // window preparation/restoration leases; this API intentionally types into
     // the current foreground control.
-    type_text_foreground(text, options)?;
+    type_text_foreground(text, options, &self.session.pacing)?;
     Ok(foreground_system_events_result(DisturbanceLevel::None, DisturbanceLevel::Unknown, DisturbanceLevel::None))
   }
 
@@ -1134,8 +1165,7 @@ impl InputApi<'_> {
   }
 
   pub fn paste_text(&self, options: PasteTextOptions) -> DriverResult<InputActionResult> {
-    let _ = self.session;
-    paste_text_impl(options, None)
+    paste_text_impl(options, None, &self.session.pacing)
   }
 }
 
@@ -1594,12 +1624,12 @@ fn click_parts(click: &Click) -> DriverResult<(i64, u64)> {
   }
 }
 
-fn type_text_in_window(pid: i64, number: i64, text: &str, options: TypeTextOptions) -> DriverResult<()> {
+fn type_text_in_window(pid: i64, number: i64, text: &str, options: TypeTextOptions, pacing: &InputPacing) -> DriverResult<()> {
   let (submit_key_code, inter_char_delay_ms) = type_text_parts(options)?;
   if options.replace_existing {
     crate::native::input::hotkey_in_window(pid, number, 0, true, false, false, false).map_err(backend)?;
     crate::native::input::press_key_in_window(pid, number, 51).map_err(backend)?;
-    thread::sleep(Duration::from_millis(100));
+    sleep_if_nonzero(pacing.resolve(InputPacingField::KeyStepGap, WINDOW_DELETE_STEP_GAP));
   }
   crate::native::input::type_text_in_window(pid, number, text.to_string(), inter_char_delay_ms).map_err(backend)?;
   if let Some(key_code) = submit_key_code {
@@ -1611,21 +1641,22 @@ fn type_text_in_window(pid: i64, number: i64, text: &str, options: TypeTextOptio
   Ok(())
 }
 
-fn type_text_foreground(text: &str, options: TypeTextOptions) -> DriverResult<()> {
+fn type_text_foreground(text: &str, options: TypeTextOptions, pacing: &InputPacing) -> DriverResult<()> {
   if matches!(options.policy, InputPolicy::BackgroundOnly) {
     return Err(invalid_input("foreground type_text cannot use background_only input policy"));
   }
 
   let (submit_key_code, inter_char_delay_ms) = type_text_parts(options)?;
+  let key_step_gap = pacing.resolve(InputPacingField::KeyStepGap, FOREGROUND_KEY_STEP_GAP);
   if options.replace_existing {
     crate::native::input::hotkey_foreground(0, true, false, false, false).map_err(backend)?;
-    thread::sleep(Duration::from_millis(50));
+    sleep_if_nonzero(key_step_gap);
     crate::native::input::press_key_foreground(51).map_err(backend)?;
-    thread::sleep(Duration::from_millis(50));
+    sleep_if_nonzero(key_step_gap);
   }
   crate::native::input::type_text_foreground(text.to_string(), inter_char_delay_ms).map_err(backend)?;
   if let Some(key_code) = submit_key_code {
-    thread::sleep(Duration::from_millis(50));
+    sleep_if_nonzero(key_step_gap);
     crate::native::input::press_key_foreground(key_code).map_err(backend)?;
   }
   if !options.settle.is_zero() {
@@ -2266,6 +2297,12 @@ fn window_mutation_failure(attempts: Vec<WindowMutationAttempt>) -> DriverError 
   backend(format!("window mutation failed after {} attempt(s): {}", parts.len(), parts.join("; ")))
 }
 
+fn sleep_if_nonzero(duration: Duration) {
+  if !duration.is_zero() {
+    thread::sleep(duration);
+  }
+}
+
 fn foreground_prepare_options(settle: Duration) -> PrepareForInputOptions {
   PrepareForInputOptions {
     activation: ActivationPolicy::Foreground { settle },
@@ -2902,7 +2939,8 @@ fn not_found(target: impl std::fmt::Display) -> DriverError {
   }
 }
 
-fn paste_text_impl(options: PasteTextOptions, target: Option<(i64, i64)>) -> DriverResult<InputActionResult> {
+fn paste_text_impl(options: PasteTextOptions, target: Option<(i64, i64)>, pacing: &InputPacing) -> DriverResult<InputActionResult> {
+  let key_step_gap = pacing.resolve(InputPacingField::KeyStepGap, FOREGROUND_KEY_STEP_GAP);
   let _lock = acquire_clipboard_lock(Duration::from_millis(5_000))?;
   let snapshot = crate::native::clipboard::capture_clipboard_snapshot().map_err(backend)?;
   let result = (|| {
@@ -2911,16 +2949,21 @@ fn paste_text_impl(options: PasteTextOptions, target: Option<(i64, i64)>) -> Dri
 
     if options.replace_existing {
       crate::native::input::press_keys(target, vec![55, 0]).map_err(backend)?;
-      thread::sleep(Duration::from_millis(50));
+      sleep_if_nonzero(key_step_gap);
       crate::native::input::press_keys(target, vec![51]).map_err(backend)?;
-      thread::sleep(Duration::from_millis(50));
+      sleep_if_nonzero(key_step_gap);
     }
     // Built-in clipboard shortcuts already have known virtual keys; use the
     // same combination event builder without reparsing shortcut strings.
     crate::native::input::press_keys(target, vec![55, 9]).map_err(backend)?;
+    // NOTICE(macos-paste-read-hold): the target reads the pasteboard
+    // asynchronously after Cmd+V; the snapshot is restored after this
+    // closure. This hold protects clipboard contents, not input delivery, so
+    // `InputPacing` does not override it. Windows has a related
+    // `PASTE_UNATTRIBUTED_HOLD`.
     thread::sleep(Duration::from_millis(150));
     if let Some(key_code) = submit_key_code {
-      thread::sleep(Duration::from_millis(50));
+      sleep_if_nonzero(key_step_gap);
       crate::native::input::press_keys(target, vec![key_code]).map_err(backend)?;
     }
     if !options.settle.is_zero() {

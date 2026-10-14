@@ -465,7 +465,15 @@ pub(crate) mod ffi {
     fn window_ax_size(pid: i64, window_number: i64) -> NativeWindowAxSizeResponse;
     fn capture_display_without_self(display_id: u32) -> NativeImageCaptureResponse;
     fn find_visual_rows(request: NativeVisualRowsRequest) -> NativeVisualRowsResponse;
-    fn click_point(x: f64, y: f64, button_code: i32, click_count: i64, click_interval_ms: u64, modifier_flags: u64) -> NativeActionResponse;
+    fn click_point(
+      x: f64,
+      y: f64,
+      button_code: i32,
+      click_count: i64,
+      click_interval_ms: u64,
+      modifier_flags: u64,
+      pointer_settle_us: u64,
+    ) -> NativeActionResponse;
     fn window_pointer_event(
       pid: i64,
       window_number: i64,
@@ -490,6 +498,9 @@ pub(crate) mod ffi {
       click_interval_ms: u64,
       window_strategy_code: i32,
       modifier_flags: u64,
+      pointer_settle_us: u64,
+      button_hold_us: u64,
+      primer_settle_us: u64,
     ) -> NativeActionResponse;
     fn current_mouse_location() -> NativeMouseLocationResponse;
     fn teach_next_click(prompt: String, timeout_ms: u64) -> NativeTeachClickResponse;

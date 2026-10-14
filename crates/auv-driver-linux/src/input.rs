@@ -349,9 +349,11 @@ fn input_session(state: &Arc<Mutex<LinuxDriverSessionState>>) -> DriverResult<Ar
   if state.input_session.is_none() {
     let restore_tokens = state.restore_tokens.clone();
     let input = match state.input_backend {
-      InputBackend::Portal => InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref())?),
+      InputBackend::Portal => {
+        InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref(), state.input_pacing)?)
+      }
       #[cfg(target_os = "linux")]
-      InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open()?),
+      InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open(state.input_pacing)?),
       #[cfg(not(target_os = "linux"))]
       InputBackend::Uinput => return Err(DriverError::unsupported("Linux uinput")),
     };

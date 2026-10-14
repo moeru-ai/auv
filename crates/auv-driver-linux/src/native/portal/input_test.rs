@@ -109,3 +109,14 @@ fn click_modifiers_report_release_failure_after_successful_click() {
   );
   assert!(result.unwrap_err().to_string().contains("release failed"));
 }
+
+#[test]
+fn portal_click_waits_keep_their_default_values() {
+  // Default pacing must keep the measured portal waits.
+  let pacing = InputPacing::default();
+  assert_eq!(pacing.resolve(InputPacingField::PointerSettle, POINTER_SETTLE_DURATION), Duration::from_millis(20));
+  assert_eq!(pacing.resolve(InputPacingField::ButtonHold, CLICK_PRESS_DURATION), Duration::from_millis(34));
+  let pacing = InputPacing::minimal();
+  assert_eq!(pacing.resolve(InputPacingField::PointerSettle, POINTER_SETTLE_DURATION), Duration::ZERO);
+  assert_eq!(pacing.resolve(InputPacingField::ButtonHold, CLICK_PRESS_DURATION), Duration::ZERO);
+}

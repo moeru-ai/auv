@@ -13,7 +13,9 @@ pub const PORTAL_APP_ID: &str = "ai.moeru.auv";
 /// the user's durable AUV state directory, which the direct path and the
 /// first-party local Runner share; a library host may pass its own directory.
 pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
-  let driver = LocalDriver::new();
+  // `AUV_INPUT_PACING=minimal` zeroes backend input waits for latency
+  // measurement; see `auv_driver::InputPacing::from_env`.
+  let driver = LocalDriver::new().with_input_pacing(auv_driver::InputPacing::from_env()?);
   #[cfg(target_os = "linux")]
   {
     let backend = match std::env::var("AUV_LINUX_INPUT_BACKEND").as_deref() {

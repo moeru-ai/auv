@@ -140,7 +140,11 @@ pub mod portal {
   pub struct InputSession;
 
   impl InputSession {
-    pub fn open(_restore_tokens: Option<&RestoreTokenStore>, _app_id: Option<&String>) -> DriverResult<InputSession> {
+    pub fn open(
+      _restore_tokens: Option<&RestoreTokenStore>,
+      _app_id: Option<&String>,
+      _pacing: auv_driver_common::InputPacing,
+    ) -> DriverResult<InputSession> {
       Err(DriverError::unsupported("linux.portal.input"))
     }
 

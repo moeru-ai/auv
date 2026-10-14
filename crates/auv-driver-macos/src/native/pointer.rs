@@ -17,8 +17,24 @@ pub struct TaughtClick {
 }
 
 #[cfg(target_os = "macos")]
-pub fn click_point(x: f64, y: f64, button_code: i32, click_count: i64, click_interval_ms: u64, modifiers: ClickModifiers) -> AuvResult<()> {
-  action_result("click_point", native_click_point(x, y, button_code, click_count, click_interval_ms, click_flags(modifiers)))
+pub fn click_point(
+  x: f64,
+  y: f64,
+  button_code: i32,
+  click_count: i64,
+  click_interval_ms: u64,
+  modifiers: ClickModifiers,
+  pointer_settle: std::time::Duration,
+) -> AuvResult<()> {
+  action_result(
+    "click_point",
+    native_click_point(x, y, button_code, click_count, click_interval_ms, click_flags(modifiers), duration_micros(pointer_settle)),
+  )
+}
+
+/// Whole microseconds for native `usleep` waits, saturating at one minute.
+pub(crate) fn duration_micros(duration: std::time::Duration) -> u64 {
+  duration.min(std::time::Duration::from_secs(60)).as_micros() as u64
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -29,6 +45,7 @@ pub fn click_point(
   _click_count: i64,
   _click_interval_ms: u64,
   _modifiers: ClickModifiers,
+  _pointer_settle: std::time::Duration,
 ) -> AuvResult<()> {
   Err("macOS native pointer click is unsupported on this target".to_string())
 }

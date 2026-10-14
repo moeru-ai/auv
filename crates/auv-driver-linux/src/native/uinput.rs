@@ -7,6 +7,7 @@ use auv_driver_common::{
   DriverResult,
   geometry::{Point, Rect},
   input::{Click, Scroll},
+  input_pacing::{InputPacing, InputPacingField},
 };
 use evdev::{
   AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode, UinputAbsSetup, uinput::VirtualDevice,
@@ -19,9 +20,31 @@ use crate::{
   input::{combine_release, keysym, with_held_keys},
 };
 
+// NOTICE: uinput creation precedes udev/libinput discovery. There is no
+// compositor-neutral device-ready acknowledgement. Allow discovery before
+// the first event, as described in docs.kernel.org/input/uinput.html.
+// Remove this delay when a compositor acknowledgement is available.
+// `InputPacing::device_ready` overrides it.
+const DEVICE_READY_WAIT: Duration = Duration::from_millis(250);
+// Wait between the absolute motion and the press. Same value as the portal
+// backend's `POINTER_SETTLE_DURATION` (one 60 Hz frame).
+// `InputPacing::pointer_settle` overrides it.
+const POINTER_SETTLE: Duration = Duration::from_millis(20);
+// NOTICE: Mutter can dispatch a pointer frame before pending keyboard
+// modifiers, even on one evdev device. Live GTK probes reproduced this.
+// Allow modifier propagation before the click or next pointer action;
+// remove when a compositor input-state acknowledgement is available.
+// `InputPacing::modifier_settle` overrides it.
+const MODIFIER_SETTLE: Duration = Duration::from_millis(40);
+// Button down time within one click. Same value as the portal backend's
+// `CLICK_PRESS_DURATION` (two 60 Hz frames).
+// `InputPacing::button_hold` overrides it.
+const BUTTON_HOLD: Duration = Duration::from_millis(34);
+
 #[derive(Debug)]
 pub(crate) struct InputSession {
   device: VirtualDevice,
+  pacing: InputPacing,
   keys: AttributeSet<KeyCode>,
   wheel_remainder: (f64, f64),
   /// Cumulative high-resolution units, used to emit legacy notches when the
@@ -30,7 +53,7 @@ pub(crate) struct InputSession {
 }
 
 impl InputSession {
-  pub fn open() -> DriverResult<Self> {
+  pub fn open(pacing: InputPacing) -> DriverResult<Self> {
     let keymap = Keymap::load()?;
     let keys: AttributeSet<KeyCode> = keymap.keys().chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
     let axes: AttributeSet<RelativeAxisCode> = [
@@ -54,13 +77,10 @@ impl InputSession {
           .build()
       })
       .map_err(|error| backend(format!("create AUV input through /dev/uinput: {error}; grant this user access to /dev/uinput")))?;
-    // NOTICE: uinput creation precedes udev/libinput discovery. There is no
-    // compositor-neutral device-ready acknowledgement. Allow discovery before
-    // the first event, as described in docs.kernel.org/input/uinput.html.
-    // Remove this delay when a compositor acknowledgement is available.
-    thread::sleep(Duration::from_millis(250));
+    sleep_if_nonzero(pacing.resolve(InputPacingField::DeviceReady, DEVICE_READY_WAIT));
     Ok(Self {
       device,
+      pacing,
       keys,
       wheel_remainder: (0.0, 0.0),
       hi_res_total: (0, 0),
@@ -104,25 +124,24 @@ impl InputSession {
       auv_driver_common::MouseButton::Middle => KeyCode::BTN_MIDDLE,
     };
     self.move_to(point)?;
-    thread::sleep(Duration::from_millis(20));
+    sleep_if_nonzero(self.pacing.resolve(InputPacingField::PointerSettle, POINTER_SETTLE));
+    let modifier_settle = self.pacing.resolve(InputPacingField::ModifierSettle, MODIFIER_SETTLE);
+    let button_hold = self.pacing.resolve(InputPacingField::ButtonHold, BUTTON_HOLD);
     // Keep keyboard and pointer events on the same kernel device stream.
     let device = RefCell::new(&mut self.device);
     with_held_keys(
       &modifiers,
       |key, pressed| {
         let result = emit_key(&mut device.borrow_mut(), key, pressed);
-        // NOTICE: Mutter can dispatch a pointer frame before pending keyboard
-        // modifiers, even on one evdev device. Live GTK probes reproduced this.
-        // Allow modifier propagation before the click or next pointer action;
-        // remove when a compositor input-state acknowledgement is available.
-        thread::sleep(Duration::from_millis(40));
+        // See `MODIFIER_SETTLE`.
+        sleep_if_nonzero(modifier_settle);
         result
       },
       || {
         for index in 0..click.count() {
           let press = emit_key(&mut device.borrow_mut(), button, true);
           if press.is_ok() {
-            thread::sleep(Duration::from_millis(34));
+            sleep_if_nonzero(button_hold);
           }
           let release = emit_key(&mut device.borrow_mut(), button, false);
           combine_release(press, release)?;
@@ -198,6 +217,12 @@ fn wheel_events(before: (i64, i64), after: (i64, i64)) -> Vec<InputEvent> {
   events
 }
 
+fn sleep_if_nonzero(duration: Duration) {
+  if !duration.is_zero() {
+    thread::sleep(duration);
+  }
+}
+
 fn emit_key(device: &mut VirtualDevice, key: KeyCode, pressed: bool) -> DriverResult<()> {
   device
     .emit(&[InputEvent::new(EventType::KEY.0, key.0, i32::from(pressed))])
@@ -260,6 +285,26 @@ mod tests {
     assert_eq!(values(wheel_events((0, 60), (0, 130))), [(wheel_hi, -70), (wheel, -1)]);
     assert_eq!(values(wheel_events((0, 0), (240, 0))), [(hwheel_hi, 240), (hwheel, 2)]);
     assert!(wheel_events((5, 5), (5, 5)).is_empty());
+  }
+
+  #[test]
+  fn uinput_waits_keep_their_default_values() {
+    // Default pacing must keep the original click sequence:
+    // device +250 ms, move -> 20 ms -> modifiers (40 ms each) -> press -> 34 ms -> release.
+    let pacing = InputPacing::default();
+    assert_eq!(pacing.resolve(InputPacingField::DeviceReady, DEVICE_READY_WAIT), Duration::from_millis(250));
+    assert_eq!(pacing.resolve(InputPacingField::PointerSettle, POINTER_SETTLE), Duration::from_millis(20));
+    assert_eq!(pacing.resolve(InputPacingField::ModifierSettle, MODIFIER_SETTLE), Duration::from_millis(40));
+    assert_eq!(pacing.resolve(InputPacingField::ButtonHold, BUTTON_HOLD), Duration::from_millis(34));
+    let pacing = InputPacing::minimal();
+    for (field, default) in [
+      (InputPacingField::DeviceReady, DEVICE_READY_WAIT),
+      (InputPacingField::PointerSettle, POINTER_SETTLE),
+      (InputPacingField::ModifierSettle, MODIFIER_SETTLE),
+      (InputPacingField::ButtonHold, BUTTON_HOLD),
+    ] {
+      assert_eq!(pacing.resolve(field, default), Duration::ZERO);
+    }
   }
 
   #[test]

@@ -6,6 +6,7 @@ pub mod error;
 pub mod geometry;
 pub mod input;
 pub mod input_cancellation;
+pub mod input_pacing;
 pub mod keyboard;
 pub mod keyboard_input;
 pub mod media;
@@ -39,6 +40,7 @@ pub use input::{
   ScrollDeliveryCandidate, ScrollDeliveryStrategy, ScrollOptions, TextSubmit, TypeTextOptions, WaitOptions, WindowClickStrategy,
   WindowInput,
 };
+pub use input_pacing::{INPUT_PACING_ENV, InputPacing, InputPacingField};
 pub use keyboard::{Key, Keysym, Modifier, is_terminal_emulator, split_key_combination};
 pub use keyboard_input::{
   KeyboardBackend, KeyboardHold, KeyboardHoldController, KeyboardHoldId, KeyboardHoldIdentity, keyboard_hold_controller,

@@ -2,16 +2,25 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use auv_driver_common::geometry::Rect;
-use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession, InputPacing};
 
 use crate::descriptor::{MacosDriverDescriptor, macos_driver_descriptor};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MacosDriver;
+pub struct MacosDriver {
+  input_pacing: InputPacing,
+}
 
 impl MacosDriver {
   pub fn new() -> Self {
-    Self
+    Self::default()
+  }
+
+  /// Overrides fixed waits inside native pointer and keyboard sequences for
+  /// newly opened sessions. The default keeps every wait unchanged.
+  pub fn with_input_pacing(mut self, pacing: InputPacing) -> Self {
+    self.input_pacing = pacing;
+    self
   }
 
   pub fn macos_descriptor(&self) -> MacosDriverDescriptor {
@@ -23,6 +32,7 @@ impl MacosDriver {
 /// same recorded frames.
 #[derive(Clone, Debug)]
 pub struct MacosDriverSession {
+  pub(crate) pacing: InputPacing,
   /// The frames of each window `set_state(Maximized)` resized, keyed by
   /// window id.
   ///
@@ -48,6 +58,7 @@ impl MacosDriverSession {
   pub(crate) fn new() -> Self {
     Self {
       maximized_windows: Arc::default(),
+      pacing: InputPacing::default(),
     }
   }
 
@@ -64,7 +75,10 @@ impl Driver for MacosDriver {
   }
 
   fn open_local(&self) -> DriverResult<Self::Session> {
-    Ok(MacosDriverSession::new())
+    Ok(MacosDriverSession {
+      pacing: self.input_pacing,
+      ..MacosDriverSession::new()
+    })
   }
 }
 

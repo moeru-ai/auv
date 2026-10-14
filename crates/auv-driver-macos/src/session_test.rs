@@ -334,6 +334,7 @@ mod no_steal_tests {
         policy: InputPolicy::BackgroundOnly,
         ..TypeTextOptions::default()
       },
+      &Default::default(),
     )
     .expect_err("background-only foreground typing should be invalid");
 
@@ -1373,4 +1374,29 @@ fn captured_frame_without_application_size_is_treated_as_transformed() {
     classify_captured_frame(Size::new(1644.0, 960.0), Size::new(1056.0, 752.0), || None),
     CapturedWindowFrame::Transformed { minimized: false }
   );
+}
+
+#[test]
+fn macos_input_waits_keep_their_default_values() {
+  // Default pacing must keep the original native waits.
+  let session = MacosDriverSession {
+    pacing: Default::default(),
+    ..MacosDriverSession::new()
+  };
+  let pacing = session.pacing;
+  assert_eq!(session.activation_settle(), Duration::from_millis(50));
+  assert_eq!(pacing.resolve(InputPacingField::PointerSettle, CLICK_POINTER_SETTLE), Duration::from_millis(15));
+  assert_eq!(pacing.resolve(InputPacingField::ButtonHold, COMPATIBLE_CLICK_BUTTON_HOLD), Duration::from_millis(1));
+  assert_eq!(pacing.resolve(InputPacingField::PrimerSettle, COMPATIBLE_CLICK_PRIMER_SETTLE), Duration::from_millis(100));
+  assert_eq!(pacing.resolve(InputPacingField::KeyStepGap, FOREGROUND_KEY_STEP_GAP), Duration::from_millis(50));
+  assert_eq!(pacing.resolve(InputPacingField::KeyStepGap, WINDOW_DELETE_STEP_GAP), Duration::from_millis(100));
+
+  let session = MacosDriverSession {
+    pacing: InputPacing::minimal(),
+    ..MacosDriverSession::new()
+  };
+  assert_eq!(session.activation_settle(), Duration::ZERO);
+  assert_eq!(session.pacing.resolve(InputPacingField::PrimerSettle, COMPATIBLE_CLICK_PRIMER_SETTLE), Duration::ZERO);
+  assert_eq!(crate::native::pointer::duration_micros(Duration::from_millis(15)), 15_000);
+  assert_eq!(crate::native::pointer::duration_micros(Duration::from_secs(3600)), 60_000_000);
 }

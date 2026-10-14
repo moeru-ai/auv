@@ -37,3 +37,11 @@ fn portal_identity_reports_invalid_input_before_opening_a_session() {
     Err(auv_driver_common::DriverError::InvalidInput { .. })
   ));
 }
+
+#[test]
+fn input_pacing_reaches_new_sessions_and_defaults_to_backend_waits() {
+  let session = LinuxDriver::new().open_local().unwrap();
+  assert_eq!(session.state.lock().unwrap().input_pacing, auv_driver_common::InputPacing::default());
+  let session = LinuxDriver::new().with_input_pacing(auv_driver_common::InputPacing::minimal()).open_local().unwrap();
+  assert_eq!(session.state.lock().unwrap().input_pacing, auv_driver_common::InputPacing::minimal());
+}

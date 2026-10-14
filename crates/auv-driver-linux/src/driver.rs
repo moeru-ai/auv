@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession, InputPacing};
 
 use crate::descriptor::{LinuxDriverDescriptor, linux_driver_descriptor};
 use crate::native::portal::{ClipboardSession, RestoreTokenStore, ScreenCastSession};
@@ -17,6 +17,7 @@ pub enum InputBackend {
 #[derive(Clone, Debug, Default)]
 pub struct LinuxDriver {
   input_backend: InputBackend,
+  input_pacing: InputPacing,
   portal_state_root: Option<PathBuf>,
   #[cfg(target_os = "linux")]
   portal_app_id: Option<ashpd::AppID>,
@@ -32,6 +33,13 @@ impl LinuxDriver {
   /// Selects the foreground input mechanism for newly opened sessions.
   pub fn with_input_backend(mut self, backend: InputBackend) -> Self {
     self.input_backend = backend;
+    self
+  }
+
+  /// Overrides fixed waits inside uinput and portal input sequences for newly
+  /// opened sessions. The default keeps every backend wait unchanged.
+  pub fn with_input_pacing(mut self, pacing: InputPacing) -> Self {
+    self.input_pacing = pacing;
     self
   }
 
@@ -73,6 +81,7 @@ pub(crate) struct LinuxDriverSessionState {
   pub(crate) clipboard_session: Option<ClipboardSession>,
   pub(crate) input_session: Option<Arc<Mutex<crate::input::InputSession>>>,
   pub(crate) input_backend: InputBackend,
+  pub(crate) input_pacing: InputPacing,
   pub(crate) screencast_session: Option<ScreenCastSession>,
   pub(crate) restore_tokens: Option<RestoreTokenStore>,
   #[cfg(target_os = "linux")]
@@ -98,6 +107,7 @@ impl Driver for LinuxDriver {
     Ok(LinuxDriverSession {
       state: Arc::new(Mutex::new(LinuxDriverSessionState {
         input_backend: self.input_backend,
+        input_pacing: self.input_pacing,
         restore_tokens: self.portal_state_root.clone().map(RestoreTokenStore::new),
         portal_app_id: self.portal_app_id.clone(),
         ..Default::default()
