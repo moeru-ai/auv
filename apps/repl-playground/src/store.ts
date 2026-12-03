@@ -195,15 +195,12 @@ export type Workspace = ReturnType<typeof createWorkspace>
 
 export function createWorkspace(history: 'append' | 'replace' = 'replace') {
   const store = create<PlaygroundState>(() => ({
+    ...emptyRunHistory(),
     axTree: null,
     backend: null,
-    binds: [],
     breakpoints: [],
-    calls: [],
     cursor: null,
     displays: [],
-    executedLines: [],
-    focuses: [],
     hasRecording: false,
     hoveredCallId: null,
     hoveredRect: null,
@@ -212,7 +209,6 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
     live: false,
     liveFrames: {},
     logs: [],
-    marks: [],
     pauses: [],
     pins: [],
     resources: {},
@@ -221,9 +217,6 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
     selectedAxPath: null,
     selectedCallId: null,
     selectedRef: null,
-    seqAt: [],
-    steps: [],
-    timings: emptyTimings,
     vars: {},
   }))
   const set = store.setState
@@ -281,17 +274,10 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
       }
       // Clears per-run records but keeps resources so earlier handles stay inspectable.
       set(state => ({
+        ...emptyRunHistory(),
         ...selection,
-        binds: [],
-        calls: [],
-        executedLines: [],
-        focuses: [],
-        marks: [],
         pauses: [],
         runIndex: state.runIndex + 1,
-        seqAt: [],
-        steps: [],
-        timings: emptyTimings,
       }))
     },
 
@@ -335,21 +321,14 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
         }
       }
       set({
-        binds: [],
-        calls: [],
+        ...emptyRunHistory(),
         cursor: null,
-        executedLines: [],
-        focuses: [],
         logs: [],
-        marks: [],
         pins: [],
         resources: {},
         run: { currentLine: null, mode: 'live', status: 'idle' },
         selectedCallId: null,
         selectedRef: null,
-        seqAt: [],
-        steps: [],
-        timings: emptyTimings,
         vars: {},
       })
     },
@@ -402,4 +381,17 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
 /** Epoch milliseconds with sub-millisecond precision; the worker uses the same basis. */
 export function nowMs(): number {
   return performance.timeOrigin + performance.now()
+}
+
+function emptyRunHistory() {
+  return {
+    binds: [],
+    calls: [],
+    executedLines: [],
+    focuses: [],
+    marks: [],
+    seqAt: [],
+    steps: [],
+    timings: emptyTimings,
+  }
 }

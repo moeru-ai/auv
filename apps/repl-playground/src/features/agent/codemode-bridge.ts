@@ -47,10 +47,7 @@ export class CodeModeHost {
       this.#stopWatchingDevice = undefined
       return
     }
-    this.#stopWatchingDevice ??= useDeviceTarget.subscribe((next, previous) => {
-      if (next.backend !== previous.backend)
-        this.#resetStore()
-    })
+    this.#stopWatchingDevice ??= useDeviceTarget.subscribe(state => state.backend, () => this.#resetStore())
   }
 
   async #execute(request: CodeModeRequest): Promise<CodemodeResult> {

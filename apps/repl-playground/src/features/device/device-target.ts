@@ -1,8 +1,9 @@
 import type { Backend, RunBackend, RunOutcomeKind } from '../../backend/types'
 
 import { create } from 'zustand'
+import { subscribeWithSelector } from 'zustand/middleware'
 
-export const useDeviceTarget = create<{ backend: Backend | null, locked: boolean }>(() => ({ backend: null, locked: false }))
+export const useDeviceTarget = create(subscribeWithSelector<{ backend: Backend | null, locked: boolean }>(() => ({ backend: null, locked: false })))
 
 export function reserveDevice(): (() => void) | undefined {
   if (useDeviceTarget.getState().locked)

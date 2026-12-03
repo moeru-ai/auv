@@ -25,7 +25,7 @@ export function AgentTab() {
   if (!connection) {
     // A sign-in phase change remounts the form for fresh device state.
     // Token refreshes keep the current selection.
-    return <ConnectView key={session.account.phase} onConnected={target => connectAgent(session, target)} session={session} />
+    return <ConnectView key={session.account.phase} session={session} />
   }
   return (
     <AgentSession
@@ -36,10 +36,7 @@ export function AgentTab() {
   )
 }
 
-function ConnectView({ onConnected, session }: {
-  onConnected: (target: AgentTarget) => void
-  session: AccountSession
-}) {
+function ConnectView({ session }: { session: AccountSession }) {
   const [targets, setTargets] = useState<AgentTarget[]>([])
   const [selection, setSelection] = useState(0)
   const signedIn = session.account.phase === 'signed-in'
@@ -82,12 +79,7 @@ function ConnectView({ onConnected, session }: {
     )
   }
 
-  const connect = () => {
-    const target = targets[selection]
-    if (!target || !signedIn)
-      return
-    onConnected(target)
-  }
+  const target = targets[selection]
 
   return (
     <div className="p-3 flex flex-col gap-3">
@@ -103,7 +95,7 @@ function ConnectView({ onConnected, session }: {
         </select>
       </Field>
       <div className="flex gap-2 items-center">
-        <button className="btn-primary" disabled={!targets[selection]} onClick={connect} type="button">
+        <button className="btn-primary" disabled={!target} onClick={() => target && connectAgent(session, target)} type="button">
           <span className="i-ph-plugs-connected" />
           Connect
         </button>

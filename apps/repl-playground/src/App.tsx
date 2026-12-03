@@ -3,9 +3,12 @@ import { Tooltip } from '@base-ui/react/tooltip'
 import { useEffect, useState } from 'react'
 
 import { TabBar } from './components/TabBar'
-import { AgentWorkbench } from './features/agent/AgentWorkbench'
+import { resetAgentExecution } from './features/agent/agent-execution'
+import { agentDesktop, agentWorkspace } from './features/agent/agent-workspace'
+import { AgentTab } from './features/agent/AgentTab'
 import { restoreDevices } from './features/device/devices'
 import { ScriptWorkbench } from './features/editor/ScriptWorkbench'
+import { Workbench } from './features/workbench/Workbench'
 
 export function App() {
   const [workspace, setWorkspace] = useState('agent')
@@ -23,7 +26,9 @@ export function App() {
         ]}
         />
         <Tabs.Panel className="flex-1 min-h-0 min-w-0 relative data-[hidden]:hidden" keepMounted value="agent">
-          <AgentWorkbench active={workspace === 'agent'} />
+          <Workbench active={workspace === 'agent'} desktop={agentDesktop} onReset={resetAgentExecution} resetHint="Cancel execution and clear Agent run history" workspace={agentWorkspace}>
+            <AgentTab />
+          </Workbench>
         </Tabs.Panel>
         <Tabs.Panel className="flex-1 min-h-0 min-w-0 relative data-[hidden]:hidden" keepMounted value="script">
           <ScriptWorkbench active={workspace === 'script'} />

@@ -37,10 +37,7 @@ export function createWorkspaceDesktop({ actions, store }: Workspace) {
       startCapture(backend)
       void refreshAxTree().catch(() => {})
     }
-    const unsubscribe = useDeviceTarget.subscribe(({ backend }, previous) => {
-      if (backend !== previous.backend)
-        activate(backend)
-    })
+    const unsubscribe = useDeviceTarget.subscribe(state => state.backend, activate)
     activate(useDeviceTarget.getState().backend)
     return () => {
       unsubscribe()
