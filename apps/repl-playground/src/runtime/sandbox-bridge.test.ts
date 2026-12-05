@@ -1,19 +1,23 @@
 import type { DuplexCall } from '@auv-js/sdk'
 
+import { AuvRpcError } from '@auv-js/sdk'
 import { base64Encode } from '@bufbuild/protobuf/wire'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
-import { createSandboxRunnerHost } from './index'
+import { createSandboxRunner, createSandboxRunnerHost, createSandboxTimerGlobal } from './sandbox-bridge'
 
 const method = '/auv.api.driver.v1.WindowService/ScrollWindowUntil'
 const begin = Uint8Array.of(10, 1, 2)
 const update = Uint8Array.of(18, 1, 3)
 const stop = Uint8Array.of(26, 1, 1)
 
-function fixture(open: (signal: AbortSignal | undefined) => DuplexCall) {
+function fixture(
+  open: (signal: AbortSignal | undefined) => DuplexCall,
+  unaryImpl: () => Promise<Uint8Array> = async () => update,
+) {
   const execution = new AbortController()
   const duplex = vi.fn(async ({ signal }: { signal?: AbortSignal }) => open(signal))
-  const unary = vi.fn(async () => update)
+  const unary = vi.fn(unaryImpl)
   const finish = vi.fn()
   const record = vi.fn(async () => finish)
   const host = createSandboxRunnerHost({
@@ -27,21 +31,49 @@ function fixture(open: (signal: AbortSignal | undefined) => DuplexCall) {
   return { duplex, execute, execution, finish, record, unary }
 }
 
-it('records a unary call and cancels a timer through the same binding', async () => {
+it('records a unary call and cancels timers through the separate timer global', async () => {
   const { execute, execution, finish, unary } = fixture(() => {
     throw new Error('Unexpected stream.')
   })
   const unaryMethod = '/auv.api.driver.v1.WindowService/GetWindow'
-  const result = await execute(['unary', unaryMethod, base64Encode(begin), '{}'])
+  const result = await execute({ body: base64Encode(begin), jsonBody: '{}', method: unaryMethod, op: 'unary' })
   expect(result).toEqual({ body: base64Encode(update) })
   expect(unary).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ body: begin, method: unaryMethod }))
   expect(finish).toHaveBeenCalledExactlyOnceWith({
     exchange: [{ request: begin }, { response: update }],
   })
 
-  const canceled = expect(execute(['wait', 60_000])).rejects.toMatchObject({ name: 'AbortError' })
+  const timer = createSandboxTimerGlobal(execution.signal)
+  const canceled = expect(timer.execute(60_000, { signal: execution.signal })).rejects.toMatchObject({ name: 'AbortError' })
   execution.abort()
   await canceled
+})
+
+it('preserves AuvRpcError and rpcCode across the sandbox boundary', async () => {
+  const { execute, finish } = fixture(
+    () => {
+      throw new Error('Unexpected stream.')
+    },
+    async () => {
+      throw new AuvRpcError(5, 'window not found')
+    },
+  )
+  const previous = (globalThis as { runnerCall?: unknown }).runnerCall
+  Object.assign(globalThis, { runnerCall: execute })
+  onTestFinished(() => {
+    if (previous === undefined)
+      delete (globalThis as { runnerCall?: unknown }).runnerCall
+    else
+      Object.assign(globalThis, { runnerCall: previous })
+  })
+
+  const runner = createSandboxRunner()
+  await expect(runner.windows.resolve({ appName: 'Missing' })).rejects.toSatisfy(
+    (error: unknown) => error instanceof AuvRpcError && error.rpcCode === 5 && error.message === 'window not found',
+  )
+  expect(finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    error: { message: 'window not found', name: 'AuvRpcError', rpcCode: 5 },
+  }))
 })
 
 it('delivers and records interleaved Runner frames as one call', async () => {
@@ -67,13 +99,13 @@ it('delivers and records interleaved Runner frames as one call', async () => {
       }
     },
   }))
-  const stream = await execute(['open', method])
-  const reading = execute(['next', stream])
-  await execute(['send', stream, base64Encode(begin)])
-  await expect(reading).resolves.toBe(base64Encode(update))
-  await execute(['send', stream, base64Encode(stop)])
-  await expect(execute(['next', stream])).resolves.toBeNull()
-  await execute(['close', stream])
+  const opened = await execute({ method, op: 'open' }) as { id: number }
+  const reading = execute({ id: opened.id, op: 'next' })
+  await execute({ body: base64Encode(begin), id: opened.id, op: 'send' })
+  await expect(reading).resolves.toEqual({ body: base64Encode(update) })
+  await execute({ body: base64Encode(stop), id: opened.id, op: 'send' })
+  await expect(execute({ id: opened.id, op: 'next' })).resolves.toEqual({ body: null })
+  await execute({ id: opened.id, op: 'close' })
 
   expect(duplex).toHaveBeenCalledWith(expect.objectContaining({ method }))
   expect(record).toHaveBeenCalledExactlyOnceWith({ body: begin, method })
@@ -97,9 +129,9 @@ it('cancels a waiting Runner read and finishes its recording', async () => {
     })(),
     send: async () => {},
   }))
-  const stream = await execute(['open', method])
-  await execute(['send', stream, base64Encode(begin)])
-  const reading = execute(['next', stream])
+  const opened = await execute({ method, op: 'open' }) as { id: number }
+  await execute({ body: base64Encode(begin), id: opened.id, op: 'send' })
+  const reading = execute({ id: opened.id, op: 'next' })
   await waiting.promise
   const canceled = expect(reading).rejects.toMatchObject({ name: 'AbortError' })
   execution.abort()

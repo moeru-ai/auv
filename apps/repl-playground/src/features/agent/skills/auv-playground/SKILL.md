@@ -12,9 +12,10 @@ Resolve a window, inspect its contents, act on a match, then read the resulting 
 ```js
 const counter = await auv.windows.resolve({ appName: 'Counter' })
 const { matches } = await counter.findText('Increment')
-if (matches.length !== 1) throw new Error('Expected one Increment button')
+if (matches.length !== 1)
+  throw new Error('Expected one Increment button')
 await counter.click(matches[0])
-return (await counter.findText('Count:')).matches.map(match => match.text)
+text((await counter.findText('Count:')).matches.map(match => match.text))
 ```
 
 For a visual result, fetch pixels explicitly with a bounded size.
@@ -24,9 +25,9 @@ const win = await auv.windows.resolve({ frontmost: true })
 const { capture } = await win.capture()
 const png = await auv.captures.image(capture, {
   encoding: sdk.ImageEncoding.PNG,
-  maxSize: { width: 800, height: 600 },
+  maxSize: { height: 600, width: 800 },
 })
-image({ type: 'image', mimeType: 'image/png', data: png.data.toBase64() })
+image({ data: png.data.toBase64(), mimeType: 'image/png', type: 'image' })
 ```
 
 Keep window clients and callbacks inside the current execution. Within the same conversation and Device, store a window ID with `store('window', win.id)` and bind it to the next Run with `auv.windows.from(load('window'))`. Await each device action and each `execute` call before starting the next.

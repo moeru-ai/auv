@@ -11,12 +11,15 @@ import { createContext as createWorkerChannel } from '@moeru/eventa/adapters/web
 import { createBirpc } from 'birpc'
 
 import { RecordingBackend, ReplayBackend } from '../backend/replay'
+import { refreshAxTree } from '../features/desktop/desktop'
 import { reserveDevice, withDeviceRun } from '../features/device/device-target'
-import { actions, scriptDesktop, scriptWorkspace, usePlayground } from '../features/editor/script-workspace'
 import { boundsOf } from '../handles'
 import { StepTimer } from '../stepper/timing'
+import { scriptHistory } from '../store'
 import { recordCall } from './record-call'
 import { SDK_PORT_MESSAGE, serveBridge } from './sdk-bridge'
+
+const { actions } = scriptHistory
 
 /** Language service + compiler worker, shared by the editor and the runner. */
 export const language: BirpcReturn<LanguageWorkerApi, object> = createBirpc<LanguageWorkerApi, object>({}, (() => {
@@ -99,7 +102,7 @@ class ExecSession {
   constructor() {
     this.#batch = new EventBatch((batch) => {
       actions.appendEvents(batch.steps, batch.binds, batch.seqAt)
-      usePlayground.setState((state) => {
+      scriptHistory.set((state) => {
         const executed = new Set(state.executedLines)
         batch.lines.forEach(line => executed.add(line))
         return {
@@ -167,7 +170,7 @@ class ExecSession {
     actions.patchRun({ runId: sdkRoute?.runId, status: 'running' })
     const outcome = await this.#exec.run({
       binds: compiled.binds,
-      breakpoints: usePlayground.getState().breakpoints,
+      breakpoints: scriptHistory.get().breakpoints,
       code: compiled.code,
       hoisted: compiled.hoisted,
       mode,
@@ -193,7 +196,7 @@ class ExecSession {
       actions.patchRun({ ...ended, errorLine: outcome.line, errorMessage: outcome.message, outcome, status: 'error' })
       this.#log('error', [outcome.message], outcome.line ?? null)
     }
-    usePlayground.setState({ timings })
+    scriptHistory.set({ timings })
     return outcome.status === 'ok' ? 'succeeded' : outcome.status === 'stopped' ? 'canceled' : 'failed'
   }
 
@@ -239,9 +242,9 @@ class ExecSession {
         return
       if (recorder) {
         this.#recording = recorder.recording()
-        usePlayground.setState({ hasRecording: true })
+        scriptHistory.set({ hasRecording: true })
       }
-      void scriptDesktop.refreshAxTree().catch(() => {})
+      void refreshAxTree().catch(() => {})
     }
     catch (error) {
       if (!signal.aborted)
@@ -264,7 +267,7 @@ class ExecSession {
         if (!signal || this.#worker !== worker)
           return undefined
         const hit = line === null ? 1 : this.#lineHits.get(line) ?? 1
-        return recordCall(scriptWorkspace, this.#runBackend, start, { hit, line }, () => {
+        return recordCall(scriptHistory, this.#runBackend, start, { hit, line }, () => {
           const seq = this.#nextSeq()
           this.#batch.flush()
           return seq
@@ -296,7 +299,7 @@ class ExecSession {
         actions.addMark({ label: label ?? (typeof area.label === 'string' ? area.label : undefined), line: lineOf(stepId), seq: this.#nextSeq(), shape })
       },
       onFocus: (target, options, stepId, at) => {
-        const rect = boundsOf(target, usePlayground.getState().resources)
+        const rect = boundsOf(target, scriptHistory.get().resources)
         if (!rect) {
           this.#log('warn', ['focus() expects a window, area, OCR result or match, frame, click or point'], lineOf(stepId))
           return
@@ -328,7 +331,7 @@ class ExecSession {
         this.#batch.steps.push({ at, hit, line: site.line, seq: this.#nextSeq(at) })
       },
       onVars: (vars) => {
-        usePlayground.setState({ vars })
+        scriptHistory.set({ vars })
       },
     }
     this.#exec = createBirpc<ExecWorkerApi, HostApi>(host, {

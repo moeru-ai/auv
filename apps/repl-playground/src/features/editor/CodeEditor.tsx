@@ -17,10 +17,9 @@ import { useEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { language, session } from '../../runtime/session'
+import { actions, usePlayground } from '../../store'
 import { bindHistory, lineAt as timelineLineAt } from '../../timeline'
 import { HoverCard } from '../inspect/HoverCard'
-import { WorkspaceContext } from '../workbench/workspace-context'
-import { actions, scriptWorkspace, usePlayground } from './script-workspace'
 
 const STORAGE_KEY = 'auv-playground:source'
 
@@ -309,7 +308,7 @@ const hover = hoverTooltip(async (view, pos) => {
     create() {
       const dom = document.createElement('div')
       const root = createRoot(dom)
-      root.render(<WorkspaceContext value={scriptWorkspace}><HoverCard info={info} line={line.number} name={hasValue ? name : undefined} /></WorkspaceContext>)
+      root.render(<HoverCard info={info} line={line.number} name={hasValue ? name : undefined} />)
       return { destroy: () => root.unmount(), dom }
     },
     end: info?.to ?? word?.to ?? pos,
@@ -411,6 +410,8 @@ export function CodeEditor() {
     })
 
     const sync = (state: PlaygroundState) => {
+      if (state.mode !== 'script')
+        return
       view.dispatch({
         effects: setRunView.of({
           breakpoints: state.breakpoints,
@@ -425,7 +426,9 @@ export function CodeEditor() {
     }
     sync(usePlayground.getState())
     const unsubscribe = usePlayground.subscribe((state, previous) => {
-      if (state.run !== previous.run || state.timings !== previous.timings || state.executedLines !== previous.executedLines || state.breakpoints !== previous.breakpoints || state.cursor !== previous.cursor)
+      if (state.mode !== 'script')
+        return
+      if (state.mode !== previous.mode || state.run !== previous.run || state.timings !== previous.timings || state.executedLines !== previous.executedLines || state.breakpoints !== previous.breakpoints || state.cursor !== previous.cursor)
         sync(state)
     })
 

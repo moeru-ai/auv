@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'react'
 import { CopyButton } from '../../components/CopyButton'
 import { IconButton } from '../../components/IconButton'
 import { session } from '../../runtime/session'
+import { usePlayground } from '../../store'
 import { useDeviceTarget } from '../device/device-target'
-import { usePlayground } from './script-workspace'
 
 const POSITION_KEY = 'auv-playground:debugbar'
 

@@ -1,28 +1,27 @@
-import { useEffect } from 'react'
-import { create } from 'zustand'
+import { useEffect, useState } from 'react'
 
 import { IconButton } from '../../components/IconButton'
-import { useWorkspace, useWorkspaceState } from './workspace-context'
+import { session } from '../../runtime/session'
+import { actions, usePlayground } from '../../store'
+import { resetAgentExecution } from '../agent/agent-execution'
+import { setLive } from '../desktop/desktop'
 
 const THEME_KEY = 'auv-playground:theme'
 
-const useTheme = create<{ theme: 'dark' | 'light' | 'system' }>(() => {
-  try {
-    const theme = localStorage.getItem(THEME_KEY)
-    return { theme: theme === 'dark' || theme === 'light' ? theme : 'system' }
-  }
-  catch {
-    return { theme: 'system' }
-  }
-})
-
 /** Left rail for global actions: live view, pins, REPL reset, theme. The Device lives in the status bar. */
-export function ActivityBar({ onReset, resetHint, setLive }: { onReset: () => void, resetHint: string, setLive: (live: boolean) => void }) {
-  const { actions } = useWorkspace()
-  const live = useWorkspaceState(state => state.live)
-  const connected = useWorkspaceState(state => state.backend !== null)
-  const pins = useWorkspaceState(state => state.pins.length)
-  const theme = useTheme(state => state.theme)
+export function ActivityBar() {
+  const live = usePlayground(state => state.live)
+  const connected = usePlayground(state => state.backend !== null)
+  const mode = usePlayground(state => state.mode)
+  const pins = usePlayground(state => state.pins.length)
+  const [theme, setTheme] = useState<'dark' | 'light' | 'system'>(() => {
+    try {
+      return (localStorage.getItem(THEME_KEY) as 'dark' | 'light' | null) ?? 'system'
+    }
+    catch {
+      return 'system'
+    }
+  })
 
   useEffect(() => {
     if (theme === 'system')
@@ -57,15 +56,20 @@ export function ActivityBar({ onReset, resetHint, setLive }: { onReset: () => vo
       />
       <div className="flex-1" />
       <IconButton
-        hint={resetHint}
+        hint={mode === 'agent' ? 'Cancel execution and clear Agent run history' : 'Reset: terminate the worker and clear REPL state'}
         icon="i-ph-arrow-counter-clockwise"
-        onClick={onReset}
+        onClick={() => {
+          if (mode === 'agent')
+            resetAgentExecution()
+          else
+            void session.reset()
+        }}
         side="right"
       />
       <IconButton
         hint={`Theme: ${theme}`}
         icon={theme === 'dark' ? 'i-ph-moon' : theme === 'light' ? 'i-ph-sun' : 'i-ph-desktop'}
-        onClick={() => useTheme.setState({ theme: theme === 'system' ? 'dark' : theme === 'dark' ? 'light' : 'system' })}
+        onClick={() => setTheme(theme === 'system' ? 'dark' : theme === 'dark' ? 'light' : 'system')}
         side="right"
       />
     </nav>

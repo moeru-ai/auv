@@ -52,12 +52,14 @@ export function DevicePicker({ onAdd, onClose }: { onAdd: () => void, onClose: (
   }
 
   const choose = async (item: Item | undefined) => {
-    if (!item || locked)
+    if (!item)
       return
     if (item.kind === 'add') {
       onAdd()
       return
     }
+    if (locked)
+      return
     setPending(itemKey(item))
     await changeDevice(async () => {
       const deviceId = item.kind === 'device' ? item.device.id : undefined
@@ -258,6 +260,7 @@ function Row({ changeDevice, highlighted, item, locked, onChoose, onHover, pendi
       title: item.device.name,
     }
   })()
+  const disabled = locked && item.kind !== 'add'
   const busy = pending || state?.status === 'connecting'
   const background = selected
     ? highlighted ? 'bg-accent/20' : 'bg-accent/12'
@@ -265,11 +268,11 @@ function Row({ changeDevice, highlighted, item, locked, onChoose, onHover, pendi
 
   return (
     <div
-      aria-disabled={locked}
+      aria-disabled={disabled}
       aria-selected={selected}
-      className={`mx-1.5 px-2 py-1.5 rounded-md flex gap-2.5 min-h-11 cursor-pointer transition-colors items-center ${background}  ${locked ? 'opacity-50 cursor-not-allowed' : ''}`}
+      className={`mx-1.5 px-2 py-1.5 rounded-md flex gap-2.5 min-h-11 cursor-pointer transition-colors items-center ${background}  ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
       data-highlighted={highlighted}
-      onClick={locked ? undefined : onChoose}
+      onClick={disabled ? undefined : onChoose}
       onMouseMove={onHover}
       role="option"
     >

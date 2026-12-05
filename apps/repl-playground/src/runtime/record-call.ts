@@ -1,7 +1,7 @@
 import type { BridgedCallEnd, RpcCallStart } from '@auv-js/sdk/transport/recording'
 
 import type { RunBackend } from '../backend/types'
-import type { CallRecord, Workspace } from '../store'
+import type { CallRecord, ModeHistory } from '../store'
 
 import { camelCaseName } from '@auv-js/sdk'
 import { fromBinary, fromJsonString } from '@bufbuild/protobuf'
@@ -10,7 +10,7 @@ import { nowMs } from '../store'
 import { CallScope, recordRpcResources } from './rpc-resources'
 
 export async function recordCall(
-  workspace: Workspace,
+  history: ModeHistory,
   backend: null | RunBackend,
   start: RpcCallStart,
   { hit, line, source }: Pick<CallRecord, 'hit' | 'line' | 'source'>,
@@ -29,7 +29,7 @@ export async function recordCall(
     }
   }
   const seq = nextSeq()
-  const callId = workspace.actions.beginCall({
+  const callId = history.actions.beginCall({
     args: start.body && described ? [decode(start.body, 'request')] : [],
     effect: described?.effect === 'input' ? 'input' : 'read',
     hit,
@@ -49,7 +49,7 @@ export async function recordCall(
       return
     const responses = end.exchange.flatMap(frame => 'response' in frame ? [frame.response] : [])
     const results = end.json !== undefined ? [JSON.parse(end.json) as unknown] : responses.map(body => decode(body, 'response'))
-    const scope = new CallScope(workspace, callId, seq, backend)
+    const scope = new CallScope(history, callId, seq, backend)
     if (described) {
       try {
         const request = start.body && fromBinary(described.input, start.body)
@@ -62,7 +62,7 @@ export async function recordCall(
         console.warn(`Showing ${start.method} on the canvas failed`, error)
       }
     }
-    workspace.actions.endCall(callId, {
+    history.actions.endCall(callId, {
       endSeq: nextSeq(),
       error: end.error?.message,
       refs: scope.refs,

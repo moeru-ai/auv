@@ -56,6 +56,43 @@ export interface FocusEvent {
   zoom: boolean
 }
 
+/** Per-mode run and inspection state, isolated between the Agent and Script tabs. */
+export interface HistoryState {
+  binds: BindEvent[]
+  breakpoints: number[]
+  calls: CallRecord[]
+  /** Time cursor as an event-log position; `null` follows the latest event. */
+  cursor: null | number
+  /** Lines whose hooks fired during the current run. */
+  executedLines: number[]
+  /** `focus()` camera moves of the current run. */
+  focuses: FocusEvent[]
+  /** Whether a recording of the last live run is available for offline replay. */
+  hasRecording: boolean
+  hoveredCallId: null | number
+  hoveredRef: null | string
+  inspectorTab: InspectorTab
+  logs: LogEntry[]
+  /** `draw()` overlays of the current run. */
+  marks: Mark[]
+  /** Debugger pauses of the current run (epoch ms); excluded from the time strip. */
+  pauses: Array<{ end?: number, start: number }>
+  pins: Pin[]
+  resources: Record<string, Resource>
+  run: RunState
+  /** Increments per run; scopes seq-based queries to the current run. */
+  runIndex: number
+  /** Call shown in the inspector's Call tab; per run. */
+  selectedCallId: null | number
+  selectedRef: null | string
+  /** Wall-clock time (epoch ms) of every event, indexed by seq. */
+  seqAt: number[]
+  steps: StepEvent[]
+  timings: TimingSnapshot
+  /** Latest summarized values of persistent top-level names. */
+  vars: Record<string, WireValue>
+}
+
 export type InspectorTab = 'ax' | 'call' | 'handle'
 
 /** The latest display capture in live mode; a ThumbHash preview until its pixels load. */
@@ -97,48 +134,18 @@ export interface Pin {
   y: number
 }
 
-export interface PlaygroundState {
+export type PlaygroundMode = 'agent' | 'script'
+
+export interface PlaygroundState extends HistoryState {
   axTree: AxNode | null
   backend: Backend | null
-  binds: BindEvent[]
-  breakpoints: number[]
-  calls: CallRecord[]
-  /** Time cursor as an event-log position; `null` follows the latest event. */
-  cursor: null | number
   displays: DisplayInfo[]
-  /** Lines whose hooks fired during the current run. */
-  executedLines: number[]
-  /** `focus()` camera moves of the current run. */
-  focuses: FocusEvent[]
-  /** Whether a recording of the last live run is available for offline replay. */
-  hasRecording: boolean
-  hoveredCallId: null | number
   /** Screen-space rectangle highlighted from the AX tree or elsewhere. */
   hoveredRect: null | Rect
-  hoveredRef: null | string
-  inspectorTab: InspectorTab
   live: boolean
   liveFrames: Record<string, LiveFrame>
-  logs: LogEntry[]
-  /** `draw()` overlays of the current run. */
-  marks: Mark[]
-  /** Debugger pauses of the current run (epoch ms); excluded from the time strip. */
-  pauses: Array<{ end?: number, start: number }>
-  pins: Pin[]
-  resources: Record<string, Resource>
-  run: RunState
-  /** Increments per run; scopes seq-based queries to the current run. */
-  runIndex: number
+  mode: PlaygroundMode
   selectedAxPath: null | string
-  /** Call shown in the inspector's Call tab; per run. */
-  selectedCallId: null | number
-  selectedRef: null | string
-  /** Wall-clock time (epoch ms) of every event, indexed by seq. */
-  seqAt: number[]
-  steps: StepEvent[]
-  timings: TimingSnapshot
-  /** Latest summarized values of persistent top-level names. */
-  vars: Record<string, WireValue>
 }
 
 /**
@@ -191,43 +198,115 @@ export interface StepEvent {
 
 const emptyTimings: TimingSnapshot = { lines: [], statements: [] }
 
-export type Workspace = ReturnType<typeof createWorkspace>
-
-export function createWorkspace(history: 'append' | 'replace' = 'replace') {
-  const store = create<PlaygroundState>(() => ({
+function emptyHistory(): HistoryState {
+  return {
     ...emptyRunHistory(),
-    axTree: null,
-    backend: null,
     breakpoints: [],
     cursor: null,
-    displays: [],
     hasRecording: false,
     hoveredCallId: null,
-    hoveredRect: null,
     hoveredRef: null,
     inspectorTab: 'handle',
-    live: false,
-    liveFrames: {},
     logs: [],
     pauses: [],
     pins: [],
     resources: {},
     run: { currentLine: null, mode: 'live', status: 'idle' },
     runIndex: 0,
-    selectedAxPath: null,
     selectedCallId: null,
     selectedRef: null,
     vars: {},
-  }))
-  const set = store.setState
-  const get = store.getState
+  }
+}
 
-  let nextCallId = 1
-  let nextLogId = 1
-  let nextMarkId = 1
-  let nextPinId = 1
+function emptyRunHistory() {
+  return {
+    binds: [] as BindEvent[],
+    calls: [] as CallRecord[],
+    executedLines: [] as number[],
+    focuses: [] as FocusEvent[],
+    marks: [] as Mark[],
+    seqAt: [] as number[],
+    steps: [] as StepEvent[],
+    timings: emptyTimings,
+  }
+}
 
-  const actions = {
+function pickHistory(state: PlaygroundState): HistoryState {
+  return {
+    binds: state.binds,
+    breakpoints: state.breakpoints,
+    calls: state.calls,
+    cursor: state.cursor,
+    executedLines: state.executedLines,
+    focuses: state.focuses,
+    hasRecording: state.hasRecording,
+    hoveredCallId: state.hoveredCallId,
+    hoveredRef: state.hoveredRef,
+    inspectorTab: state.inspectorTab,
+    logs: state.logs,
+    marks: state.marks,
+    pauses: state.pauses,
+    pins: state.pins,
+    resources: state.resources,
+    run: state.run,
+    runIndex: state.runIndex,
+    selectedCallId: state.selectedCallId,
+    selectedRef: state.selectedRef,
+    seqAt: state.seqAt,
+    steps: state.steps,
+    timings: state.timings,
+    vars: state.vars,
+  }
+}
+
+/**
+ * Single workbench store. Desktop state (device backend, displays, live frames,
+ * AX tree) is shared across tabs; per-mode run history is isolated inside the
+ * store so Agent and Script executions never overwrite each other even while
+ * running in the background.
+ */
+export const usePlayground = create<PlaygroundState>(() => ({
+  ...emptyHistory(),
+  axTree: null,
+  backend: null,
+  displays: [],
+  hoveredRect: null,
+  live: false,
+  liveFrames: {},
+  mode: 'script',
+  selectedAxPath: null,
+}))
+
+const savedHistory: Record<PlaygroundMode, HistoryState> = {
+  agent: emptyHistory(),
+  script: emptyHistory(),
+}
+
+let nextCallId = 1
+let nextLogId = 1
+let nextMarkId = 1
+let nextPinId = 1
+
+export type ModeHistory = ReturnType<typeof createModeHistory>
+
+function createModeHistory(mode: PlaygroundMode, historyPolicy: 'append' | 'replace') {
+  const get = (): HistoryState => {
+    const state = usePlayground.getState()
+    return state.mode === mode ? state : savedHistory[mode]
+  }
+
+  const set = (update: ((state: HistoryState) => Partial<HistoryState>) | Partial<HistoryState>): void => {
+    const state = usePlayground.getState()
+    if (state.mode === mode) {
+      usePlayground.setState(current => typeof update === 'function' ? update(current) : update)
+      return
+    }
+    const current = savedHistory[mode]
+    savedHistory[mode] = { ...current, ...(typeof update === 'function' ? update(current) : update) }
+  }
+
+  const historyActions = {
     addFocus(focus: Omit<FocusEvent, 'id'>): void {
       set(state => ({ focuses: [...state.focuses, { ...focus, id: nextMarkId++ }] }))
     },
@@ -265,10 +344,10 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
       return id
     },
 
-    beginRun(mode: RunState['mode']): void {
-      const run: RunState = { currentLine: null, mode, startedAt: Date.now(), status: 'compiling' }
+    beginRun(runMode: RunState['mode']): void {
+      const run: RunState = { currentLine: null, mode: runMode, startedAt: Date.now(), status: 'compiling' }
       const selection = { cursor: null, hoveredCallId: null, run, selectedCallId: null }
-      if (history === 'append') {
+      if (historyPolicy === 'append') {
         set(selection)
         return
       }
@@ -324,6 +403,7 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
         ...emptyRunHistory(),
         cursor: null,
         logs: [],
+        pauses: [],
         pins: [],
         resources: {},
         run: { currentLine: null, mode: 'live', status: 'idle' },
@@ -351,16 +431,6 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
       set({ cursor })
     },
 
-    setLiveFrame(displayId: string, frame: LiveFrame): void {
-      const previous = get().liveFrames[displayId]
-      set(state => ({ liveFrames: { ...state.liveFrames, [displayId]: frame } }))
-      // A frame can keep its predecessor's preview while its pixels load.
-      if (previous?.bitmap !== frame.bitmap)
-        previous?.bitmap?.close()
-      if (previous?.preview !== frame.preview)
-        previous?.preview?.close()
-    },
-
     // TODO(breakpoint-anchors): breakpoints are plain line numbers and do not
     // follow edits; map them through document changes if that becomes annoying.
     toggleBreakpoint(line: number): number[] {
@@ -375,23 +445,50 @@ export function createWorkspace(history: 'append' | 'replace' = 'replace') {
     },
   }
 
-  return { actions, store }
+  return { actions: historyActions, get, set }
+}
+
+const histories: Record<PlaygroundMode, ModeHistory> = {
+  agent: createModeHistory('agent', 'append'),
+  script: createModeHistory('script', 'replace'),
+}
+
+/** Mode-bound handles so execution controllers never touch the other tab's history. */
+export const agentHistory = histories.agent
+export const scriptHistory = histories.script
+
+const active = () => histories[usePlayground.getState().mode].actions
+
+/** UI-facing actions operating on the active tab's history and shared desktop state. */
+export const actions = {
+  addPin: (pin: Omit<Pin, 'id' | 'x' | 'y'> & Partial<Pick<Pin, 'x' | 'y'>>) => active().addPin(pin),
+  clearConsole: () => active().clearConsole(),
+  clearPins: () => active().clearPins(),
+  movePin: (id: string, x: number, y: number) => active().movePin(id, x, y),
+  removePin: (id: string) => active().removePin(id),
+  selectCall: (id: number) => active().selectCall(id),
+  selectRef: (ref: string) => active().selectRef(ref),
+  setCursor: (cursor: null | number) => active().setCursor(cursor),
+  setLiveFrame(displayId: string, frame: LiveFrame): void {
+    const previous = usePlayground.getState().liveFrames[displayId]
+    usePlayground.setState(state => ({ liveFrames: { ...state.liveFrames, [displayId]: frame } }))
+    // A frame can keep its predecessor's preview while its pixels load.
+    if (previous?.bitmap !== frame.bitmap)
+      previous?.bitmap?.close()
+    if (previous?.preview !== frame.preview)
+      previous?.preview?.close()
+  },
+  setMode(next: PlaygroundMode): void {
+    const state = usePlayground.getState()
+    if (state.mode === next)
+      return
+    savedHistory[state.mode] = pickHistory(state)
+    usePlayground.setState({ ...savedHistory[next], mode: next })
+  },
+  toggleBreakpoint: (line: number) => active().toggleBreakpoint(line),
 }
 
 /** Epoch milliseconds with sub-millisecond precision; the worker uses the same basis. */
 export function nowMs(): number {
   return performance.timeOrigin + performance.now()
-}
-
-function emptyRunHistory() {
-  return {
-    binds: [],
-    calls: [],
-    executedLines: [],
-    focuses: [],
-    marks: [],
-    seqAt: [],
-    steps: [],
-    timings: emptyTimings,
-  }
 }

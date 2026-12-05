@@ -8,8 +8,9 @@ import { Empty } from '../../components/Empty'
 import { IconButton } from '../../components/IconButton'
 import { TabBar } from '../../components/TabBar'
 import { refHint } from '../../handles'
+import { actions, usePlayground } from '../../store'
 import { bindingsOf, consumersOf, cursorSeq, varsAt } from '../../timeline'
-import { useWorkspace, useWorkspaceState } from '../workbench/workspace-context'
+import { refreshAxTree } from '../desktop/desktop'
 import { MethodDocs } from './MethodDocs'
 import { ResourcePreview } from './ResourcePreview'
 import { RefChip, ValueView } from './ValueView'
@@ -23,11 +24,10 @@ interface RefGroup {
 }
 
 /** Right-hand inspector: the selected handle with its lineage, and the AX tree. */
-export function Inspector({ refreshAxTree }: { refreshAxTree: () => Promise<void> }) {
-  const { store } = useWorkspace()
-  const tab = useWorkspaceState(state => state.inspectorTab)
+export function Inspector() {
+  const tab = usePlayground(state => state.inspectorTab)
   return (
-    <Tabs.Root className="bg-surface-1 flex flex-col h-full" onValueChange={value => store.setState({ inspectorTab: value as InspectorTab })} value={tab}>
+    <Tabs.Root className="bg-surface-1 flex flex-col h-full" onValueChange={value => usePlayground.setState({ inspectorTab: value as InspectorTab })} value={tab}>
       <TabBar
         tabs={[
           { label: 'Handle', value: 'handle' },
@@ -37,22 +37,21 @@ export function Inspector({ refreshAxTree }: { refreshAxTree: () => Promise<void
       />
       <Tabs.Panel className="flex-1 min-h-0" value="handle"><HandlePanel /></Tabs.Panel>
       <Tabs.Panel className="flex-1 min-h-0" value="call"><CallPanel /></Tabs.Panel>
-      <Tabs.Panel className="flex-1 min-h-0" value="ax"><AxTreePanel refreshAxTree={refreshAxTree} /></Tabs.Panel>
+      <Tabs.Panel className="flex-1 min-h-0" value="ax"><AxTreePanel /></Tabs.Panel>
     </Tabs.Root>
   )
 }
 
 /** Bound values as of the time cursor (latest when following), plus persisted top-level names. */
 export function VariablesPanel() {
-  const { store } = useWorkspace()
-  const vars = useWorkspaceState(state => state.vars)
-  const binds = useWorkspaceState(state => state.binds)
-  const cursor = useWorkspaceState(cursorSeq)
-  const following = useWorkspaceState(state => state.cursor === null)
+  const vars = usePlayground(state => state.vars)
+  const binds = usePlayground(state => state.binds)
+  const cursor = usePlayground(cursorSeq)
+  const following = usePlayground(state => state.cursor === null)
   const entries = useMemo(() => {
-    const asOf = binds.length > 0 ? varsAt(store.getState(), cursor) : {}
+    const asOf = binds.length > 0 ? varsAt(usePlayground.getState(), cursor) : {}
     return Object.entries(following ? { ...asOf, ...vars } : asOf)
-  }, [binds, cursor, following, store, vars])
+  }, [binds, cursor, following, vars])
 
   if (entries.length === 0)
     return <Empty>Declared names show up here; scrub the timeline to see them at any moment.</Empty>
@@ -77,7 +76,6 @@ function AxRow({ collapsed, depth, node, onToggle, selectedPath }: {
   onToggle: (path: string) => void
   selectedPath: null | string
 }) {
-  const { store } = useWorkspace()
   const ref = useRef<HTMLDivElement>(null)
   const isSelected = node.path === selectedPath
   // Ancestors of the selected node stay open so a canvas pick is always visible.
@@ -92,8 +90,8 @@ function AxRow({ collapsed, depth, node, onToggle, selectedPath }: {
     <>
       <div
         className={`pr-2 flex gap-1 h-6 cursor-default whitespace-nowrap items-center ${isSelected ? 'bg-accent/18' : 'hover:bg-surface-2'}`}
-        onClick={() => store.setState({ selectedAxPath: node.path })}
-        onMouseEnter={() => store.setState({ hoveredRect: node.frame ?? null })}
+        onClick={() => usePlayground.setState({ selectedAxPath: node.path })}
+        onMouseEnter={() => usePlayground.setState({ hoveredRect: node.frame ?? null })}
         ref={ref}
         style={{ paddingLeft: 8 + depth * 14 }}
       >
@@ -119,11 +117,10 @@ function AxRow({ collapsed, depth, node, onToggle, selectedPath }: {
   )
 }
 
-function AxTreePanel({ refreshAxTree }: { refreshAxTree: () => Promise<void> }) {
-  const { store } = useWorkspace()
-  const tree = useWorkspaceState(state => state.axTree)
-  const backend = useWorkspaceState(state => state.backend)
-  const selectedPath = useWorkspaceState(state => state.selectedAxPath)
+function AxTreePanel() {
+  const tree = usePlayground(state => state.axTree)
+  const backend = usePlayground(state => state.backend)
+  const selectedPath = usePlayground(state => state.selectedAxPath)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const selected = tree && selectedPath ? findNode(tree, selectedPath) : undefined
 
@@ -141,7 +138,7 @@ function AxTreePanel({ refreshAxTree }: { refreshAxTree: () => Promise<void> }) 
         <span className="flex-1">Hover to highlight · click the canvas to pick</span>
         <IconButton hint="Refresh the accessibility tree" icon="i-ph-arrows-clockwise" onClick={() => void refreshAxTree()} />
       </div>
-      <div className="text-[12.5px] font-mono py-1 flex-1 min-h-0 overflow-auto" onMouseLeave={() => store.setState({ hoveredRect: null })}>
+      <div className="text-[12.5px] font-mono py-1 flex-1 min-h-0 overflow-auto" onMouseLeave={() => usePlayground.setState({ hoveredRect: null })}>
         {tree
           ? (
               <AxRow
@@ -172,9 +169,8 @@ function AxTreePanel({ refreshAxTree }: { refreshAxTree: () => Promise<void> }) 
 
 /** The selected call: arguments, outcome, and every handle it produced (filterable). */
 function CallPanel() {
-  const { actions } = useWorkspace()
-  const call = useWorkspaceState(state => state.calls.find(candidate => candidate.id === state.selectedCallId))
-  const resources = useWorkspaceState(state => state.resources)
+  const call = usePlayground(state => state.calls.find(candidate => candidate.id === state.selectedCallId))
+  const resources = usePlayground(state => state.resources)
   const [query, setQuery] = useState('')
   const refs = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -313,11 +309,10 @@ function groupByApp(refs: string[], resources: Record<string, Resource>): RefGro
 }
 
 function HandlePanel() {
-  const { actions } = useWorkspace()
-  const selectedRef = useWorkspaceState(state => state.selectedRef)
-  const resource = useWorkspaceState(state => (state.selectedRef ? state.resources[state.selectedRef] : undefined))
-  const calls = useWorkspaceState(state => state.calls)
-  const binds = useWorkspaceState(state => state.binds)
+  const selectedRef = usePlayground(state => state.selectedRef)
+  const resource = usePlayground(state => (state.selectedRef ? state.resources[state.selectedRef] : undefined))
+  const calls = usePlayground(state => state.calls)
+  const binds = usePlayground(state => state.binds)
   const producer = resource?.callId === undefined ? undefined : calls.find(call => call.id === resource.callId)
   const consumers = useMemo(() => (selectedRef ? consumersOf(calls, selectedRef) : []), [selectedRef, calls])
   const bindings = useMemo(() => (selectedRef ? bindingsOf(binds, selectedRef) : []), [selectedRef, binds])
@@ -372,7 +367,6 @@ function HandlePanel() {
 }
 
 function LineageRow({ label, seq, text }: { label: string, seq: number, text: string }) {
-  const { actions } = useWorkspace()
   return (
     <button
       className="px-1.5 py-1 text-left rounded flex gap-2 cursor-pointer items-center hover:bg-surface-2"

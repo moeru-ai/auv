@@ -1,4 +1,4 @@
-import { createSandboxRunner, installSandboxTimers } from '@auv-js/sandbox-bridge'
+import { createSandboxRunner, installSandboxTimers } from '../../runtime/sandbox-bridge'
 
 export {
   above,

@@ -1,15 +1,15 @@
 import type { CodeModeRequest, CodemodeResult } from '@exterioragentprotocol/sdk/client/codemode'
 
 import type { RunOutcomeKind } from '../../backend/types'
-
-import { createSandboxRunnerHost } from '@auv-js/sandbox-bridge'
+import type { SandboxGlobal } from '../../runtime/sandbox-bridge'
 
 import { recordCall } from '../../runtime/record-call'
-import { nowMs } from '../../store'
+import { createSandboxRunnerHost, createSandboxTimerGlobal } from '../../runtime/sandbox-bridge'
+import { agentHistory, nowMs } from '../../store'
+import { refreshAxTree } from '../desktop/desktop'
 import { reserveDevice, withDeviceRun } from '../device/device-target'
-import { agentDesktop, agentWorkspace } from './agent-workspace'
 
-const { actions, store } = agentWorkspace
+const { actions } = agentHistory
 const runStatus = { canceled: 'stopped', failed: 'error', succeeded: 'done' } as const
 let nextSourceId = 1
 let active: AbortController | undefined
@@ -25,7 +25,7 @@ export function resetAgentExecution(): void {
 
 export async function runAgent(
   { code, signal }: CodeModeRequest,
-  execute: (host: ReturnType<typeof createSandboxRunnerHost>, signal: AbortSignal) => Promise<CodemodeResult>,
+  execute: (host: { globals: SandboxGlobal[] }, signal: AbortSignal) => Promise<CodemodeResult>,
 ): Promise<CodemodeResult> {
   signal.throwIfAborted()
   const release = reserveDevice()
@@ -44,11 +44,12 @@ export async function runAgent(
       if (!reset.signal.aborted)
         actions.patchRun({ runId: access?.route.runId, status: 'running' })
       const host = createSandboxRunnerHost(access, cancellation, start =>
-        recordCall(agentWorkspace, run, start, { hit: 1, line: null, source }, nextSeq, reset.signal))
+        recordCall(agentHistory, run, start, { hit: 1, line: null, source }, nextSeq, reset.signal))
+      const globals = [...host.globals, createSandboxTimerGlobal(cancellation)]
       try {
         const result = cancellation.aborted
           ? canceledResult()
-          : cancelSuccessfulResult(await execute(host, cancellation), cancellation)
+          : cancelSuccessfulResult(await execute({ globals }, cancellation), cancellation)
         const outcome = executionOutcome(result, cancellation)
         if (!reset.signal.aborted)
           publishExecution(result, outcome)
@@ -70,7 +71,7 @@ export async function runAgent(
     active = undefined
     release()
     if (!reset.signal.aborted)
-      void agentDesktop.refreshAxTree().catch(() => {})
+      void refreshAxTree().catch(() => {})
   }
 }
 
@@ -87,7 +88,7 @@ function executionOutcome(result: CodemodeResult, signal: AbortSignal): RunOutco
 }
 
 function nextSeq(): number {
-  const seq = store.getState().seqAt.length
+  const seq = agentHistory.get().seqAt.length
   actions.appendEvents([], [], [[seq, nowMs()]])
   return seq
 }

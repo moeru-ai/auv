@@ -78,6 +78,9 @@ catalogs:
     '@eslint-react/eslint-plugin':
       specifier: ^3.0.0
       version: 3.0.0
+    '@exodus/bytes':
+      specifier: 1.15.1
+      version: 1.15.1
     '@exterioragentprotocol/sdk':
       specifier: https://pkg.pr.new/lulu0119/exterior/@exterioragentprotocol/sdk@ad5e16135ef4dcddbeff9d29e49c6afde3c0b2e4
       version: 0.0.0-preview-ad5e161
@@ -99,6 +102,12 @@ catalogs:
     '@lezer/highlight':
       specifier: ^1.2.5
       version: 1.2.5
+    '@modelcontextprotocol/client':
+      specifier: 2.4.0
+      version: 2.4.0
+    '@modelcontextprotocol/server':
+      specifier: 2.4.0
+      version: 2.4.0
     '@moeru/eslint-config':
       specifier: ^0.1.0-beta.20
       version: 0.1.0-beta.20
@@ -156,6 +165,9 @@ catalogs:
     es-toolkit:
       specifier: ^1.50.0
       version: 1.50.0
+    esbuild:
+      specifier: 0.28.1
+      version: 0.28.1
     eslint:
       specifier: ^10.8.1
       version: 10.8.1
@@ -168,6 +180,9 @@ catalogs:
     eslint-plugin-slop:
       specifier: 0.1.3
       version: 0.1.3
+    headers-polyfill:
+      specifier: 5.0.1
+      version: 5.0.1
     magic-string:
       specifier: ^1.4.2
       version: 1.4.2
@@ -234,6 +249,9 @@ catalogs:
     vite:
       specifier: ^8.1.0
       version: 8.1.4
+    zod:
+      specifier: ^4.6.5
+      version: 4.6.5
     zustand:
       specifier: ^5.0.15
       version: 5.0.15
@@ -345,9 +363,6 @@ importers:
       '@assistant-ui/react-markdown':
         specifier: 'catalog:'
         version: 0.14.24(@assistant-ui/react@0.15.26(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      '@auv-js/sandbox-bridge':
-        specifier: workspace:*
-        version: link:../../js/packages/sandbox-bridge
       '@auv-js/sdk':
         specifier: workspace:*
         version: link:../../js/packages/sdk
@@ -430,7 +445,7 @@ importers:
         specifier: 'catalog:'
         version: 6.0.3
       zod:
-        specifier: ^4.6.5
+        specifier: 'catalog:'
         version: 4.6.5
       zustand:
         specifier: 'catalog:'
@@ -440,16 +455,16 @@ importers:
         specifier: 'catalog:'
         version: 3.0.0(eslint@10.8.1(jiti@2.7.0))(typescript@6.0.3)
       '@exodus/bytes':
-        specifier: 1.15.1
+        specifier: 'catalog:'
         version: 1.15.1
       '@iconify-json/ph':
         specifier: 'catalog:'
         version: 1.2.2
       '@modelcontextprotocol/client':
-        specifier: 2.4.0
+        specifier: 'catalog:'
         version: 2.4.0
       '@modelcontextprotocol/server':
-        specifier: 2.4.0
+        specifier: 'catalog:'
         version: 2.4.0
       '@moeru/eslint-config':
         specifier: 'catalog:'
@@ -467,7 +482,7 @@ importers:
         specifier: 'catalog:'
         version: 6.1.1(vite@8.1.4(@types/node@26.1.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.12)(yaml@2.9.0))
       esbuild:
-        specifier: 0.28.1
+        specifier: 'catalog:'
         version: 0.28.1
       eslint:
         specifier: 'catalog:'
@@ -479,7 +494,7 @@ importers:
         specifier: 'catalog:'
         version: 0.5.7(eslint@10.8.1(jiti@2.7.0))
       headers-polyfill:
-        specifier: 5.0.1
+        specifier: 'catalog:'
         version: 5.0.1
       oxlint:
         specifier: 'catalog:'
@@ -561,15 +576,6 @@ importers:
   js/packages/cli/npm/win32-arm64-msvc: {}
 
   js/packages/cli/npm/win32-x64-msvc: {}
-
-  js/packages/sandbox-bridge:
-    dependencies:
-      '@auv-js/sdk':
-        specifier: workspace:*
-        version: link:../sdk
-      '@bufbuild/protobuf':
-        specifier: 'catalog:'
-        version: 2.13.0
 
   js/packages/sdk:
     dependencies:
