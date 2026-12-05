@@ -1,4 +1,4 @@
-import { createSandboxRunner, installSandboxTimers } from '../../runtime/sandbox-bridge'
+import { createSandboxRunner } from '../../runtime/sandbox-bridge'
 
 export {
   above,
@@ -35,5 +35,4 @@ export {
   WindowStateTarget,
 } from '@auv-js/sdk'
 
-installSandboxTimers()
 export const auv = createSandboxRunner()

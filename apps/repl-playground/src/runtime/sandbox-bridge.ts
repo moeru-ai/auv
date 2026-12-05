@@ -42,7 +42,6 @@ declare function runnerCall(request: UnaryRequest): Promise<UnaryReply>
 declare function runnerCall(request: StreamOpenRequest): Promise<StreamOpenReply>
 declare function runnerCall(request: StreamNextRequest): Promise<StreamNextReply>
 declare function runnerCall(request: StreamControlRequest | StreamSendRequest): Promise<StreamVoidReply>
-declare function sandboxWait(delay: number): Promise<null>
 
 const DRIVER_METHOD_PATTERN = /^\/auv\.api\.driver\.(?:\w+\.)+[A-Za-z]\w*\/[A-Za-z]\w*$/
 
@@ -239,50 +238,4 @@ export function createSandboxRunnerHost(access: RunnerAccess | undefined, runSig
       name: 'runnerCall',
     }],
   }
-}
-
-/** Host-side timer global kept separate from the AUV Runner RPC bridge. */
-export function createSandboxTimerGlobal(runSignal: AbortSignal): SandboxGlobal {
-  return {
-    async execute(delay: unknown, context: { signal: AbortSignal }): Promise<null> {
-      const signal = AbortSignal.any([context.signal, runSignal])
-      signal.throwIfAborted()
-      if (typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)
-        throw new TypeError('Invalid timer delay.')
-      return await wait(delay, signal)
-    },
-    name: 'sandboxWait',
-  }
-}
-
-/** Installs `setTimeout` / `clearTimeout` in QuickJS backed by the host `sandboxWait` global. */
-export function installSandboxTimers(): void {
-  const timers = new Set<number>()
-  let nextTimer = 0
-  Object.assign(globalThis, {
-    clearTimeout: (id: number) => timers.delete(id),
-    setTimeout(callback: () => void, delay = 0) {
-      const id = ++nextTimer
-      timers.add(id)
-      void sandboxWait(delay).then(() => {
-        if (timers.delete(id))
-          callback()
-      }, () => timers.delete(id))
-      return id
-    },
-  })
-}
-
-function wait(delay: number, signal: AbortSignal): Promise<null> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort)
-      resolve(null)
-    }, delay)
-    function abort() {
-      clearTimeout(timer)
-      reject(signal.reason)
-    }
-    signal.addEventListener('abort', abort, { once: true })
-  })
 }

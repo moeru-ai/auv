@@ -136,7 +136,7 @@ describe('playground execute MCP tool', () => {
     await vi.waitFor(() => expect(execution.runAgent.mock.lastCall?.[0].code).toBe('await operation()'))
     const signal = execution.runAgent.mock.lastCall?.[0].signal as AbortSignal
     expect(await client.callTool({ arguments: { code: 'text(1)' }, name: 'execute' })).toMatchObject({
-      content: [{ text: 'Another playground execution is running.' }],
+      content: [{ text: 'Another execution is running.' }],
       isError: true,
     })
     expect(execution.runAgent).toHaveBeenCalledOnce()

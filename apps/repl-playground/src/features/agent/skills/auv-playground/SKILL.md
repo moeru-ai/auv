@@ -18,7 +18,7 @@ await counter.click(matches[0])
 text((await counter.findText('Count:')).matches.map(match => match.text))
 ```
 
-For a visual result, fetch pixels explicitly with a bounded size.
+For a visual result, fetch pixels explicitly with a bounded size. Clicks use logical coordinates: project coordinates from a resized screenshot through the capture's bounds, scale, and resize dimensions before clicking.
 
 ```js
 const win = await auv.windows.resolve({ frontmost: true })

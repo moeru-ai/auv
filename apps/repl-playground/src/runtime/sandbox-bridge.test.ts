@@ -4,7 +4,7 @@ import { AuvRpcError } from '@auv-js/sdk'
 import { base64Encode } from '@bufbuild/protobuf/wire'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
-import { createSandboxRunner, createSandboxRunnerHost, createSandboxTimerGlobal } from './sandbox-bridge'
+import { createSandboxRunner, createSandboxRunnerHost } from './sandbox-bridge'
 
 const method = '/auv.api.driver.v1.WindowService/ScrollWindowUntil'
 const begin = Uint8Array.of(10, 1, 2)
@@ -31,8 +31,8 @@ function fixture(
   return { duplex, execute, execution, finish, record, unary }
 }
 
-it('records a unary call and cancels timers through the separate timer global', async () => {
-  const { execute, execution, finish, unary } = fixture(() => {
+it('records a unary call through runnerCall', async () => {
+  const { execute, finish, unary } = fixture(() => {
     throw new Error('Unexpected stream.')
   })
   const unaryMethod = '/auv.api.driver.v1.WindowService/GetWindow'
@@ -42,11 +42,6 @@ it('records a unary call and cancels timers through the separate timer global', 
   expect(finish).toHaveBeenCalledExactlyOnceWith({
     exchange: [{ request: begin }, { response: update }],
   })
-
-  const timer = createSandboxTimerGlobal(execution.signal)
-  const canceled = expect(timer.execute(60_000, { signal: execution.signal })).rejects.toMatchObject({ name: 'AbortError' })
-  execution.abort()
-  await canceled
 })
 
 it('preserves AuvRpcError and rpcCode across the sandbox boundary', async () => {

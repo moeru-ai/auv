@@ -4,7 +4,7 @@ import type { RunOutcomeKind } from '../../backend/types'
 import type { SandboxGlobal } from '../../runtime/sandbox-bridge'
 
 import { recordCall } from '../../runtime/record-call'
-import { createSandboxRunnerHost, createSandboxTimerGlobal } from '../../runtime/sandbox-bridge'
+import { createSandboxRunnerHost } from '../../runtime/sandbox-bridge'
 import { agentHistory, nowMs } from '../../store'
 import { refreshAxTree } from '../desktop/desktop'
 import { reserveDevice, withDeviceRun } from '../device/device-target'
@@ -45,11 +45,10 @@ export async function runAgent(
         actions.patchRun({ runId: access?.route.runId, status: 'running' })
       const host = createSandboxRunnerHost(access, cancellation, start =>
         recordCall(agentHistory, run, start, { hit: 1, line: null, source }, nextSeq, reset.signal))
-      const globals = [...host.globals, createSandboxTimerGlobal(cancellation)]
       try {
         const result = cancellation.aborted
           ? canceledResult()
-          : cancelSuccessfulResult(await execute({ globals }, cancellation), cancellation)
+          : cancelSuccessfulResult(await execute(host, cancellation), cancellation)
         const outcome = executionOutcome(result, cancellation)
         if (!reset.signal.aborted)
           publishExecution(result, outcome)
