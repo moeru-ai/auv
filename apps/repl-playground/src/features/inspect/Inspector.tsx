@@ -8,9 +8,9 @@ import { Empty } from '../../components/Empty'
 import { IconButton } from '../../components/IconButton'
 import { TabBar } from '../../components/TabBar'
 import { refHint } from '../../handles'
-import { session } from '../../runtime/session'
 import { actions, usePlayground } from '../../store'
 import { bindingsOf, consumersOf, cursorSeq, varsAt } from '../../timeline'
+import { refreshAxTree } from '../desktop/desktop'
 import { MethodDocs } from './MethodDocs'
 import { ResourcePreview } from './ResourcePreview'
 import { RefChip, ValueView } from './ValueView'
@@ -136,7 +136,7 @@ function AxTreePanel() {
     <div className="flex flex-col h-full">
       <div className="text-[11.5px] text-fg-subtle px-2 border-b border-line flex shrink-0 gap-1 h-8 items-center">
         <span className="flex-1">Hover to highlight · click the canvas to pick</span>
-        <IconButton hint="Refresh the accessibility tree" icon="i-ph-arrows-clockwise" onClick={() => void session.refreshAxTree()} />
+        <IconButton hint="Refresh the accessibility tree" icon="i-ph-arrows-clockwise" onClick={() => void refreshAxTree()} />
       </div>
       <div className="text-[12.5px] font-mono py-1 flex-1 min-h-0 overflow-auto" onMouseLeave={() => usePlayground.setState({ hoveredRect: null })}>
         {tree
@@ -199,13 +199,19 @@ function CallPanel() {
             title="Move the time cursor to this call"
             type="button"
           >
-            {`${call.line === null ? '' : `L${call.line} `}#${call.hit} · seq ${call.seq}`}
+            {`${call.source ? `S${call.source.id} · ` : ''}${call.line === null ? '' : `L${call.line} `}#${call.hit} · seq ${call.seq}`}
           </button>
         </div>
         <div className="text-[11.5px] text-fg-subtle font-mono">
           {`${call.status}${duration === undefined ? '' : ` · ${duration}ms`} · ${call.effect}`}
         </div>
         <MethodDocs call={call} key={call.id} />
+        {call.source && (
+          <details className="text-[11.5px]">
+            <summary className="text-fg-muted cursor-pointer">{`Script ${call.source.id} source`}</summary>
+            <pre className="font-mono mt-2 max-h-48 whitespace-pre-wrap [overflow-wrap:anywhere] overflow-auto">{call.source.code}</pre>
+          </details>
+        )}
         {call.args.length > 0 && (
           <div className="flex flex-col gap-1">
             <div className="panel-title">Arguments</div>

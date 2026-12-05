@@ -95,6 +95,7 @@ function CallRow({ call, future, hovered, index, selected, share }: { call: Call
     >
       <td className="text-fg-subtle leading-5 font-mono py-1.5 pl-3 text-right w-8">{index}</td>
       <td className="leading-5 px-2 py-1.5 w-20 whitespace-nowrap">
+        {call.source && <span className="text-[11px] text-fg-subtle mr-1" title={`Script ${call.source.id}`}>{`S${call.source.id}`}</span>}
         {call.line !== null && <span className="text-[11px] text-fg-muted font-mono px-1.5 py-0.5 rounded bg-surface-2">{`L${call.line}`}</span>}
         {call.hit > 1 && <span className="text-[11px] text-fg-subtle font-mono ml-1">{`#${call.hit}`}</span>}
       </td>

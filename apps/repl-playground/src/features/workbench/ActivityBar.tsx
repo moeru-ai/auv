@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react'
 import { IconButton } from '../../components/IconButton'
 import { session } from '../../runtime/session'
 import { actions, usePlayground } from '../../store'
-import { resetMockDesktop } from '../device/devices'
+import { resetAgentExecution } from '../agent/agent-execution'
+import { setLive } from '../desktop/desktop'
 
 const THEME_KEY = 'auv-playground:theme'
 
@@ -11,6 +12,7 @@ const THEME_KEY = 'auv-playground:theme'
 export function ActivityBar() {
   const live = usePlayground(state => state.live)
   const connected = usePlayground(state => state.backend !== null)
+  const mode = usePlayground(state => state.mode)
   const pins = usePlayground(state => state.pins.length)
   const [theme, setTheme] = useState<'dark' | 'light' | 'system'>(() => {
     try {
@@ -42,7 +44,7 @@ export function ActivityBar() {
         disabled={!connected}
         hint={live ? 'Stop live desktop view' : 'Live desktop view'}
         icon="i-ph-broadcast"
-        onClick={() => session.setLive(!live)}
+        onClick={() => setLive(!live)}
         side="right"
       />
       <IconButton
@@ -54,12 +56,13 @@ export function ActivityBar() {
       />
       <div className="flex-1" />
       <IconButton
-        hint="Reset: terminate the worker, clear REPL state, and restore the mock desktop"
+        hint={mode === 'agent' ? 'Cancel execution and clear Agent run history' : 'Reset: terminate the worker and clear REPL state'}
         icon="i-ph-arrow-counter-clockwise"
         onClick={() => {
-          session.reset()
-          // The mock desktop keeps state across runs like a real one; reset restores it.
-          void resetMockDesktop()
+          if (mode === 'agent')
+            resetAgentExecution()
+          else
+            void session.reset()
         }}
         side="right"
       />
