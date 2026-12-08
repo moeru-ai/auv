@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn input_action_status_preserves_original_category_and_native_progress() {
+  let action = auv_driver::InputActionResult::single_success(auv_driver::InputDeliveryPath::AxFocus);
+  let status = driver_status(auv_driver::DriverError::InputAction {
+    cause: Box::new(auv_driver::DriverError::PermissionDenied {
+      permission: "UI Automation",
+      message: Some("readback denied".into()),
+      recovery: None,
+    }),
+    progress: auv_driver::InputActionProgress::Submitted { action },
+  });
+  assert_eq!(status.code(), tonic::Code::PermissionDenied);
+  assert!(status.message().contains("readback denied"));
+  let failure = auv_api_proto::input_action_failure::failure(&status).expect("rich failure receipt");
+  let Some(proto::input_action_failure::Progress::Submitted(action)) = failure.progress else {
+    panic!("submitted progress was lost");
+  };
+  assert!(!action.verified);
+  assert!(action.attempts[0].succeeded);
+}
+
+#[tokio::test]
+async fn malformed_focus_rpc_returns_explicit_zero_delivery_progress() {
+  let service = LocalAccessibilityService {
+    session: auv::local::open().expect("local session without input"),
+  };
+  let status = service.focus_text(Request::new(proto::FocusTextRequest::default())).await.expect_err("missing selector");
+  assert_eq!(status.code(), tonic::Code::InvalidArgument);
+  assert!(matches!(
+    auv_api_proto::input_action_failure::failure(&status).unwrap().progress,
+    Some(proto::input_action_failure::Progress::NotDelivered(()))
+  ));
+}
+
 fn test_capture_store() -> CaptureStore {
   CaptureStore::new(CaptureStoreOptions::default())
 }
@@ -143,26 +177,66 @@ fn application_request_validation_rejects_blank_application_id_and_invalid_durat
 #[test]
 fn accessibility_request_validation_rejects_malformed_selector_before_native_capture() {
   for request in [
-    macos_proto::FocusTextRequest::default(),
-    macos_proto::FocusTextRequest {
+    proto::FocusTextRequest::default(),
+    proto::FocusTextRequest {
       application: "com.example.Editor".to_string(),
-      selector: Some(macos_proto::focus_text_request::Selector::Query("".to_string())),
+      selector: Some(proto::focus_text_request::Selector::Query("".to_string())),
       ..Default::default()
     },
-    macos_proto::FocusTextRequest {
+    proto::FocusTextRequest {
       application: "com.example.Editor".to_string(),
-      selector: Some(macos_proto::focus_text_request::Selector::Path("  ".to_string())),
+      selector: Some(proto::focus_text_request::Selector::Path("  ".to_string())),
       ..Default::default()
     },
-    macos_proto::FocusTextRequest {
+    proto::FocusTextRequest {
       application: "com.example.Editor".to_string(),
-      selector: Some(macos_proto::focus_text_request::Selector::Query("Search".to_string())),
+      selector: Some(proto::focus_text_request::Selector::Query("Search".to_string())),
       expected_role: Some("".to_string()),
       ..Default::default()
     },
   ] {
     assert_eq!(focus_text_options_from_proto(request).expect_err("malformed focus request").code(), tonic::Code::InvalidArgument);
   }
+}
+
+// ROOT CAUSE:
+//
+// A Driver could confirm focus readback, but InputActionResult's wire shape
+// omitted verified and the client restored false. The selected Runner then
+// disagreed with the same direct operation about its verification evidence.
+#[test]
+fn input_action_wire_preserves_confirmed_readback() {
+  let mut expected = auv_driver::InputActionResult::single_success(auv_driver::InputDeliveryPath::AxFocus);
+  expected.verified = true;
+  let wire = input_action_to_proto(expected.clone()).expect("encode confirmed action");
+  let actual = auv::client::runner::input_action_result_from_proto(wire).expect("decode confirmed action");
+  assert_eq!(actual, expected);
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn shared_accessibility_service_preserves_windows_missing_app_and_path_refusals() {
+  let service = LocalAccessibilityService {
+    session: auv::local::open().expect("local session without input"),
+  };
+  let error = service
+    .focus_text(Request::new(proto::FocusTextRequest {
+      application: "auv-nonexistent-focus-fixture-a7b74d5a.exe".into(),
+      selector: Some(proto::focus_text_request::Selector::Query("Search".into())),
+      expected_role: None,
+    }))
+    .await
+    .expect_err("missing application cannot receive input");
+  assert_eq!(error.code(), tonic::Code::NotFound);
+  let error = service
+    .focus_text(Request::new(proto::FocusTextRequest {
+      application: "auv-nonexistent-focus-fixture-a7b74d5a.exe".into(),
+      selector: Some(proto::focus_text_request::Selector::Path("0/0".into())),
+      expected_role: None,
+    }))
+    .await
+    .expect_err("raw child path cannot receive input");
+  assert_eq!(error.code(), tonic::Code::Unimplemented);
 }
 
 #[test]
@@ -264,9 +338,7 @@ fn windows_not_found_media_session_maps_to_not_found() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_unsupported_media_backend_maps_to_unimplemented() {
-  let status = windows_media_control_status(auv_driver::DriverError::Unsupported {
-    operation: "media controls",
-  });
+  let status = windows_media_control_status(auv_driver::DriverError::unsupported("media controls"));
   assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
@@ -274,8 +346,8 @@ fn windows_unsupported_media_backend_maps_to_unimplemented() {
 #[tokio::test]
 #[ignore = "live SMTC media control trial through the Runner route against an active media session"]
 async fn live_windows_runner_media_control_parity() {
-  use auv_api_proto::auv::api::driver::macos::v1::media_control_service_client::MediaControlServiceClient;
-  use auv_api_proto::auv::api::driver::macos::v1::media_control_service_server::MediaControlServiceServer;
+  use auv_api_proto::auv::api::driver::macos::v1::media_service_client::MediaServiceClient;
+  use auv_api_proto::auv::api::driver::macos::v1::media_service_server::MediaServiceServer;
   use std::io::Write;
   use std::time::Instant;
 
@@ -287,7 +359,7 @@ async fn live_windows_runner_media_control_parity() {
 
   let server_handle = tokio::spawn(async move {
     let _ = tonic::transport::Server::builder()
-      .add_service(MediaControlServiceServer::new(LocalMediaControlService))
+      .add_service(MediaServiceServer::new(LocalMediaService))
       .serve_with_shutdown(local_addr, async {
         let _ = shutdown_rx.await;
       })
@@ -301,7 +373,7 @@ async fn live_windows_runner_media_control_parity() {
     .connect()
     .await
     .expect("connect to local runner media service");
-  let mut client = MediaControlServiceClient::new(channel);
+  let mut client = MediaServiceClient::new(channel);
 
   // NOTICE: records go to the temp dir so a rerun cannot overwrite the committed
   // evidence in docs/ai/references/driver/; copy the file there after review.
@@ -311,7 +383,7 @@ async fn live_windows_runner_media_control_parity() {
     std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&jsonl_path).expect("open jsonl output file");
 
   // 1. nowPlaying x 3
-  println!("\n=== Running mediaControl.nowPlaying via Runner Route (3 runs) ===");
+  println!("\n=== Running media.getNowPlaying via Runner Route (3 runs) ===");
   for run in 1..=3 {
     let start = Instant::now();
     let res = client.get_now_playing(macos_proto::GetNowPlayingRequest {}).await.expect("get_now_playing RPC failed").into_inner();
@@ -324,7 +396,7 @@ async fn live_windows_runner_media_control_parity() {
     );
 
     let record = serde_json::json!({
-      "command_id": "mediaControl.nowPlaying",
+      "command_id": "media.getNowPlaying",
       "route": "runner",
       "run": run,
       "redacted": "title, artist and album are the user's own music; only whether each was reported is kept",
@@ -364,14 +436,14 @@ async fn live_windows_runner_media_control_parity() {
 
   if !pre_state.is_playing {
     println!("Pre-test state was paused; starting playback first to match #342 initial conditions...");
-    let _ = client.play(macos_proto::PlayRequest {}).await.expect("initial play");
+    let _ = client.play_media(macos_proto::PlayMediaRequest {}).await.expect("initial play");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
   }
 
   // Step 1: pause
   step += 1;
   let start = Instant::now();
-  let outcome = client.pause(macos_proto::PauseRequest {}).await.expect("pause RPC").into_inner().outcome.expect("outcome");
+  let outcome = client.pause_media(macos_proto::PauseMediaRequest {}).await.expect("pause RPC").into_inner().outcome.expect("outcome");
   let wall_ms = (start.elapsed().as_secs_f64() * 1000.0).round() as u64;
   let before = outcome.before.expect("before");
   let after = outcome.after.expect("after");
@@ -384,7 +456,7 @@ async fn live_windows_runner_media_control_parity() {
   assert!(!after.is_playing, "after pause must not be playing");
   let rec_pause = serde_json::json!({
     "command": "pause",
-    "command_id": "mediaControl.pause",
+    "command_id": "media.pause",
     "route": "runner",
     "step": step,
     "before": {
@@ -409,7 +481,7 @@ async fn live_windows_runner_media_control_parity() {
   // Step 2: play
   step += 1;
   let start = Instant::now();
-  let outcome = client.play(macos_proto::PlayRequest {}).await.expect("play RPC").into_inner().outcome.expect("outcome");
+  let outcome = client.play_media(macos_proto::PlayMediaRequest {}).await.expect("play RPC").into_inner().outcome.expect("outcome");
   let wall_ms = (start.elapsed().as_secs_f64() * 1000.0).round() as u64;
   let before = outcome.before.expect("before");
   let after = outcome.after.expect("after");
@@ -422,7 +494,7 @@ async fn live_windows_runner_media_control_parity() {
   assert!(after.is_playing, "after play must be playing");
   let rec_play = serde_json::json!({
     "command": "play",
-    "command_id": "mediaControl.play",
+    "command_id": "media.play",
     "route": "runner",
     "step": step,
     "before": {
@@ -451,7 +523,8 @@ async fn live_windows_runner_media_control_parity() {
   // Step 3: next
   step += 1;
   let start = Instant::now();
-  let outcome = client.next_track(macos_proto::NextTrackRequest {}).await.expect("next RPC").into_inner().outcome.expect("outcome");
+  let outcome =
+    client.skip_to_next_track(macos_proto::SkipToNextTrackRequest {}).await.expect("next RPC").into_inner().outcome.expect("outcome");
   let wall_ms = (start.elapsed().as_secs_f64() * 1000.0).round() as u64;
   let before = outcome.before.expect("before");
   let after = outcome.after.expect("after");
@@ -461,7 +534,7 @@ async fn live_windows_runner_media_control_parity() {
   assert!(track_changed, "track must change on next");
   let rec_next = serde_json::json!({
     "command": "next",
-    "command_id": "mediaControl.next",
+    "command_id": "media.skipToNextTrack",
     "route": "runner",
     "step": step,
     "before": {
@@ -486,8 +559,13 @@ async fn live_windows_runner_media_control_parity() {
   // Step 4: previous
   step += 1;
   let start = Instant::now();
-  let outcome =
-    client.previous_track(macos_proto::PreviousTrackRequest {}).await.expect("previous RPC").into_inner().outcome.expect("outcome");
+  let outcome = client
+    .skip_to_previous_track(macos_proto::SkipToPreviousTrackRequest {})
+    .await
+    .expect("previous RPC")
+    .into_inner()
+    .outcome
+    .expect("outcome");
   let wall_ms = (start.elapsed().as_secs_f64() * 1000.0).round() as u64;
   let before = outcome.before.expect("before");
   let after = outcome.after.expect("after");
@@ -500,7 +578,7 @@ async fn live_windows_runner_media_control_parity() {
   assert!(outcome.verified, "previous must be verified");
   let rec_prev = serde_json::json!({
     "command": "previous",
-    "command_id": "mediaControl.previous",
+    "command_id": "media.skipToPreviousTrack",
     "route": "runner",
     "step": step,
     "before": {
@@ -539,8 +617,13 @@ async fn live_windows_runner_media_control_parity() {
   // Step 5: togglePlayPause
   step += 1;
   let start = Instant::now();
-  let outcome =
-    client.toggle_play_pause(macos_proto::TogglePlayPauseRequest {}).await.expect("toggle RPC").into_inner().outcome.expect("outcome");
+  let outcome = client
+    .toggle_media_playback(macos_proto::ToggleMediaPlaybackRequest {})
+    .await
+    .expect("toggle RPC")
+    .into_inner()
+    .outcome
+    .expect("outcome");
   let wall_ms = (start.elapsed().as_secs_f64() * 1000.0).round() as u64;
   let before = outcome.before.expect("before");
   let after = outcome.after.expect("after");
@@ -553,7 +636,7 @@ async fn live_windows_runner_media_control_parity() {
   assert_ne!(before.is_playing, after.is_playing, "playing state must flip");
   let rec_toggle = serde_json::json!({
     "command": "toggle",
-    "command_id": "mediaControl.togglePlayPause",
+    "command_id": "media.togglePlayback",
     "route": "runner",
     "step": step,
     "before": {
@@ -893,6 +976,7 @@ fn window_scoped_positions_convert_with_the_current_window_frame() {
     coordinate_space: auv_driver::CoordinateSpace::Screen,
     is_main: true,
     is_visible: true,
+    state: Default::default(),
   };
   let no_display = |id: &str| -> Result<auv_driver::Point, Status> { panic!("unexpected display lookup for {id}") };
   let at = |x, y, coordinate_space| auv_driver::Position {
@@ -993,10 +1077,9 @@ fn overlay_shadow_mapper_preserves_native_dimensions_and_rejects_invalid_blur() 
 async fn keyboard_rpc_requires_explicit_recipient_before_delivery() {
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let error = service
-    .input_keyboard(Request::new(proto::InputKeyboardRequest {
+    .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
       inputs: vec![keyboard_press_request("a", 1)],
       ..Default::default()
     }))
@@ -1027,13 +1110,10 @@ fn keyboard_press_request(key: &str, count: u32) -> proto::KeyboardInput {
 async fn targeted_keyboard_rpc_rejects_changed_window_owner() {
   let session = auv_driver::open_local().unwrap();
   let window = session.window().list().unwrap().into_iter().find(|window| window.process_id.is_some()).unwrap();
-  let service = LocalInputService {
-    session,
-    captures: test_capture_store(),
-  };
+  let service = LocalInputService { session };
   for dry_run in [false, true] {
     let error = service
-      .input_keyboard(Request::new(proto::InputKeyboardRequest {
+      .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
         target: Some(proto::InputTarget {
           recipient: Some(proto::input_target::Recipient::Window(proto::Window {
             r#ref: Some(proto::WindowRef {
@@ -1059,10 +1139,9 @@ async fn keyboard_rpc_retains_failed_action_index_before_any_delivery() {
   use prost::Message;
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let error = service
-    .input_keyboard(Request::new(proto::InputKeyboardRequest {
+    .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
       target: Some(proto::InputTarget {
         recipient: Some(proto::input_target::Recipient::Foreground(true)),
       }),
@@ -1087,7 +1166,6 @@ async fn press_keys_rpc_uses_the_keyboard_repeat_validation_contract() {
   use prost::Message;
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let error = service
     .press_keys(Request::new(proto::PressKeysRequest {
@@ -1113,7 +1191,6 @@ async fn press_keys_rpc_uses_the_keyboard_repeat_validation_contract() {
 async fn keyboard_hold_rpc_rejects_missing_deadline_before_delivery() {
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let target = proto::InputTarget {
     recipient: Some(proto::input_target::Recipient::Foreground(true)),
@@ -1148,10 +1225,9 @@ async fn keyboard_rpc_reports_wire_validation_position_without_delivering_prefix
   use prost::Message;
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let error = service
-    .input_keyboard(Request::new(proto::InputKeyboardRequest {
+    .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
       target: Some(proto::InputTarget {
         recipient: Some(proto::input_target::Recipient::Foreground(true)),
       }),
@@ -1178,7 +1254,6 @@ mod linux_keyboard_tests {
     use auv_driver::Driver;
     let service = LocalInputService {
       session: auv_driver::LocalDriver::new().open_local().unwrap(),
-      captures: super::test_capture_store(),
     };
     let press = |key: &str| proto::KeyboardInput {
       action: Some(proto::keyboard_input::Action::Press(proto::KeyboardPress {
@@ -1194,7 +1269,7 @@ mod linux_keyboard_tests {
       recipient: Some(proto::input_target::Recipient::Foreground(true)),
     });
     let result = service
-      .input_keyboard(Request::new(proto::InputKeyboardRequest {
+      .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
         target: target.clone(),
         inputs: vec![press("a")],
         dry_run: true,
@@ -1203,7 +1278,7 @@ mod linux_keyboard_tests {
       .unwrap();
     assert!(result.into_inner().actions.is_empty());
     let error = service
-      .input_keyboard(Request::new(proto::InputKeyboardRequest {
+      .perform_keyboard_inputs(Request::new(proto::PerformKeyboardInputsRequest {
         target,
         inputs: vec![press("a"), press("invalid-key")],
         dry_run: false,
@@ -1296,7 +1371,6 @@ fn scroll_rpc_accepts_only_finite_non_zero_deltas_before_delivery() {
 async fn scroll_point_rpc_reuses_window_scroll_validation_before_delivery() {
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let position = proto::Position {
     x: 10.0,
@@ -1330,7 +1404,6 @@ async fn scroll_point_rpc_reuses_window_scroll_validation_before_delivery() {
 async fn scroll_point_rpc_rejects_a_window_position_before_delivery() {
   let service = LocalInputService {
     session: auv_driver::open_local().unwrap(),
-    captures: test_capture_store(),
   };
   let error = service
     .scroll_point(Request::new(proto::ScrollPointRequest {
@@ -1348,7 +1421,7 @@ async fn scroll_point_rpc_rejects_a_window_position_before_delivery() {
     .await
     .unwrap_err();
   assert_eq!(error.code(), tonic::Code::InvalidArgument);
-  assert!(error.message().contains("ScrollWindowPoint"), "{}", error.message());
+  assert!(error.message().contains("ScrollWindow"), "{}", error.message());
 }
 
 #[test]
@@ -1853,6 +1926,29 @@ async fn slow_feedback_does_not_block_native_motion_or_completion() {
 }
 
 #[tokio::test]
+async fn dropped_blocking_input_signals_cancellation_before_worker_release() {
+  let (started, started_rx) = tokio::sync::oneshot::channel();
+  let (release, release_rx) = std::sync::mpsc::channel();
+  let (finished, mut finished_rx) = tokio::sync::oneshot::channel();
+  let operation = tokio::spawn(run_input_blocking(move || {
+    let cancellation = auv_driver::input_cancellation::current_input_cancellation().expect("worker cancellation context");
+    assert!(started.send(cancellation.clone()).is_ok());
+    // This gate models one in-flight native provider read. Aborting the RPC
+    // cannot interrupt it, so the worker must retain its owned state.
+    release_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("release native read");
+    finished.send(cancellation.is_cancelled()).unwrap();
+    Ok(())
+  }));
+  let cancellation = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await.unwrap().unwrap();
+  operation.abort();
+  assert!(operation.await.unwrap_err().is_cancelled());
+  assert!(cancellation.is_cancelled());
+  assert!(matches!(finished_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+  release.send(()).unwrap();
+  assert!(tokio::time::timeout(std::time::Duration::from_secs(5), finished_rx).await.unwrap().unwrap());
+}
+
+#[tokio::test]
 async fn dropped_feedback_relay_wakes_and_releases_native_hold() {
   struct Receiver {
     pressed: tokio::sync::Notify,
@@ -1946,7 +2042,6 @@ async fn fetched_images_are_cached_on_the_capture_except_raw_pixels() {
   let captures = test_capture_store();
   let id = captures.insert(gradient_capture(10, 4));
   let service = LocalCaptureService {
-    session: auv_driver::open_local().unwrap(),
     captures: captures.clone(),
   };
   let request = |encoding: image_proto::ImageEncoding, max_size: Option<image_proto::PixelSize>| {

@@ -7,6 +7,12 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  # A newer push to the same pull request supersedes the older run. Runs on
+  # main are never cancelled, so every main commit keeps a complete result.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,6 +23,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: scripts/tests/render-homebrew-formula
+
+  proto-naming:
+    name: proto method naming
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      # The config enables only method-naming rules; see proto/api-linter.yaml.
+      - working-directory: proto
+        run: |
+          go run github.com/googleapis/api-linter/v2/cmd/api-linter@v2.4.1 \
+            --config api-linter.yaml -I . -I vendor --set-exit-status --output-format github \
+            $(find auv -name '*.proto' | sort)
 
   python:
     name: python checks
@@ -38,14 +59,29 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-14
+          - macos-15
           - windows-2025
     runs-on: ${{ matrix.os }}
     name: rust checks ${{ matrix.os }}
+    env:
+      # NOTICE(ci-disk): since the Rust cache (#467) restores `target/` before
+      # a full workspace test build, the Ubuntu runner ran out of disk ("No
+      # space left on device"). Line tables keep file:line in panics and
+      # backtraces but shrink debug info, the bulk of `target/`.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+      # NOTICE(ci-disk): the hosted Ubuntu image ships toolchains this job
+      # never uses; removing them frees about 20 GB for the build and cache.
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -62,9 +98,25 @@ jobs:
             libegl-dev \
             libleptonica-dev \
             libtesseract-dev
+      # NOTICE(windows-rust-1.99): Rust 1.100 made Cargo's build-dir layout v2
+      # the default (rust-lang/cargo#17354), and Cargo has no switch back. The
+      # `copy-dylibs` step of `ort-sys` 2.0.0-rc.13, which
+      # ultralytics-inference 0.0.18 enables, finds `target/<profile>` by
+      # walking three levels up from `OUT_DIR`. Under layout v2 that lands in
+      # `target/<profile>/build`, and copying DirectML.dll panics with "The
+      # system cannot find the path specified" (#480). Only Windows downloads
+      # dylibs, so only Windows is pinned. Remove this pin when ort moves to
+      # rc.14 or later (pykeio/ort@eed5681), see TODO(ort-rc14) in
+      # crates/auv-inference-ort/Cargo.toml.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ runner.os == 'Windows' && '1.99' || 'stable' }}
           components: rustfmt
+      # Pull requests only restore the cache; main writes it, so a pull
+      # request cannot evict main's entry or poison it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       # Regression: compile the Git checkout before any proto dependency export.
       # Generating vendor here previously hid missing files from cargo install --git.
@@ -83,6 +135,28 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo run --quiet -- invoke --help
       - run: git diff --check
+
+  # Packages and verifies every publishable crate the way the release does, so
+  # a crate that reads files outside its package fails here instead of at
+  # release time. 0.0.32 through 0.0.40 never reached crates.io because
+  # `auv-cli` `include_str!`ed docs outside the crate (#456).
+  crate-packages:
+    name: crates.io package verification
+    # Same runner as "Publish crates.io packages" in release-npm-package.yml.
+    # The release runs scripts/publish-crates, which publishes the crates
+    # missing from crates.io; this checks all of them.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      # Pull requests only restore the cache; main writes it, so a pull
+      # request cannot evict main's entry or poison it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: cargo publish --workspace --locked --dry-run
 
   proto-vendor:
     name: verify vendored Protobuf ${{ matrix.os }}

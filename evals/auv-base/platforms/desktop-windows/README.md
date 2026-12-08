@@ -32,14 +32,16 @@ tasks/foreground_events.rs       `foreground-events`: compare controlled A-to-B-
                                  background activation, callback receipts, and application state.
 tasks/window_commands.rs         `window`: the `window.*` invoke commands, as the real `auv` binary, against a
                                  covered receiver and judged against what the receiver knows.
-tasks/screen_commands.rs         `screen`: `screen.findText` and `screen.waitForText`, as the real `auv` binary, against an
+tasks/screen_commands.rs         `screen`: `display.findText` and `display.waitForText`, as the real `auv` binary, against an
                                  uncovered receiver, placed against the controls that draw the text.
-tasks/foreground_commands.rs     `foreground`: `display.*`, `screen.captureRegion`, `input.moveMouse`,
-                                 `input.clickPoint`, `input.drag`, the keyboard commands and
+tasks/foreground_commands.rs     `foreground`: `display.*`, `display.captureRegion`, `input.moveMouse`,
+                                 `input.clickPoint`, `input.dragMouse`, the keyboard commands and
                                  `input.pasteText`, as the real `auv` binary, judged by the
                                  receiver's text box, key log and drag pad (`--foreground-input`).
 tasks/apps.rs                    `apps`: real applications, one per toolkit, covered and in the
                                  background.
+tasks/window_management.rs       `window-management`: `set_frame`, minimize, maximize and focus on one
+                                 receiver (the scenario is shared with macOS, `../../tasks/`).
 tasks/background_session.rs      The runner binary, `background-session-eval`.
 ```
 
@@ -59,6 +61,7 @@ just eval windows quiet    --output evals/auv-base/results/windows-quiet --minut
 just eval windows window   --output evals/auv-base/results/windows-window --auv target/debug/auv.exe
 just eval windows screen   --output evals/auv-base/results/windows-screen --auv target/debug/auv.exe
 just eval windows foreground --output evals/auv-base/results/windows-foreground --auv target/debug/auv.exe
+just eval windows window-management
 just eval windows workflow --output evals/auv-base/results/windows-workflow --auv target/debug/auv.exe --rounds 2
 just eval windows workflow --output evals/auv-base/results/windows-observation --auv target/debug/auv.exe --rounds 2 --observe-only
 ```
@@ -95,6 +98,22 @@ that text again. Its records hold only whether the clipboard came back, never wh
 
 ## Complete workflows
 
+`workflow --semantic-focus` replaces the first OCR click with UIA query focus.
+It first requires a missing query to return `not_found` with zero input.
+Then the receiver's own UI thread must confirm focus on its text field.
+The driver must also report focus readback, with no pointer movement or injected mouse or keyboard input during that step.
+After the record-entry workflow, the receiver deliberately redirects text-box focus to its own button.
+The failed operation must retain one unverified `submitted` AxFocus attempt with a `backend` failure.
+The receiver must confirm that it received and redirected focus; its text, keys, and clicks must remain unchanged.
+A `not_delivered` receipt or verified success fails this negative control.
+No pointer or keyboard fallback is used.
+This option conflicts with `--observe-only` and needs an isolated interactive desktop for functional acceptance.
+
+`--routes rust,invoke,runner` is the default.
+An explicit subset, such as `--routes rust,invoke`, runs only those routes.
+One route's result never establishes another route's behavior.
+The [semantic-focus record](../../../../docs/ai/references/driver/2026-10-28-windows-core-convergence.md) states the current evidence level.
+
 `workflow` runs the same owned Win32 record-entry workflow through direct Rust APIs, local
 Invoke, and a real daemon-owned Runner selected by `--run`: resolve and capture the window,
 OCR the input caption, click, verify foreground and control focus, select the existing
@@ -111,7 +130,7 @@ scenario does not claim Ctrl+A selects text in every application.
 No input action is retried. OCR readiness gets at most three observations. Before dispatch,
 OCR must select a single candidate inside the expected owned control, the user must have
 been idle for two seconds, and keyboard input requires the correct foreground and control
-focus. Every workflow `screen.clickText` passes a `--within` fence for the exact preflight point.
+focus. Every workflow `display.clickText` passes a `--within` fence for the exact preflight point.
 Local Invoke and selected Runner reject a different OCR point before they send input.
 The direct Rust route checks the same fence. OCR jitter can therefore stop the workflow safely.
 The returned click point is checked independently. Wrong-focus and wrong-window controls

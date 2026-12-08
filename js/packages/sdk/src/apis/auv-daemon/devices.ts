@@ -1,6 +1,7 @@
 import type { V1GetDeviceRequest } from '@auv-js/api-client'
 
-import type { Device as ProtoDevice, UserSession as ProtoUserSession } from '../../gen/auv/api/daemon/v1/device_pb'
+import type { Device as ProtoDevice } from '../../gen/auv/api/daemon/v1/device_pb'
+import type { UserSession as ProtoUserSession } from '../../gen/auv/api/daemon/v1/user_session_pb'
 import type { AuvConnection, RpcDefinition } from '../../transport/connection'
 import type { OperationOptions } from '../../transport/types'
 
@@ -8,30 +9,32 @@ import {
   deviceServiceGetDevice,
   deviceServiceListDevices,
 } from '@auv-js/api-client'
-import { fromBinary } from '@bufbuild/protobuf'
-import { BinaryReader, WireType } from '@bufbuild/protobuf/wire'
-import { AnySchema, anyUnpack } from '@bufbuild/protobuf/wkt'
+import { anyUnpack } from '@bufbuild/protobuf/wkt'
 
+import {
+  DeviceService,
+  GetDeviceRequestSchema,
+  GetDeviceResponseSchema,
+  ListDevicesRequestSchema,
+  ListDevicesResponseSchema,
+  DevicePlatform as ProtoDevicePlatform,
+} from '../../gen/auv/api/daemon/v1/device_pb'
 import {
   DeviceEntryEffectKind,
   DeviceEntryErrorSchema,
-  DeviceService,
   EnsureUserSessionUnlockedRequestSchema,
   EnsureUserSessionUnlockedResponseSchema,
-  GetDeviceRequestSchema,
-  GetDeviceResponseSchema,
   GetUserSessionRequestSchema,
   GetUserSessionResponseSchema,
-  ListDevicesRequestSchema,
-  ListDevicesResponseSchema,
   ListUserSessionsRequestSchema,
   ListUserSessionsResponseSchema,
   DeviceEntryErrorReason as ProtoDeviceEntryErrorReason,
-  DevicePlatform as ProtoDevicePlatform,
   UserSessionConnectionKind as ProtoUserSessionConnectionKind,
   UserSessionLockState as ProtoUserSessionLockState,
-} from '../../gen/auv/api/daemon/v1/device_pb'
+  UserSessionService,
+} from '../../gen/auv/api/daemon/v1/user_session_pb'
 import { AuvConfigurationError, AuvProtocolError, AuvRemoteError, AuvRpcError } from '../../transport/errors'
+import { decodeRpcStatus } from '../../transport/rpc-status'
 import { unknownEnum } from './wire'
 
 /** One Device visible to the connected AUV caller. */
@@ -121,19 +124,19 @@ const getDeviceRpc = {
 // them on the gRPC transport until the approved REST contract is implemented.
 const listUserSessionsRpc = {
   input: ListUserSessionsRequestSchema,
-  method: `/${DeviceService.typeName}/${DeviceService.method.listUserSessions.name}`,
+  method: `/${UserSessionService.typeName}/${UserSessionService.method.listUserSessions.name}`,
   output: ListUserSessionsResponseSchema,
 } satisfies RpcDefinition<typeof ListUserSessionsRequestSchema, typeof ListUserSessionsResponseSchema>
 
 const getUserSessionRpc = {
   input: GetUserSessionRequestSchema,
-  method: `/${DeviceService.typeName}/${DeviceService.method.getUserSession.name}`,
+  method: `/${UserSessionService.typeName}/${UserSessionService.method.getUserSession.name}`,
   output: GetUserSessionResponseSchema,
 } satisfies RpcDefinition<typeof GetUserSessionRequestSchema, typeof GetUserSessionResponseSchema>
 
 const ensureUserSessionUnlockedRpc = {
   input: EnsureUserSessionUnlockedRequestSchema,
-  method: `/${DeviceService.typeName}/${DeviceService.method.ensureUserSessionUnlocked.name}`,
+  method: `/${UserSessionService.typeName}/${UserSessionService.method.ensureUserSessionUnlocked.name}`,
   output: EnsureUserSessionUnlockedResponseSchema,
 } satisfies RpcDefinition<typeof EnsureUserSessionUnlockedRequestSchema, typeof EnsureUserSessionUnlockedResponseSchema>
 
@@ -279,20 +282,14 @@ async function entryCall<T>(call: Promise<T>): Promise<T> {
 
 /**
  * Reads the `DeviceEntryError` packed in a serialized `google.rpc.Status`.
- * NOTICE(device-entry-status-decode): the SDK does not generate
- * `google.rpc.Status`, so this walks its `details` field (number 3, repeated
- * `Any`) directly. Unknown or malformed details yield `undefined`.
+ * Unknown or malformed details yield `undefined`. The shared transport reader
+ * owns the standard envelope; this module owns the Device-entry reason.
  */
 function entryReason(details: Uint8Array): ProtoDeviceEntryErrorReason | undefined {
   try {
-    const reader = new BinaryReader(details)
-    while (reader.pos < reader.len) {
-      const [field, wireType] = reader.tag()
-      if (field !== 3 || wireType !== WireType.LengthDelimited) {
-        reader.skip(wireType)
-        continue
-      }
-      const error = anyUnpack(fromBinary(AnySchema, reader.bytes()), DeviceEntryErrorSchema)
+    const status = decodeRpcStatus(details)
+    for (const detail of status?.details ?? []) {
+      const error = anyUnpack(detail, DeviceEntryErrorSchema)
       if (error !== undefined && error.reason !== ProtoDeviceEntryErrorReason.UNSPECIFIED) {
         return error.reason
       }

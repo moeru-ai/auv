@@ -33,10 +33,11 @@ pub use geometry::{
   ProjectionDerivationFamily, ProjectionSourceSpace, Rect, RelativeRect, ScreenPoint, Size, WindowPoint, WorldPoint,
 };
 pub use input::{
-  ActivationPolicy, Click, ClickModifiers, ClickOptions, DisturbanceLevel, INPUT_ACTION_RESULT_PURPOSE, InputActionResult, InputAttempt,
-  InputDeliveryPath, InputPolicy, InputPreparationLease, InputTarget, KeyPressOptions, KeyboardInput, KeyboardInputError,
-  KeyboardInputProgress, MouseButton, PasteTextOptions, PrepareForInputOptions, PressKeysOptions, Scroll, ScrollDeliveryCandidate,
-  ScrollDeliveryStrategy, ScrollOptions, TextSubmit, TypeTextOptions, WaitOptions, WindowClickStrategy, WindowInput,
+  ActivationPolicy, Click, ClickModifiers, ClickOptions, DisturbanceLevel, INPUT_ACTION_RESULT_PURPOSE, InputActionProgress,
+  InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, InputPreparationLease, InputTarget, KeyPressOptions, KeyboardInput,
+  KeyboardInputError, KeyboardInputProgress, MouseButton, PasteTextOptions, PrepareForInputOptions, PressKeysOptions, Scroll,
+  ScrollDeliveryCandidate, ScrollDeliveryStrategy, ScrollOptions, TextSubmit, TypeTextOptions, WaitOptions, WindowClickStrategy,
+  WindowInput,
 };
 pub use keyboard::{Key, Keysym, Modifier, is_terminal_emulator, split_key_combination};
 pub use keyboard_input::{
@@ -58,8 +59,9 @@ pub use selector::{App, AppSelector, TextMatcher, WindowSelector};
 pub use traits::{Driver, DriverDescriptor, DriverSession, PlatformKind};
 pub use vision::{ImageMatch, ImageMatchResult, OcrMatch, OcrMatches, RecognizedText, TextRecognition, TextRecognitionOptions};
 pub use window::{
-  ObservedWindows, Window, WindowMutationAttempt, WindowMutationCandidate, WindowMutationKind, WindowMutationOptions, WindowMutationPath,
-  WindowMutationPolicy, WindowMutationResult, WindowMutationStrategy, WindowMutationVerification, WindowRef, WindowState, find_window,
+  ObservedWindows, Window, WindowDesktop, WindowListFilter, WindowMutationAttempt, WindowMutationCandidate, WindowMutationKind,
+  WindowMutationOptions, WindowMutationPath, WindowMutationPolicy, WindowMutationResult, WindowMutationStrategy, WindowMutationVerification,
+  WindowRef, WindowState, WindowStateTarget, find_window, select_main_window,
 };
 
 #[cfg(test)]

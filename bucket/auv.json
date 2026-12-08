@@ -1,5 +1,5 @@
 {
-    "version": "0.0.38",
+    "version": "0.0.44",
     "description": "Invoke and inspect core computer-use capabilities",
     "homepage": "https://github.com/moeru-ai/auv",
     "license": "Apache-2.0",
@@ -9,12 +9,12 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/moeru-ai/auv/releases/download/v0.0.38/auv-x86_64-pc-windows-msvc.zip",
-            "hash": "ffecaeda13945b30ffbe0dddc6baf38590d487a753827c46253506739accc558"
+            "url": "https://github.com/moeru-ai/auv/releases/download/v0.0.44/auv-x86_64-pc-windows-msvc.zip",
+            "hash": "2ecf6cadf17929abddf3d922b179067d731ddeeca71dc32ccd16512c9d0db7ad"
         },
         "arm64": {
-            "url": "https://github.com/moeru-ai/auv/releases/download/v0.0.38/auv-aarch64-pc-windows-msvc.zip",
-            "hash": "d9137c9729223cf9704d30865a751d805d912a960b2c0af23145c96593480d77"
+            "url": "https://github.com/moeru-ai/auv/releases/download/v0.0.44/auv-aarch64-pc-windows-msvc.zip",
+            "hash": "f82fdf7de969e474434666442082fe1f8cee324153edc400ebfe0eb567793f37"
         }
     },
     "bin": "auv.exe",

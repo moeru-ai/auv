@@ -204,6 +204,8 @@ pub struct InvokeFailure {
   pub message: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub keyboard_progress: Option<auv_driver::KeyboardInputProgress>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub input_progress: Option<auv_driver::InputActionProgress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -217,6 +219,7 @@ pub enum FailureCode {
   InvalidInput,
   StaleUiReference,
   RoleMismatch,
+  FailedPrecondition,
   Backend,
 }
 
@@ -226,6 +229,7 @@ impl InvokeFailure {
       code,
       message: message.into(),
       keyboard_progress: None,
+      input_progress: None,
     }
   }
 }
@@ -241,16 +245,26 @@ impl From<String> for InvokeFailure {
 impl From<auv_driver::DriverError> for InvokeFailure {
   fn from(error: auv_driver::DriverError) -> Self {
     use auv_driver::DriverError;
-    let code = match &error {
+    let message = error.to_string();
+    let code = match error {
+      DriverError::InputAction { cause, progress } => {
+        let mut failure = Self::from(*cause);
+        failure.message = message;
+        if progress.validate().is_ok() {
+          failure.input_progress = Some(progress);
+        }
+        return failure;
+      }
       DriverError::Unsupported { .. } => FailureCode::Unsupported,
       DriverError::NotFound { .. } => FailureCode::NotFound,
       DriverError::PermissionDenied { .. } => FailureCode::PermissionDenied,
       DriverError::InvalidInput { .. } => FailureCode::InvalidInput,
       DriverError::StaleUiReference { .. } => FailureCode::StaleUiReference,
       DriverError::RoleMismatch { .. } => FailureCode::RoleMismatch,
+      DriverError::FailedPrecondition { .. } => FailureCode::FailedPrecondition,
       DriverError::Backend { .. } => FailureCode::Backend,
     };
-    Self::new(code, error.to_string())
+    Self::new(code, message)
   }
 }
 
@@ -282,8 +296,14 @@ fn client_failure_code(kind: Option<auv::error::ClientErrorKind>) -> FailureCode
 impl From<auv::client::runner::CapabilityError> for InvokeFailure {
   fn from(error: auv::client::runner::CapabilityError) -> Self {
     let mut failure = Self::new(client_failure_code(error.client_kind()), error.to_string());
-    if let auv::client::runner::CapabilityError::KeyboardInput { progress, .. } = error {
-      failure.keyboard_progress = Some(progress);
+    match error {
+      auv::client::runner::CapabilityError::KeyboardInput { progress, .. } => failure.keyboard_progress = Some(progress),
+      auv::client::runner::CapabilityError::InputAction { progress, .. } => {
+        if progress.validate().is_ok() {
+          failure.input_progress = Some(progress);
+        }
+      }
+      _ => {}
     }
     failure
   }
@@ -332,13 +352,16 @@ pub type InvokeExecutionResult = Result<InvokeCommandOutput, InvokeFailure>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InvokeNamespace {
   Display,
-  Screen,
   Window,
   Input,
+  /// App-local commands, such as `app.textedit.document.write`.
   App,
+  Application,
+  Permission,
+  Accessibility,
+  Media,
   Game,
   Overlay,
-  MediaControl,
   Fixture,
   Scan,
 }
@@ -347,13 +370,15 @@ impl InvokeNamespace {
   pub fn as_str(self) -> &'static str {
     match self {
       Self::Display => "display",
-      Self::Screen => "screen",
       Self::Window => "window",
       Self::Input => "input",
       Self::App => "app",
+      Self::Application => "application",
+      Self::Permission => "permission",
+      Self::Accessibility => "accessibility",
+      Self::Media => "media",
       Self::Game => "game",
       Self::Overlay => "overlay",
-      Self::MediaControl => "mediaControl",
       Self::Fixture => "fixture",
       Self::Scan => "scan",
     }

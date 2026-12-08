@@ -36,6 +36,12 @@ pub enum CapabilityError {
     source: ClientError,
     progress: auv_driver::KeyboardInputProgress,
   },
+  /// A failed native action retained its delivery boundary and original cause.
+  #[error("{source}")]
+  InputAction {
+    source: ClientError,
+    progress: auv_driver::InputActionProgress,
+  },
   /// A domain input cannot be represented by the capability request.
   #[error("Runner request is invalid: {0}")]
   InvalidArgument(String),
@@ -48,7 +54,14 @@ pub enum CapabilityError {
 }
 
 fn capability_status(status: tonic::Status) -> CapabilityError {
-  ClientError::from_status("Runner capability RPC", status).into()
+  let progress = auv_api_proto::input_action_failure::failure(&status).and_then(|failure| input_action_progress_from_proto(failure).ok());
+  let source = ClientError::from_status("Runner capability RPC", status);
+  match progress {
+    Some(progress) => CapabilityError::InputAction { source, progress },
+    // Missing or invalid evidence is unknown. Keep the original category;
+    // never synthesize a zero-delivery receipt for an older Runner.
+    None => CapabilityError::Client(source),
+  }
 }
 
 impl CapabilityError {
@@ -58,6 +71,7 @@ impl CapabilityError {
     match self {
       Self::Client(error) => Some(error.kind()),
       Self::KeyboardInput { source, .. } => Some(source.kind()),
+      Self::InputAction { source, .. } => Some(source.kind()),
       Self::NotFound(_) => Some(crate::error::ClientErrorKind::NotFound),
       Self::InvalidArgument(_) | Self::InvalidResponse(_) => None,
     }
@@ -202,7 +216,7 @@ pub enum ScrollMotionEvent {
 }
 
 pub struct ScrollMotionStream {
-  inner: tonic::Streaming<proto::ScrollWindowPointMotionResponse>,
+  inner: tonic::Streaming<proto::ScrollWindowWithMotionResponse>,
 }
 
 impl ScrollMotionStream {
@@ -236,8 +250,8 @@ pub enum ScrollStreamEvent {
 /// Caller side of a live scroll stream. Every `set_velocity` renews the lease;
 /// dropping the session disconnects and stops delivery at the next sample.
 pub struct ScrollStreamSession {
-  requests: tokio::sync::mpsc::Sender<proto::StreamScrollRequest>,
-  responses: tonic::Streaming<proto::StreamScrollResponse>,
+  requests: tokio::sync::mpsc::Sender<proto::StreamWindowScrollRequest>,
+  responses: tonic::Streaming<proto::StreamWindowScrollResponse>,
 }
 
 impl ScrollStreamSession {
@@ -245,7 +259,7 @@ impl ScrollStreamSession {
   pub async fn set_velocity(&self, velocity: auv_driver::ScrollVelocity) -> Result<(), CapabilityError> {
     velocity.validate().map_err(|error| CapabilityError::InvalidArgument(error.to_string()))?;
     self
-      .send(proto::stream_scroll_request::Event::SetVelocity(proto::StreamScrollSetVelocity {
+      .send(proto::stream_window_scroll_request::Event::SetVelocity(proto::StreamScrollSetVelocity {
         velocity: Some(proto::ScrollVelocity {
           delta_x_per_second: velocity.delta_x_per_second,
           delta_y_per_second: velocity.delta_y_per_second,
@@ -256,24 +270,24 @@ impl ScrollStreamSession {
 
   /// Ramps to zero, then completes.
   pub async fn stop(&self) -> Result<(), CapabilityError> {
-    self.send(proto::stream_scroll_request::Event::Stop(proto::StreamScrollStop {})).await
+    self.send(proto::stream_window_scroll_request::Event::Stop(proto::StreamScrollStop {})).await
   }
 
   /// Ends delivery at the next sample without ramping.
   pub async fn cancel(&self) -> Result<(), CapabilityError> {
-    self.send(proto::stream_scroll_request::Event::Cancel(proto::StreamScrollCancel {})).await
+    self.send(proto::stream_window_scroll_request::Event::Cancel(proto::StreamScrollCancel {})).await
   }
 
   pub async fn next(&mut self) -> Result<Option<ScrollStreamEvent>, CapabilityError> {
     self.responses.message().await.map_err(capability_status)?.map(scroll_stream_event_from_proto).transpose()
   }
 
-  async fn send(&self, event: proto::stream_scroll_request::Event) -> Result<(), CapabilityError> {
+  async fn send(&self, event: proto::stream_window_scroll_request::Event) -> Result<(), CapabilityError> {
     self
       .requests
-      .send(proto::StreamScrollRequest { event: Some(event) })
+      .send(proto::StreamWindowScrollRequest { event: Some(event) })
       .await
-      .map_err(|_| CapabilityError::InvalidResponse("StreamScroll request stream closed".into()))
+      .map_err(|_| CapabilityError::InvalidResponse("StreamWindowScroll request stream closed".into()))
   }
 }
 
@@ -292,8 +306,8 @@ pub enum ScrollUntilEvent {
 /// Caller side of a scroll-until operation. Dropping the session disconnects;
 /// a Runner waiting for a decision then stops.
 pub struct ScrollUntilSession {
-  requests: tokio::sync::mpsc::Sender<proto::ScrollUntilRequest>,
-  responses: tonic::Streaming<proto::ScrollUntilResponse>,
+  requests: tokio::sync::mpsc::Sender<proto::ScrollWindowUntilRequest>,
+  responses: tonic::Streaming<proto::ScrollWindowUntilResponse>,
 }
 
 impl ScrollUntilSession {
@@ -305,8 +319,8 @@ impl ScrollUntilSession {
   pub async fn decide(&self, decision: auv_scan::ScrollUntilDecision) -> Result<(), CapabilityError> {
     self
       .requests
-      .send(proto::ScrollUntilRequest {
-        event: Some(proto::scroll_until_request::Event::Decision(proto::ScrollUntilDecision {
+      .send(proto::ScrollWindowUntilRequest {
+        event: Some(proto::scroll_window_until_request::Event::Decision(proto::ScrollUntilDecision {
           stop: decision == auv_scan::ScrollUntilDecision::Stop,
         })),
       })
@@ -495,6 +509,13 @@ impl RunnerClient {
     }
   }
 
+  /// Returns platform accessibility focus operations.
+  pub fn accessibility(&self) -> AccessibilityClient {
+    AccessibilityClient {
+      runner: self.clone(),
+    }
+  }
+
   /// Returns explicit pixel access for captures this Runner holds.
   pub fn captures(&self) -> CapturesClient {
     CapturesClient {
@@ -518,7 +539,7 @@ impl RunnerClient {
       }),
       RecognitionSource::Image(image) => Source::Image(image_frame_to_proto(image)),
     };
-    let response = proto::text_recognition_service_client::TextRecognitionServiceClient::new(self.transport()?)
+    let response = proto::text_service_client::TextServiceClient::new(self.transport()?)
       .max_encoding_message_size(IMAGE_RPC_MESSAGE_SIZE_LIMIT)
       .recognize_text(proto::RecognizeTextRequest {
         source: Some(source),
@@ -734,7 +755,7 @@ impl DisplaysClient {
     selector: Option<DisplaySelector>,
     resolution: auv_driver::CaptureResolution,
   ) -> Result<auv_driver::DisplayCapture<RunnerCapture>, CapabilityError> {
-    let response = proto::capture_service_client::CaptureServiceClient::new(self.runner.transport()?)
+    let response = proto::display_service_client::DisplayServiceClient::new(self.runner.transport()?)
       .capture_display(proto::CaptureDisplayRequest {
         selector: selector.map(display_selector_to_proto),
         resolution: capture_resolution_to_proto(resolution) as i32,
@@ -764,8 +785,8 @@ impl DisplaysClient {
     selector: Option<DisplaySelector>,
     resolution: auv_driver::CaptureResolution,
   ) -> Result<auv_driver::RegionCapture<RunnerCapture>, CapabilityError> {
-    let response = proto::capture_service_client::CaptureServiceClient::new(self.runner.transport()?)
-      .capture_region(proto::CaptureRegionRequest {
+    let response = proto::display_service_client::DisplayServiceClient::new(self.runner.transport()?)
+      .capture_display_region(proto::CaptureDisplayRegionRequest {
         region: Some(rect_to_proto(region)),
         selector: selector.map(display_selector_to_proto),
         resolution: capture_resolution_to_proto(resolution) as i32,
@@ -774,8 +795,8 @@ impl DisplaysClient {
       .map_err(capability_status)?
       .into_inner();
     Ok(auv_driver::RegionCapture {
-      display: display_from_proto(required(response.display, "CaptureRegion response omitted Display")?)?,
-      capture: runner_capture_from_proto(required(response.capture, "CaptureRegion response omitted CapturedFrame")?)?,
+      display: display_from_proto(required(response.display, "CaptureDisplayRegion response omitted Display")?)?,
+      capture: runner_capture_from_proto(required(response.capture, "CaptureDisplayRegion response omitted CapturedFrame")?)?,
     })
   }
 
@@ -795,7 +816,7 @@ impl DisplaysClient {
     query: impl Into<String>,
     options: FindTextOptions,
   ) -> Result<DisplayTextRecognition, CapabilityError> {
-    let response = proto::text_recognition_service_client::TextRecognitionServiceClient::new(self.runner.transport()?)
+    let response = proto::display_service_client::DisplayServiceClient::new(self.runner.transport()?)
       .find_display_text(proto::FindDisplayTextRequest {
         selector: selector.map(display_selector_to_proto),
         query: query.into(),
@@ -822,10 +843,19 @@ pub struct WindowsClient {
 }
 
 impl WindowsClient {
-  /// Lists observed windows as clients bound to this route.
+  /// Lists every window a user could switch to (minimized windows and windows
+  /// on other desktops included) as clients bound to this route.
   pub async fn list(&self) -> Result<Vec<WindowClient>, CapabilityError> {
+    self.list_with(auv_driver::WindowListFilter::default()).await
+  }
+
+  /// Lists windows with `filter`'s opt-outs applied by the Runner.
+  pub async fn list_with(&self, filter: auv_driver::WindowListFilter) -> Result<Vec<WindowClient>, CapabilityError> {
     let windows = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
-      .list_windows(proto::ListWindowsRequest {})
+      .list_windows(proto::ListWindowsRequest {
+        exclude_minimized: filter.exclude_minimized,
+        exclude_other_desktops: filter.exclude_other_desktops,
+      })
       .await
       .map_err(capability_status)?
       .into_inner()
@@ -833,14 +863,21 @@ impl WindowsClient {
     windows.into_iter().map(|window| self.from(window_from_proto(window)?)).collect()
   }
 
-  /// Returns the window with `id` from a fresh listing, bound to this route.
+  /// Returns a fresh read of the window with `id`, bound to this route.
   /// A window ID is a stable Device reference: this replaces re-resolving by
   /// app or title, and fails with `NotFound` once the window is gone.
   pub async fn get(&self, id: &str) -> Result<WindowClient, CapabilityError> {
-    let windows = self.list().await?;
-    let window = auv_driver::find_window(windows.iter().map(|client| client.resource().clone()), id)
-      .map_err(|_| CapabilityError::NotFound(format!("window:{id}")))?;
-    self.from(window)
+    let window = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .get_window(proto::GetWindowRequest {
+        window: Some(proto::WindowRef {
+          window_id: id.to_string(),
+        }),
+      })
+      .await
+      .map_err(capability_status)?
+      .into_inner()
+      .window;
+    self.from(window_from_proto(required(window, "GetWindow response omitted Window")?)?)
   }
 
   /// Resolves one window and returns a route-bound child client.
@@ -906,6 +943,71 @@ impl WindowClient {
     &self.window.reference
   }
 
+  /// A fresh read of this window: its frame and state now. The retained
+  /// snapshot of this client does not change.
+  pub async fn refresh(&self) -> Result<auv_driver::Window, CapabilityError> {
+    let window = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .get_window(proto::GetWindowRequest {
+        window: Some(self.window_ref.clone()),
+      })
+      .await
+      .map_err(capability_status)?
+      .into_inner()
+      .window;
+    window_from_proto(required(window, "GetWindow response omitted Window")?)
+  }
+
+  /// Moves and/or resizes this normal window. `None` keeps that component.
+  /// A minimized or maximized window fails with a failed precondition.
+  pub async fn set_frame(
+    &self,
+    origin: Option<auv_driver::Point>,
+    size: Option<auv_driver::Size>,
+  ) -> Result<auv_driver::WindowMutationResult, CapabilityError> {
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .set_window_frame(proto::SetWindowFrameRequest {
+        window: Some(self.window_ref.clone()),
+        origin: origin.map(|origin| proto::ScreenPoint {
+          x: origin.x,
+          y: origin.y,
+        }),
+        size: size.map(|size| proto::LogicalSize {
+          width: size.width,
+          height: size.height,
+        }),
+      })
+      .await
+      .map_err(capability_status)?
+      .into_inner();
+    window_mutation_result_from_proto(response.result, "SetWindowFrame")
+  }
+
+  /// Moves this window to `state`.
+  pub async fn set_state(&self, state: auv_driver::WindowStateTarget) -> Result<auv_driver::WindowMutationResult, CapabilityError> {
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .set_window_state(proto::SetWindowStateRequest {
+        window: Some(self.window_ref.clone()),
+        state: crate::protocol::window::encode_state_target(state) as i32,
+      })
+      .await
+      .map_err(capability_status)?
+      .into_inner();
+    window_mutation_result_from_proto(response.result, "SetWindowState")
+  }
+
+  /// Raises this window and gives it keyboard focus, bringing its application
+  /// to the front.
+  pub async fn focus(&self) -> Result<auv_driver::WindowMutationResult, CapabilityError> {
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .focus_window(proto::FocusWindowRequest {
+        window: Some(self.window_ref.clone()),
+      })
+      .await
+      .map_err(capability_status)?
+      .into_inner();
+    window_mutation_result_from_proto(response.result, "FocusWindow")
+  }
+
   /// Captures the resolved window at native resolution.
   pub async fn capture(&self) -> Result<WindowCapture, CapabilityError> {
     self.capture_with(auv_driver::CaptureResolution::Native).await
@@ -913,7 +1015,7 @@ impl WindowClient {
 
   /// Captures the resolved window at `resolution`.
   pub async fn capture_with(&self, resolution: auv_driver::CaptureResolution) -> Result<WindowCapture, CapabilityError> {
-    let response = proto::capture_service_client::CaptureServiceClient::new(self.runner.transport()?)
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
       .capture_window(proto::CaptureWindowRequest {
         window: Some(self.window_ref.clone()),
         resolution: capture_resolution_to_proto(resolution) as i32,
@@ -934,7 +1036,7 @@ impl WindowClient {
 
   /// Finds text using explicit recognition options.
   pub async fn find_text_with(&self, query: impl Into<String>, options: FindTextOptions) -> Result<WindowTextRecognition, CapabilityError> {
-    let response = proto::text_recognition_service_client::TextRecognitionServiceClient::new(self.runner.transport()?)
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
       .find_window_text(proto::FindWindowTextRequest {
         window: Some(self.window_ref.clone()),
         query: query.into(),
@@ -998,8 +1100,8 @@ impl WindowClient {
     motion: auv_driver::ScrollMotion,
     options: auv_driver::ScrollOptions,
   ) -> Result<ScrollMotionStream, CapabilityError> {
-    let response = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .scroll_window_point_motion(proto::ScrollWindowPointMotionRequest {
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .scroll_window_with_motion(proto::ScrollWindowWithMotionRequest {
         window: Some(self.window_ref.clone()),
         point: Some(self.pointer_position(point.into())),
         motion: Some(scroll_motion_to_proto(motion)?),
@@ -1021,8 +1123,8 @@ impl WindowClient {
   ) -> Result<ScrollStreamSession, CapabilityError> {
     let (requests, receiver) = tokio::sync::mpsc::channel(4);
     requests
-      .send(proto::StreamScrollRequest {
-        event: Some(proto::stream_scroll_request::Event::Begin(proto::StreamScrollBegin {
+      .send(proto::StreamWindowScrollRequest {
+        event: Some(proto::stream_window_scroll_request::Event::Begin(proto::StreamScrollBegin {
           window: Some(self.window_ref.clone()),
           point: Some(self.pointer_position(point.into())),
           options: Some(scroll_options_to_proto(options)?),
@@ -1033,8 +1135,8 @@ impl WindowClient {
       })
       .await
       .map_err(|_| CapabilityError::InvalidResponse("StreamScroll request stream failed to open".into()))?;
-    let responses = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .stream_scroll(tokio_stream::wrappers::ReceiverStream::new(receiver))
+    let responses = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .stream_window_scroll(tokio_stream::wrappers::ReceiverStream::new(receiver))
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1057,8 +1159,8 @@ impl WindowClient {
   ) -> Result<ScrollUntilSession, CapabilityError> {
     let (requests, receiver) = tokio::sync::mpsc::channel(4);
     requests
-      .send(proto::ScrollUntilRequest {
-        event: Some(proto::scroll_until_request::Event::Begin(scroll_until_begin_to_proto(
+      .send(proto::ScrollWindowUntilRequest {
+        event: Some(proto::scroll_window_until_request::Event::Begin(scroll_until_begin_to_proto(
           self.window_ref.clone(),
           self.pointer_position(point.into()),
           request,
@@ -1068,8 +1170,8 @@ impl WindowClient {
       })
       .await
       .map_err(|_| CapabilityError::InvalidResponse("ScrollUntil request stream failed to open".into()))?;
-    let responses = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .scroll_until(tokio_stream::wrappers::ReceiverStream::new(receiver))
+    let responses = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .scroll_window_until(tokio_stream::wrappers::ReceiverStream::new(receiver))
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1119,8 +1221,8 @@ impl WindowClient {
     scroll: auv_driver::Scroll,
     options: auv_driver::ScrollOptions,
   ) -> Result<WindowPointScroll, CapabilityError> {
-    let response = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .scroll_window_point(proto::ScrollWindowPointRequest {
+    let response = proto::window_service_client::WindowServiceClient::new(self.runner.transport()?)
+      .scroll_window(proto::ScrollWindowRequest {
         window: Some(self.window_ref.clone()),
         point: Some(self.pointer_position(point.into())),
         scroll: Some(proto::Scroll {
@@ -1132,13 +1234,13 @@ impl WindowClient {
       .await
       .map_err(capability_status)?
       .into_inner();
-    let point = required(response.point, "ScrollWindowPoint response omitted WindowPoint")?;
-    let scroll = required(response.scroll, "ScrollWindowPoint response omitted Scroll")?;
+    let point = required(response.point, "ScrollWindow response omitted WindowPoint")?;
+    let scroll = required(response.scroll, "ScrollWindow response omitted Scroll")?;
     Ok(WindowPointScroll {
-      window: window_from_proto(required(response.window, "ScrollWindowPoint response omitted Window")?)?,
+      window: window_from_proto(required(response.window, "ScrollWindow response omitted Window")?)?,
       point: auv_driver::WindowPoint::new(point.x, point.y),
       scroll: auv_driver::Scroll::new(scroll.delta_x, scroll.delta_y),
-      action: input_action_result_from_proto(required(response.action, "ScrollWindowPoint response omitted InputActionResult")?)?,
+      action: input_action_result_from_proto(required(response.action, "ScrollWindow response omitted InputActionResult")?)?,
     })
   }
 
@@ -1204,7 +1306,7 @@ impl WindowClient {
     let actions = self.runner.input().input_keyboard(&target, vec![input], false).await?;
     actions
       .and_then(|mut actions| (!actions.is_empty()).then(|| actions.remove(0)))
-      .ok_or_else(|| CapabilityError::InvalidResponse("InputKeyboard returned no action result".into()))
+      .ok_or_else(|| CapabilityError::InvalidResponse("PerformKeyboardInputs returned no action result".into()))
   }
 }
 
@@ -1234,13 +1336,6 @@ impl MacosClient {
       runner: self.runner.clone(),
     }
   }
-
-  /// Returns accessibility operations.
-  pub fn accessibility(&self) -> AccessibilityClient {
-    AccessibilityClient {
-      runner: self.runner.clone(),
-    }
-  }
 }
 
 /// macOS permission inspection operations.
@@ -1262,7 +1357,7 @@ pub struct ApplicationClient {
   runner: RunnerClient,
 }
 
-/// macOS accessibility operations.
+/// Platform accessibility focus operations.
 #[derive(Clone, Debug)]
 pub struct AccessibilityClient {
   runner: RunnerClient,
@@ -1272,11 +1367,11 @@ impl AccessibilityClient {
   /// Focuses a text element using typed accessibility selection.
   pub async fn focus_text(&self, options: auv_driver::FocusTextOptions) -> Result<auv_driver::AxFocusResult, CapabilityError> {
     let selector = match options.selector {
-      auv_driver::AxTextSelector::Query(query) => macos_proto::focus_text_request::Selector::Query(query),
-      auv_driver::AxTextSelector::Path(path) => macos_proto::focus_text_request::Selector::Path(path),
+      auv_driver::AxTextSelector::Query(query) => proto::focus_text_request::Selector::Query(query),
+      auv_driver::AxTextSelector::Path(path) => proto::focus_text_request::Selector::Path(path),
     };
-    let response = macos_proto::accessibility_service_client::AccessibilityServiceClient::new(self.runner.transport()?)
-      .focus_text(macos_proto::FocusTextRequest {
+    let response = proto::accessibility_service_client::AccessibilityServiceClient::new(self.runner.transport()?)
+      .focus_text(proto::FocusTextRequest {
         application: options.app,
         selector: Some(selector),
         expected_role: options.expected_role,
@@ -1288,7 +1383,7 @@ impl AccessibilityClient {
   }
 }
 
-fn ax_focus_result_from_proto(response: macos_proto::FocusTextResponse) -> Result<auv_driver::AxFocusResult, CapabilityError> {
+fn ax_focus_result_from_proto(response: proto::FocusTextResponse) -> Result<auv_driver::AxFocusResult, CapabilityError> {
   let result = required(response.result, "FocusText response omitted AxFocusResult")?;
   if result.app.trim().is_empty() || result.path.trim().is_empty() || result.role.trim().is_empty() {
     return Err(CapabilityError::InvalidResponse("FocusText response omitted resolved AX identity".to_string()));
@@ -1302,6 +1397,38 @@ fn ax_focus_result_from_proto(response: macos_proto::FocusTextResponse) -> Resul
     value: result.value,
     query: result.query,
     input_action_result: input_action_result_from_proto(required(result.action, "FocusText response omitted InputActionResult")?)?,
+  })
+}
+
+/// Reads one failed native action and validates its delivery progress.
+fn input_action_progress_from_proto(failure: proto::InputActionFailure) -> Result<auv_driver::InputActionProgress, CapabilityError> {
+  use auv_driver::InputActionProgress;
+  use proto::input_action_failure::Progress;
+  let progress = match required(failure.progress, "InputActionFailure omitted progress")? {
+    Progress::NotDelivered(()) => InputActionProgress::NotDelivered,
+    Progress::DeliveryUncertain(action) => InputActionProgress::DeliveryUncertain {
+      action: input_action_result_from_proto(action)?,
+    },
+    Progress::Submitted(action) => InputActionProgress::Submitted {
+      action: input_action_result_from_proto(action)?,
+    },
+  };
+  progress.validate().map_err(CapabilityError::InvalidResponse)?;
+  Ok(progress)
+}
+
+/// Projects known failed-action progress for the Runner's rich-error envelope.
+pub fn input_action_progress_to_proto(progress: auv_driver::InputActionProgress) -> Result<proto::InputActionFailure, String> {
+  use auv_driver::InputActionProgress;
+  use proto::input_action_failure::Progress;
+  progress.validate()?;
+  let progress = match progress {
+    InputActionProgress::NotDelivered => Progress::NotDelivered(()),
+    InputActionProgress::DeliveryUncertain { action } => Progress::DeliveryUncertain(input_action_result_to_proto(action)?),
+    InputActionProgress::Submitted { action } => Progress::Submitted(input_action_result_to_proto(action)?),
+  };
+  Ok(proto::InputActionFailure {
+    progress: Some(progress),
   })
 }
 
@@ -1350,10 +1477,7 @@ pub fn input_action_result_from_proto(action: proto::InputActionResult) -> Resul
         })
       })
       .collect::<Result<Vec<_>, CapabilityError>>()?,
-    // TODO(input-action-result-wire-verification): the current protobuf shape
-    // cannot carry semantic verification. Keep remote projections false until
-    // an owner-approved producer/reader schema slice adds that evidence.
-    verified: false,
+    verified: action.verified,
     mouse_disturbance: disturbance(action.mouse_disturbance)?,
     focus_disturbance: disturbance(action.focus_disturbance)?,
     clipboard_disturbance: disturbance(action.clipboard_disturbance)?,
@@ -1405,6 +1529,7 @@ pub fn input_action_result_to_proto(action: auv_driver::InputActionResult) -> Re
     mouse_disturbance: disturbance(action.mouse_disturbance) as i32,
     focus_disturbance: disturbance(action.focus_disturbance) as i32,
     clipboard_disturbance: disturbance(action.clipboard_disturbance) as i32,
+    verified: action.verified,
   })
 }
 
@@ -1444,7 +1569,7 @@ fn activation_result_from_proto(
 impl MediaControlClient {
   /// Reads the current system-wide now-playing state.
   pub async fn now_playing(&self) -> Result<auv_media_macos::NowPlayingState, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .get_now_playing(macos_proto::GetNowPlayingRequest {})
       .await
       .map_err(capability_status)?
@@ -1454,8 +1579,8 @@ impl MediaControlClient {
 
   /// Requests playback and returns before/after evidence.
   pub async fn play(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
-      .play(macos_proto::PlayRequest {})
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
+      .play_media(macos_proto::PlayMediaRequest {})
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1464,8 +1589,8 @@ impl MediaControlClient {
 
   /// Requests pause and returns before/after evidence.
   pub async fn pause(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
-      .pause(macos_proto::PauseRequest {})
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
+      .pause_media(macos_proto::PauseMediaRequest {})
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1474,8 +1599,8 @@ impl MediaControlClient {
 
   /// Toggles playback and returns before/after evidence.
   pub async fn toggle_play_pause(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
-      .toggle_play_pause(macos_proto::TogglePlayPauseRequest {})
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
+      .toggle_media_playback(macos_proto::ToggleMediaPlaybackRequest {})
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1484,8 +1609,8 @@ impl MediaControlClient {
 
   /// Advances to the next track and returns before/after evidence.
   pub async fn next_track(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
-      .next_track(macos_proto::NextTrackRequest {})
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
+      .skip_to_next_track(macos_proto::SkipToNextTrackRequest {})
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1494,8 +1619,8 @@ impl MediaControlClient {
 
   /// Returns to the previous track and returns before/after evidence.
   pub async fn previous_track(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
-    let response = macos_proto::media_control_service_client::MediaControlServiceClient::new(self.runner.transport()?)
-      .previous_track(macos_proto::PreviousTrackRequest {})
+    let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
+      .skip_to_previous_track(macos_proto::SkipToPreviousTrackRequest {})
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1611,7 +1736,7 @@ impl InputClient {
 
   pub async fn remove_mouse(&self, mouse: u64) -> Result<auv_driver::InputActionResult, CapabilityError> {
     let response = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .remove_mouse(proto::RemoveMouseRequest { mouse })
+      .delete_mouse(proto::DeleteMouseRequest { mouse })
       .await
       .map_err(capability_status)?
       .into_inner();
@@ -1786,29 +1911,29 @@ impl InputClient {
     dry_run: bool,
   ) -> Result<Option<Vec<auv_driver::InputActionResult>>, CapabilityError> {
     let expected_count = inputs.len();
-    let request = proto::InputKeyboardRequest {
+    let request = proto::PerformKeyboardInputsRequest {
       target: Some(input_target_to_proto(target)),
       inputs: inputs.into_iter().map(keyboard_input_to_proto).collect::<Result<_, _>>()?,
       dry_run,
     };
     let response = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .input_keyboard(request)
+      .perform_keyboard_inputs(request)
       .await
       .map_err(keyboard_capability_status)?
       .into_inner();
     if dry_run {
       if !response.actions.is_empty() {
-        return Err(CapabilityError::InvalidResponse("InputKeyboard dry-run returned delivery evidence".into()));
+        return Err(CapabilityError::InvalidResponse("PerformKeyboardInputs dry-run returned delivery evidence".into()));
       }
       return Ok(None);
     }
     if response.actions.len() != expected_count {
-      return Err(CapabilityError::InvalidResponse("InputKeyboard omitted action results".into()));
+      return Err(CapabilityError::InvalidResponse("PerformKeyboardInputs omitted action results".into()));
     }
     response.actions.into_iter().map(input_action_result_from_proto).collect::<Result<_, _>>().map(Some)
   }
 
-  /// Submit one key combination, with repetition and target semantics from InputKeyboard.
+  /// Submit one key combination, with repetition and target semantics from PerformKeyboardInputs.
   pub async fn press_keys(
     &self,
     target: &auv_driver::InputTarget,
@@ -1922,19 +2047,6 @@ impl InputClient {
       .map_err(capability_status)?
       .into_inner();
     input_action_result_from_proto(required(response.action, "PasteText response omitted InputActionResult")?)
-  }
-
-  /// Delivers one key press.
-  pub async fn press_key(&self, options: auv_driver::KeyPressOptions) -> Result<auv_driver::InputActionResult, CapabilityError> {
-    let response = proto::input_service_client::InputServiceClient::new(self.runner.transport()?)
-      .press_key(proto::PressKeyRequest {
-        key: options.key,
-        settle: Some(duration_to_proto(options.settle)?),
-      })
-      .await
-      .map_err(capability_status)?
-      .into_inner();
-    input_action_result_from_proto(required(response.action, "PressKey response omitted InputActionResult")?)
   }
 }
 
@@ -2143,7 +2255,7 @@ fn keyboard_capability_status(status: tonic::Status) -> CapabilityError {
     Err(error) => return error,
   };
   CapabilityError::KeyboardInput {
-    source: ClientError::from_status("InputKeyboard", status),
+    source: ClientError::from_status("PerformKeyboardInputs", status),
     progress: auv_driver::KeyboardInputProgress {
       action_index: index as usize,
       completed,
@@ -2237,12 +2349,12 @@ fn scroll_motion_to_proto(value: auv_driver::ScrollMotion) -> Result<proto::Scro
   })
 }
 
-fn scroll_motion_event_from_proto(value: proto::ScrollWindowPointMotionResponse) -> Result<ScrollMotionEvent, CapabilityError> {
-  use proto::scroll_window_point_motion_response::Event;
+fn scroll_motion_event_from_proto(value: proto::ScrollWindowWithMotionResponse) -> Result<ScrollMotionEvent, CapabilityError> {
+  use proto::scroll_window_with_motion_response::Event;
   let scroll = |value: Option<proto::Scroll>, message: &'static str| {
     required(value, message).map(|scroll| auv_driver::Scroll::new(scroll.delta_x, scroll.delta_y))
   };
-  match required(value.event, "ScrollWindowPointMotion response omitted event")? {
+  match required(value.event, "ScrollWindowWithMotion response omitted event")? {
     Event::Started(value) => {
       let point = required(value.point, "scroll motion started event omitted point")?;
       Ok(ScrollMotionEvent::Started {
@@ -2267,8 +2379,8 @@ fn scroll_motion_event_from_proto(value: proto::ScrollWindowPointMotionResponse)
   }
 }
 
-fn scroll_stream_event_from_proto(value: proto::StreamScrollResponse) -> Result<ScrollStreamEvent, CapabilityError> {
-  use proto::stream_scroll_response::Event;
+fn scroll_stream_event_from_proto(value: proto::StreamWindowScrollResponse) -> Result<ScrollStreamEvent, CapabilityError> {
+  use proto::stream_window_scroll_response::Event;
   let scroll = |value: Option<proto::Scroll>, message: &'static str| {
     required(value, message).map(|scroll| auv_driver::Scroll::new(scroll.delta_x, scroll.delta_y))
   };
@@ -2358,8 +2470,8 @@ fn scroll_until_stop_reason_from_proto(value: i32) -> Result<Option<auv_scan::Sc
   })
 }
 
-fn scroll_until_event_from_proto(value: proto::ScrollUntilResponse) -> Result<ScrollUntilEvent, CapabilityError> {
-  use proto::scroll_until_response::Event;
+fn scroll_until_event_from_proto(value: proto::ScrollWindowUntilResponse) -> Result<ScrollUntilEvent, CapabilityError> {
+  use proto::scroll_window_until_response::Event;
   let scroll = |value: Option<proto::Scroll>, message: &'static str| {
     required(value, message).map(|scroll| auv_driver::Scroll::new(scroll.delta_x, scroll.delta_y))
   };
@@ -2524,21 +2636,15 @@ fn display_from_proto(display: proto::Display) -> Result<auv_driver::Display, Ca
 }
 
 fn window_from_proto(window: proto::Window) -> Result<auv_driver::Window, CapabilityError> {
-  let reference = required(window.r#ref, "Window omitted its reference")?;
-  let frame = required(window.frame, "Window omitted its screen frame")?;
-  Ok(auv_driver::Window {
-    reference: auv_driver::WindowRef {
-      id: reference.window_id,
-    },
-    title: window.title,
-    app_name: window.application_name,
-    application_id: window.application_id,
-    process_id: window.process_id,
-    frame: auv_driver::Rect::new(frame.x, frame.y, frame.width, frame.height),
-    coordinate_space: auv_driver::CoordinateSpace::Screen,
-    is_main: window.is_main,
-    is_visible: window.is_visible,
-  })
+  crate::protocol::window::decode(window).map_err(|error| CapabilityError::InvalidResponse(error.to_string()))
+}
+
+fn window_mutation_result_from_proto(
+  result: Option<proto::WindowMutationResult>,
+  rpc: &'static str,
+) -> Result<auv_driver::WindowMutationResult, CapabilityError> {
+  let result = result.ok_or_else(|| CapabilityError::InvalidResponse(format!("{rpc} response omitted WindowMutationResult")))?;
+  crate::protocol::window::decode_mutation_result(result).map_err(|error| CapabilityError::InvalidResponse(error.to_string()))
 }
 
 /// A caller-owned image for `RecognizeText`, with its pixels.

@@ -3,11 +3,14 @@ use auv_driver_common::capture::{Activation, CaptureOptions};
 #[cfg(target_os = "windows")]
 use auv_driver_common::geometry::RelativeRect;
 use auv_driver_common::geometry::{CoordinateSpace, Rect, ScreenPoint, WindowPoint};
-use auv_driver_common::input::{ClickOptions, InputPolicy, Scroll, ScrollDeliveryCandidate, ScrollOptions, WaitOptions, WindowInput};
+use auv_driver_common::input::{
+  ClickOptions, DisturbanceLevel, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, Scroll, ScrollDeliveryCandidate,
+  ScrollOptions, WaitOptions, WindowInput,
+};
 use auv_driver_common::window::{Window, WindowRef};
 use auv_driver_common::{InputTarget, KeyboardInput, PressKeysOptions};
 
-use super::{screen_point_for_window_point, window_point_for_screen_point};
+use super::{record_activation, screen_point_for_window_point, window_point_for_screen_point};
 use crate::WindowsDriver;
 
 fn session() -> crate::WindowsDriverSession {
@@ -76,6 +79,7 @@ fn sample_window() -> Window {
     coordinate_space: CoordinateSpace::Screen,
     is_main: true,
     is_visible: true,
+    state: Default::default(),
   }
 }
 
@@ -95,6 +99,28 @@ fn screen_point_converts_to_window_point() {
   let point = window_point_for_screen_point(&window, ScreenPoint::new(125.0, 230.0));
 
   assert_eq!(point, WindowPoint::new(25.0, 30.0));
+}
+
+#[test]
+fn coordinate_mapping_with_negative_and_nonzero_window_origins() {
+  // Case A: Secondary monitor positioned to the left of the primary monitor in Windows display settings.
+  // Secondary monitor origin is (-1920.0, 0.0), window on that monitor has negative origin.
+  let mut left_window = sample_window();
+  left_window.frame = Rect::new(-1500.0, 100.0, 1000.0, 800.0);
+
+  // Top-left of window maps to its negative screen frame origin
+  assert_eq!(screen_point_for_window_point(&left_window, WindowPoint::new(0.0, 0.0)), ScreenPoint::new(-1500.0, 100.0));
+  // Interior point
+  assert_eq!(screen_point_for_window_point(&left_window, WindowPoint::new(250.0, 300.0)), ScreenPoint::new(-1250.0, 400.0));
+  // Inverse mapping preserves negative coordinates
+  assert_eq!(window_point_for_screen_point(&left_window, ScreenPoint::new(-1250.0, 400.0)), WindowPoint::new(250.0, 300.0));
+
+  // Case B: Secondary monitor positioned above the primary monitor (negative Y).
+  let mut top_window = sample_window();
+  top_window.frame = Rect::new(200.0, -1080.0, 1920.0, 1080.0);
+
+  assert_eq!(screen_point_for_window_point(&top_window, WindowPoint::new(100.0, 80.0)), ScreenPoint::new(300.0, -1000.0));
+  assert_eq!(window_point_for_screen_point(&top_window, ScreenPoint::new(300.0, -1000.0)), WindowPoint::new(100.0, 80.0));
 }
 
 #[test]
@@ -255,4 +281,40 @@ fn background_click_rejects_alt_meta_before_target_activation() {
       .unwrap_err();
     assert!(error.to_string().contains("windows background click supports only shift/control"));
   }
+}
+
+// ROOT CAUSE:
+//
+// If a foreground-preferred window click activated its window first, the result listed the
+// activation as a second successful `FOREGROUND_SYSTEM_EVENTS` attempt because activation was
+// recorded like a delivery path.
+//
+// Before the fix, `attempts` held two successful entries for one delivery.
+// The fix keeps a successful activation only as a foreground focus disturbance.
+#[test]
+fn successful_activation_is_a_focus_disturbance_not_a_delivery_attempt() {
+  // The shape `crate::input` returns for a `SendInput` click.
+  let delivered = || InputActionResult {
+    mouse_disturbance: DisturbanceLevel::Temporary,
+    focus_disturbance: DisturbanceLevel::Unknown,
+    ..InputActionResult::single_success(InputDeliveryPath::ForegroundSystemEvents)
+  };
+
+  let mut result = delivered();
+  record_activation(&mut result, Ok(()), "pointer delivery");
+  assert_eq!(
+    result.attempts,
+    vec![InputAttempt::success(
+      InputDeliveryPath::ForegroundSystemEvents
+    )]
+  );
+  assert_eq!(result.focus_disturbance, DisturbanceLevel::Foreground);
+  assert_eq!(result.validate(), Ok(()));
+
+  let mut result = delivered();
+  record_activation(&mut result, Err(crate::error::backend("SetForegroundWindow was refused")), "pointer delivery");
+  assert_eq!(result.attempts.len(), 2);
+  assert_eq!(result.attempts[0].path, InputDeliveryPath::ForegroundSystemEvents);
+  assert!(!result.attempts[0].succeeded);
+  assert_eq!(result.focus_disturbance, DisturbanceLevel::Unknown);
 }
