@@ -777,6 +777,7 @@ dependencies = [
  "auv-driver-linux",
  "auv-driver-macos",
  "auv-driver-overlay",
+ "auv-driver-vbox",
  "auv-driver-windows",
 ]
 
@@ -868,6 +869,20 @@ dependencies = [
  "auv-driver-common",
  "auv-driver-overlay-common",
  "resvg",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "auv-driver-vbox"
+version = "0.0.44"
+dependencies = [
+ "auv-driver-common",
+ "auv-driver-linux",
+ "auv-driver-macos",
+ "auv-driver-windows",
+ "base64 0.22.1",
+ "image",
+ "tempfile",
  "windows 0.58.0",
 ]
 

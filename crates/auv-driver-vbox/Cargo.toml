@@ -1,0 +1,34 @@
+[package]
+name = "auv-driver-vbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+readme.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Out-of-band VirtualBox VM driver for AUV"
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+auv-driver-common = { version = "0.0.44", path = "../auv-driver-common" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+auv-driver-windows = { version = "0.0.44", path = "../auv-driver-windows" }
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+auv-driver-linux = { version = "0.0.44", path = "../auv-driver-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+auv-driver-macos = { version = "0.0.44", path = "../auv-driver-macos" }
