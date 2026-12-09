@@ -98,7 +98,9 @@ fn run_probe_inner(inputs: &ProbeInputs) -> Result<ProbeResult, String> {
 #[cfg(target_os = "macos")]
 fn run_probe_macos(inputs: &ProbeInputs) -> Result<ProbeResult, String> {
   let session = auv_driver::open_local().map_err(|error| error.to_string())?;
-  let LocalDriverSession::Macos(session) = session;
+  let LocalDriverSession::Macos(session) = session else {
+    return Err("Music.app AX probe requires the native macOS driver session".to_string());
+  };
 
   let mut result = ProbeResult {
     command: "probe-macos".to_string(),

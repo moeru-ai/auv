@@ -131,3 +131,54 @@ fn expected_driver_id() -> &'static str {
 fn expected_driver_id() -> &'static str {
   "unsupported.local"
 }
+
+#[test]
+fn local_driver_with_vbox_dispatches_to_vbox_session_and_rejects_unsupported_capabilities() -> DriverResult<()> {
+  let driver = LocalDriver::new().with_vbox(crate::VboxConfig::new("win11-test"));
+  assert_eq!(driver.descriptor().id, crate::VBOX_DRIVER_ID);
+  assert_eq!(driver.descriptor().platform, PlatformKind::Remote);
+
+  let session = driver.open_local()?;
+  assert!(session.is_vbox());
+  assert_eq!(session.descriptor().id, crate::VBOX_DRIVER_ID);
+  assert_eq!(session.vbox().expect("vbox session").config().vm, "win11-test");
+
+  assert!(matches!(
+    session.window().list(),
+    Err(crate::DriverError::Unsupported {
+      operation: "window.list",
+      ..
+    })
+  ));
+  assert!(matches!(
+    session.applications().activate("notepad.exe", std::time::Duration::ZERO),
+    Err(crate::DriverError::Unsupported {
+      operation: "application.activate",
+      ..
+    })
+  ));
+
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  assert!(matches!(
+    session.accessibility().focus_text(crate::FocusTextOptions {
+      app: "notepad".into(),
+      selector: crate::AxTextSelector::Query("Editor".into()),
+      expected_role: None,
+    }),
+    Err(crate::DriverError::Unsupported {
+      operation: "accessibility.focus_text",
+      ..
+    })
+  ));
+
+  #[cfg(feature = "overlay")]
+  assert!(matches!(
+    session.overlay().remove(),
+    Err(crate::DriverError::Unsupported {
+      operation: "overlay.remove",
+      ..
+    })
+  ));
+
+  Ok(())
+}
