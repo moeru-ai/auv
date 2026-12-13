@@ -26,8 +26,17 @@ use crate::backend::{VboxBackend, button_mask, display_for_vm, matches_display_s
 use crate::config::VboxConfig;
 use crate::scancode::{self, Scancode};
 
-/// Brief dwell between mouse button down and up so guest UI frameworks reliably register clicks.
-const CLICK_DWELL: Duration = Duration::from_millis(15);
+// NOTICE: VirtualBox `usbtablet` HID polling coalesces back-to-back absolute
+// pointer reports sent within one poll/60Hz guest frame window, dropping the
+// first button-down after a coordinate jump or merging repeated clicks in
+// Windows 11 + Chromium guests. Keep move settle, button dwell, and default
+// repeated-click spacing wide enough to span distinct USB HID polls.
+/// Pause after jumping the absolute pointer before pressing the button down.
+const CLICK_MOVE_SETTLE: Duration = Duration::from_millis(50);
+/// Dwell between mouse button down and up so guest UI frameworks reliably register clicks.
+const CLICK_DWELL: Duration = Duration::from_millis(60);
+/// Fallback gap between consecutive presses when repeated/double clicks specify a zero interval.
+const DEFAULT_REPEATED_CLICK_INTERVAL: Duration = Duration::from_millis(100);
 /// Wait after sending Ctrl+V before restoring the guest clipboard so the guest app reads it.
 const PASTE_RESTORE_HOLD: Duration = Duration::from_millis(120);
 
@@ -373,7 +382,7 @@ impl VboxInputApi<'_> {
     if count == 0 {
       return Err(invalid("repeated click count must be greater than zero"));
     }
-    let interval = click.interval().unwrap_or(Duration::ZERO);
+    let interval = effective_click_interval(click);
     let _desktop = reserve_desktop_input()?;
 
     let mod_codes = scancode::click_modifier_scancodes(modifiers);
@@ -388,8 +397,9 @@ impl VboxInputApi<'_> {
     let mask = button_mask(button);
     let click_result = (|| -> DriverResult<()> {
       self.session.backend.put_mouse_event_absolute(point, 0, 0, 0)?;
+      thread::sleep(CLICK_MOVE_SETTLE);
       for i in 0..count {
-        if i > 0 && !interval.is_zero() {
+        if i > 0 {
           thread::sleep(interval);
         }
         self.session.backend.put_mouse_event_absolute(point, 0, 0, mask)?;
@@ -825,6 +835,13 @@ fn keyboard_failure(
   }
 }
 
+fn effective_click_interval(click: Click) -> Duration {
+  match click.interval() {
+    Some(interval) if !interval.is_zero() => interval,
+    _ => DEFAULT_REPEATED_CLICK_INTERVAL,
+  }
+}
+
 fn invalid(message: impl Into<String>) -> DriverError {
   DriverError::InvalidInput {
     message: message.into(),
@@ -892,5 +909,41 @@ mod tests {
 
     let err = session.input().type_text("你好", TypeTextOptions::default()).unwrap_err();
     assert!(matches!(err, DriverError::FailedPrecondition { .. }));
+  }
+
+  // ROOT CAUSE:
+  //
+  // If `click_at` sends move, button-down, button-up, or repeated presses with
+  // 0ms or sub-frame (`15ms`) gaps, VirtualBox `usbtablet` HID report coalescing
+  // drops the first click after a pointer jump or merges consecutive presses.
+  //
+  // Before the fix, `click_at` pressed immediately after moving (`0ms`), held for
+  // `15ms`, and skipped sleeping between repeated presses when `interval` was zero.
+  // The fix enforces a `50ms` move settle, `60ms` button dwell, and `100ms`
+  // fallback spacing for repeated/double clicks with a zero interval.
+  #[test]
+  fn click_timing_guards_against_usbtablet_hid_coalescing() {
+    assert_eq!(CLICK_MOVE_SETTLE, Duration::from_millis(50));
+    assert_eq!(CLICK_DWELL, Duration::from_millis(60));
+    assert_eq!(effective_click_interval(Click::Single), Duration::from_millis(100));
+    assert_eq!(
+      effective_click_interval(Click::Double {
+        interval: Duration::ZERO
+      }),
+      Duration::from_millis(100)
+    );
+    assert_eq!(
+      effective_click_interval(Click::Repeated {
+        count: 3,
+        interval: Duration::ZERO,
+      }),
+      Duration::from_millis(100)
+    );
+    assert_eq!(
+      effective_click_interval(Click::Double {
+        interval: Duration::from_millis(150),
+      }),
+      Duration::from_millis(150)
+    );
   }
 }
