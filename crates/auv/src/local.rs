@@ -13,12 +13,20 @@ pub const PORTAL_APP_ID: &str = "ai.moeru.auv";
 /// the user's durable AUV state directory, which the direct path and the
 /// first-party local Runner share; a library host may pass its own directory.
 pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
+  driver_from_lookup(portal_state_root, |name| std::env::var(name).ok())
+}
+
+fn driver_from_lookup(portal_state_root: Option<PathBuf>, lookup: impl Fn(&str) -> Option<String>) -> DriverResult<LocalDriver> {
   let driver = LocalDriver::new();
+  if let Some(vbox) = auv_driver::VboxConfig::from_lookup(&lookup)? {
+    let _ = portal_state_root;
+    return Ok(driver.with_vbox(vbox));
+  }
   #[cfg(target_os = "linux")]
   {
-    let backend = match std::env::var("AUV_LINUX_INPUT_BACKEND").as_deref() {
-      Ok("portal") | Err(std::env::VarError::NotPresent) => auv_driver::LinuxInputBackend::Portal,
-      Ok("uinput") => auv_driver::LinuxInputBackend::Uinput,
+    let backend = match lookup("AUV_LINUX_INPUT_BACKEND").as_deref() {
+      Some("portal") | None => auv_driver::LinuxInputBackend::Portal,
+      Some("uinput") => auv_driver::LinuxInputBackend::Uinput,
       _ => return Err(config_error("AUV_LINUX_INPUT_BACKEND must be portal or uinput")),
     };
     Ok(driver.with_linux_input_backend(backend).with_linux_portal_app_id(PORTAL_APP_ID.to_string())?.with_linux_portal_state_root(
@@ -38,6 +46,33 @@ pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
 /// Opens a direct AUV operation with the same identity policy as its Runner.
 pub fn open() -> DriverResult<LocalDriverSession> {
   driver(None)?.open_local()
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use auv_driver::{Driver as _, DriverSession as _, ENV_VBOX_GUEST_OS, ENV_VBOX_VM, GuestOs, VBOX_DRIVER_ID};
+
+  use super::driver_from_lookup;
+
+  #[test]
+  fn selects_vbox_driver_when_auv_vbox_vm_is_configured() {
+    let vars = HashMap::from([(ENV_VBOX_VM, "win11-eval"), (ENV_VBOX_GUEST_OS, "windows")]);
+    let driver = driver_from_lookup(None, |key| vars.get(key).map(|v| (*v).to_string())).unwrap();
+    assert_eq!(driver.descriptor().id, VBOX_DRIVER_ID);
+
+    let session = driver.open_local().unwrap();
+    assert!(session.is_vbox());
+    assert_eq!(session.descriptor().id, VBOX_DRIVER_ID);
+    assert_eq!(session.vbox().unwrap().config().guest_os, Some(GuestOs::Windows));
+  }
+
+  #[test]
+  fn selects_native_driver_when_auv_vbox_vm_is_unset() {
+    let driver = driver_from_lookup(Some(std::path::PathBuf::from("portal-state")), |_| None).unwrap();
+    assert_ne!(driver.descriptor().id, VBOX_DRIVER_ID);
+  }
 }
 
 #[cfg(target_os = "linux")]

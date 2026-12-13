@@ -41,6 +41,9 @@ pub fn now_playing_state_output(state: &NowPlayingState) -> InvokeCommandResult 
 /// Reads the system now-playing state from this platform's media provider: MediaRemote on macOS,
 /// the current SMTC session on Windows. Linux has none and reports unsupported.
 pub async fn read_now_playing() -> Result<NowPlayingOutput, String> {
+  if auv_driver::VboxConfig::from_env().map_err(|error| error.to_string())?.is_some() {
+    return Err(auv_driver::DriverError::unsupported("media.getNowPlaying").to_string());
+  }
   #[cfg(target_os = "windows")]
   let state = auv_driver_windows::media::now_playing().map_err(|error| error.to_string())?;
   // TODO(invoke-driver-failure-migration): on Linux, `MediaError::Unsupported` reaches the caller
@@ -139,6 +142,9 @@ async fn media_control_previous(input: InvokeCommandInput, _args: PreviousArgs) 
 
 /// Sends `command` through this platform's media provider and reports the state before and after.
 pub async fn control_media(command: MediaCommand) -> Result<MediaControlOutcome, String> {
+  if auv_driver::VboxConfig::from_env().map_err(|error| error.to_string())?.is_some() {
+    return Err(auv_driver::DriverError::unsupported("media.control").to_string());
+  }
   #[cfg(target_os = "windows")]
   let outcome = auv_driver_windows::media::control(command);
   #[cfg(not(target_os = "windows"))]

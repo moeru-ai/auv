@@ -379,8 +379,9 @@ fn requested_application_id(application_id: &str) -> Result<&str, Status> {
   Ok(application_id)
 }
 
-#[derive(Default)]
-struct LocalMediaService;
+struct LocalMediaService {
+  session: auv_driver::LocalDriverSession,
+}
 
 #[tonic::async_trait]
 impl MediaService for LocalMediaService {
@@ -388,6 +389,9 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::GetNowPlayingRequest>,
   ) -> Result<Response<macos_proto::GetNowPlayingResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.get_now_playing")));
+    }
     let state = read_now_playing()?;
     Ok(Response::new(macos_proto::GetNowPlayingResponse {
       state: Some(now_playing_to_proto(state)?),
@@ -395,6 +399,9 @@ impl MediaService for LocalMediaService {
   }
 
   async fn play_media(&self, _request: Request<macos_proto::PlayMediaRequest>) -> Result<Response<macos_proto::PlayMediaResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.play")));
+    }
     Ok(Response::new(macos_proto::PlayMediaResponse {
       outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::Play)?)?),
     }))
@@ -404,6 +411,9 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::PauseMediaRequest>,
   ) -> Result<Response<macos_proto::PauseMediaResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.pause")));
+    }
     Ok(Response::new(macos_proto::PauseMediaResponse {
       outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::Pause)?)?),
     }))
@@ -413,6 +423,9 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::ToggleMediaPlaybackRequest>,
   ) -> Result<Response<macos_proto::ToggleMediaPlaybackResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.toggle_playback")));
+    }
     Ok(Response::new(macos_proto::ToggleMediaPlaybackResponse {
       outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::TogglePlayPause)?)?),
     }))
@@ -422,6 +435,9 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::SkipToNextTrackRequest>,
   ) -> Result<Response<macos_proto::SkipToNextTrackResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.skip_to_next_track")));
+    }
     Ok(Response::new(macos_proto::SkipToNextTrackResponse {
       outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::NextTrack)?)?),
     }))
@@ -431,6 +447,9 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::SkipToPreviousTrackRequest>,
   ) -> Result<Response<macos_proto::SkipToPreviousTrackResponse>, Status> {
+    if self.session.is_vbox() {
+      return Err(driver_status(auv_driver::DriverError::unsupported("media.skip_to_previous_track")));
+    }
     Ok(Response::new(macos_proto::SkipToPreviousTrackResponse {
       outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::PreviousTrack)?)?),
     }))
@@ -2794,7 +2813,9 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   let accessibility = AccessibilityServiceServer::new(LocalAccessibilityService {
     session: session.clone(),
   });
-  let media_control = MediaServiceServer::new(LocalMediaService);
+  let media_control = MediaServiceServer::new(LocalMediaService {
+    session: session.clone(),
+  });
   let overlay = OverlayServiceServer::new(LocalOverlayService {
     session: session.clone(),
     owner_thread: std::thread::current().id(),

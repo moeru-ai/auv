@@ -29,6 +29,7 @@ members = [
   "crates/auv-device-helper-windows",
   "crates/auv-driver-overlay",
   "crates/auv-driver-overlay-common",
+  "crates/auv-driver-vbox",
   "crates/auv-driver-windows",
   "supported/games/auv-game-balatro",
   "supported/games/auv-game-minecraft",

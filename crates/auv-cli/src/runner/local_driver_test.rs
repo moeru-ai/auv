@@ -359,7 +359,9 @@ async fn live_windows_runner_media_control_parity() {
 
   let server_handle = tokio::spawn(async move {
     let _ = tonic::transport::Server::builder()
-      .add_service(MediaServiceServer::new(LocalMediaService))
+      .add_service(MediaServiceServer::new(LocalMediaService {
+        session: auv_driver::open_local().expect("open local session"),
+      }))
       .serve_with_shutdown(local_addr, async {
         let _ = shutdown_rx.await;
       })
