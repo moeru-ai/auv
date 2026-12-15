@@ -412,6 +412,9 @@ pub enum TargetPolicy {
   RequiredApplication,
   OptionalKeyboard,
   OptionalPoint,
+  /// Optional window selection: an app (its main visible window), an exact
+  /// window id, or omitted to select by title or the frontmost application.
+  OptionalWindow,
   /// Window-bound input that needs a concrete window: an app (its main visible
   /// window) or an exact window id.
   RequiredWindow,
@@ -424,7 +427,7 @@ impl TargetPolicy {
       Self::OptionalApplication | Self::RequiredApplication => &["application"],
       Self::OptionalKeyboard => &["application", "window"],
       Self::OptionalPoint => &["application", "window", "display"],
-      Self::RequiredWindow => &["application", "window"],
+      Self::OptionalWindow | Self::RequiredWindow => &["application", "window"],
     }
   }
   pub fn required(self) -> bool {
@@ -444,6 +447,9 @@ impl TargetPolicy {
       Self::OptionalPoint => {
         "Optional app:<application-id>, window:<window-id>, or display:<display-id>; coordinate basis defaults from target. Bare values select an application."
       }
+      Self::OptionalWindow => {
+        "Optional app:<application-id> (its main visible window; bare ids accepted) or window:<window-id>. Without target, selects by --title or the frontmost application. Display targets are unsupported."
+      }
       Self::RequiredWindow => {
         "Required app:<application-id> (its main visible window; bare ids accepted) or window:<window-id>; coordinates are window-local. Display targets are unsupported."
       }
@@ -457,7 +463,10 @@ impl TargetPolicy {
       (Self::RequiredApplication | Self::RequiredWindow, None) => false,
       (_, None) => true,
       (Self::OptionalPoint, Some(_)) => true,
-      (Self::OptionalKeyboard | Self::RequiredWindow, Some(ExecutionTarget::Application { .. } | ExecutionTarget::Window { .. })) => true,
+      (
+        Self::OptionalKeyboard | Self::OptionalWindow | Self::RequiredWindow,
+        Some(ExecutionTarget::Application { .. } | ExecutionTarget::Window { .. }),
+      ) => true,
       (Self::OptionalApplication | Self::RequiredApplication, Some(ExecutionTarget::Application { .. })) => true,
       _ => false,
     };

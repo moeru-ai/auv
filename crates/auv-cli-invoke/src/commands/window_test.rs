@@ -658,3 +658,64 @@ fn window_mutation_report_names_state_before_and_after() {
   assert_eq!(report_field(report, "Focus disturbance"), "foreground");
   assert_eq!(output.result().expect("result")["result"]["after_state"]["is_focused"], true);
 }
+
+// ROOT CAUSE:
+//
+// `window.list` returns `window:<id>` references, and agents passed those references
+// directly to `window.capture`, `window.findText`, `window.waitForText`, and `window.clickText`.
+// Before the fix, those four commands declared `TargetPolicy::OptionalApplication`, so
+// `TargetPolicy::validate` rejected every `--target window:<id>` with `invalid_target`.
+// The fix introduces `TargetPolicy::OptionalWindow`, accepting omitted, `app:`, and `window:`
+// targets while continuing to reject `display:` targets.
+#[test]
+fn window_observation_commands_accept_window_targets_and_reject_display_targets() {
+  let commands = [
+    (capture_window_invoke_command(), "window.capture", None),
+    (find_window_text_invoke_command(), "window.findText", Some("Save")),
+    (wait_for_window_text_invoke_command(), "window.waitForText", Some("Ready")),
+    (click_window_text_invoke_command(), "window.clickText", Some("Continue")),
+  ];
+
+  for (command, command_id, query) in commands {
+    assert_eq!(command.target, crate::command::TargetPolicy::OptionalWindow, "{command_id} target policy");
+    assert_eq!(command.target.accepted_types(), &["application", "window"]);
+    assert!(!command.target.required());
+
+    let mut inputs = std::collections::BTreeMap::new();
+    if let Some(query) = query {
+      inputs.insert("query".to_string(), query.to_string());
+    }
+
+    for target in [
+      None,
+      Some(crate::ExecutionTarget::Application {
+        id: "com.apple.TextEdit".to_string(),
+      }),
+      Some(crate::ExecutionTarget::Window { id: "win-42".to_string() }),
+    ] {
+      let input = InvokeCommandInput {
+        command_id: command_id.to_string(),
+        target,
+        inputs: inputs.clone(),
+        typed_args: None,
+        dry_run: true,
+        cancellation: crate::InvokeCancellation::new(),
+      };
+      command.target.validate(&input).unwrap_or_else(|error| panic!("{command_id} rejected valid target: {error}"));
+      #[cfg(any(target_os = "macos", target_os = "windows"))]
+      futures_executor::block_on(command.invoke(input))
+        .unwrap_or_else(|error| panic!("{command_id} dry run failed on valid target: {}", error.message));
+    }
+
+    let display_input = InvokeCommandInput {
+      command_id: command_id.to_string(),
+      target: Some(crate::ExecutionTarget::Display { id: "1".to_string() }),
+      inputs,
+      typed_args: None,
+      dry_run: true,
+      cancellation: crate::InvokeCancellation::new(),
+    };
+    let error = command.target.validate(&display_input).expect_err("display target must remain rejected");
+    assert!(error.contains("does not support display: targets"), "unexpected error: {error}");
+  }
+}
