@@ -500,9 +500,8 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
           .map(|value| value.parse::<usize>().map_err(|error| format!("window.clickText has invalid --index: {error}")))
           .transpose()?
           .unwrap_or(0);
-        let resolved = resolve_optional_runner_window(&runner, &input)
-          .await
-          .map_err(|error| step_failure("WindowService/ResolveWindow", error))?;
+        let resolved =
+          resolve_optional_runner_window(&runner, &input).await.map_err(|error| step_failure("WindowService/ResolveWindow", error))?;
         let resolved_window = resolved.resource().clone();
         let recognized = resolved.find_text(query.clone()).await.map_err(|error| step_failure("WindowService/FindWindowText", error))?;
         let matches = recognized.matches;

@@ -691,7 +691,9 @@ fn window_observation_commands_accept_window_targets_and_reject_display_targets(
       Some(crate::ExecutionTarget::Application {
         id: "com.apple.TextEdit".to_string(),
       }),
-      Some(crate::ExecutionTarget::Window { id: "win-42".to_string() }),
+      Some(crate::ExecutionTarget::Window {
+        id: "win-42".to_string(),
+      }),
     ] {
       let input = InvokeCommandInput {
         command_id: command_id.to_string(),
@@ -709,7 +711,9 @@ fn window_observation_commands_accept_window_targets_and_reject_display_targets(
 
     let display_input = InvokeCommandInput {
       command_id: command_id.to_string(),
-      target: Some(crate::ExecutionTarget::Display { id: "1".to_string() }),
+      target: Some(crate::ExecutionTarget::Display {
+        id: "1".to_string(),
+      }),
       inputs,
       typed_args: None,
       dry_run: true,
