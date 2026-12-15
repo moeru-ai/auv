@@ -510,6 +510,7 @@ name = "auv-base-evals"
 version = "0.0.44"
 dependencies = [
  "anyhow",
+ "auv-driver-capture-common",
  "auv-driver-common",
  "auv-driver-linux",
  "auv-driver-macos",
@@ -773,6 +774,7 @@ dependencies = [
 name = "auv-driver"
 version = "0.0.44"
 dependencies = [
+ "auv-driver-capture-common",
  "auv-driver-common",
  "auv-driver-linux",
  "auv-driver-macos",
@@ -781,13 +783,64 @@ dependencies = [
 ]
 
 [[package]]
-name = "auv-driver-common"
+name = "auv-driver-capture"
 version = "0.0.44"
 dependencies = [
+ "ashpd 0.13.13",
+ "auv-driver-capture-common",
+ "auv-driver-common",
+ "auv-driver-desktop",
+ "auv-driver-xdg-desktop-portal",
+ "image",
+ "pipewire",
+ "serde",
+ "serde_json",
+ "swift-bridge",
+ "swift-bridge-build",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+ "windows 0.58.0",
+ "xcap",
+]
+
+[[package]]
+name = "auv-driver-capture-common"
+version = "0.0.44"
+dependencies = [
+ "auv-driver-common",
  "image",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "auv-driver-common"
+version = "0.0.44"
+dependencies = [
+ "serde",
+ "serde_json",
  "xkeysym",
+]
+
+[[package]]
+name = "auv-driver-desktop"
+version = "0.0.44"
+dependencies = [
+ "auv-driver-common",
+ "auv-driver-desktop-common",
+ "wayland-client 0.31.15",
+ "wayland-protocols 0.32.13",
+ "windows 0.58.0",
+ "xcap",
+]
+
+[[package]]
+name = "auv-driver-desktop-common"
+version = "0.0.44"
+dependencies = [
+ "auv-driver-common",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -796,9 +849,12 @@ version = "0.0.44"
 dependencies = [
  "ashpd 0.13.13",
  "async-io",
+ "auv-driver-capture",
+ "auv-driver-capture-common",
  "auv-driver-common",
+ "auv-driver-desktop",
+ "auv-driver-xdg-desktop-portal",
  "evdev",
- "fs2",
  "futures-lite",
  "image",
  "leptess",
@@ -808,9 +864,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
- "url",
  "wayland-client 0.31.15",
- "wayland-protocols 0.32.13",
  "xkbcommon",
  "zbus 5.19.0",
 ]
@@ -819,6 +873,8 @@ dependencies = [
 name = "auv-driver-macos"
 version = "0.0.44"
 dependencies = [
+ "auv-driver-capture",
+ "auv-driver-capture-common",
  "auv-driver-common",
  "auv-driver-overlay",
  "image",
@@ -876,7 +932,10 @@ name = "auv-driver-windows"
 version = "0.0.44"
 dependencies = [
  "auv-auto-loop",
+ "auv-driver-capture",
+ "auv-driver-capture-common",
  "auv-driver-common",
+ "auv-driver-desktop",
  "auv-driver-overlay",
  "image",
  "serde",
@@ -885,6 +944,19 @@ dependencies = [
  "windows 0.58.0",
  "xcap",
  "zeroize",
+]
+
+[[package]]
+name = "auv-driver-xdg-desktop-portal"
+version = "0.0.44"
+dependencies = [
+ "ashpd 0.13.13",
+ "async-io",
+ "auv-driver-common",
+ "fs2",
+ "futures-lite",
+ "tempfile",
+ "zbus 5.19.0",
 ]
 
 [[package]]
