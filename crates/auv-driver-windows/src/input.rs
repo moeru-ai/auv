@@ -4,9 +4,9 @@
 //! input path, so every primitive is delivered as a foreground synthetic event
 //! (`InputDeliveryPath::ForegroundSystemEvents`). Pointer moves use absolute
 //! virtual-desktop coordinates; text is injected as Unicode key events and key
-//! presses/shortcuts as virtual-key events. The coordinate math and key parsing
-//! live in host-independent helpers so they stay unit-testable without sending
-//! real input.
+//! presses/shortcuts as layout-resolved physical-key events. The coordinate math,
+//! key parsing and scan-code encoding live in host-independent helpers so they
+//! stay unit-testable without sending real input.
 // TODO(windows-input-target-lease): like the macOS slice, this types/clicks
 // into the current foreground target. Target-aware, window-prepared input is
 // deferred until an owner-approved slice connects it to focus leasing.
@@ -54,6 +54,7 @@ mod vk {
   pub const INSERT: u16 = 0x2D;
   pub const DELETE: u16 = 0x2E;
   pub const LWIN: u16 = 0x5B;
+  pub const RWIN: u16 = 0x5C;
   pub const APPS: u16 = 0x5D; // Menu
   pub const F1: u16 = 0x70;
   pub const NUMLOCK: u16 = 0x90;
@@ -65,8 +66,8 @@ mod vk {
   pub const MEDIA_PLAY_PAUSE: u16 = 0xB3;
 }
 
-/// Keys that Win32 sends with `KEYEVENTF_EXTENDEDKEY`: the navigation block
-/// and the right-hand keys that share scan codes with the keypad.
+/// Extended-key classification for VK fallback, including the navigation block
+/// and Windows keys. Mapped physical strokes derive this bit from their E0 prefix.
 fn is_extended_key(code: u16) -> bool {
   matches!(
     code,
@@ -80,10 +81,56 @@ fn is_extended_key(code: u16) -> bool {
       | vk::DOWN
       | vk::INSERT
       | vk::DELETE
+      | vk::LWIN
+      | vk::RWIN
       | vk::APPS
       | vk::SNAPSHOT
       | vk::NUMLOCK
   )
+}
+
+/// A resolved stroke retained until release, even if the foreground layout changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhysicalKey {
+  ScanCode { make_code: u16, extended: bool },
+  VirtualKey(u16),
+}
+
+impl PhysicalKey {
+  /// Decode MAPVK_VK_TO_VSC_EX without depending on Windows types or a live layout.
+  fn from_mapping(code: u16, mapped: u32) -> Self {
+    let make_code = (mapped & 0xFF) as u16;
+    match mapped >> 8 {
+      0 | 0xE0 if make_code != 0 => Self::ScanCode {
+        make_code,
+        extended: mapped >> 8 == 0xE0,
+      },
+      // NOTICE: KEYEVENTF_EXTENDEDKEY represents E0 only. Pause's E1 sequence
+      // cannot be encoded as one scan-code INPUT, so let Windows handle its VK.
+      0xE1 => Self::VirtualKey(code),
+      // Unmapped (including media keys on some layouts), empty make codes, or
+      // unsupported prefixes retain VK delivery instead of injecting scan 0.
+      _ => Self::VirtualKey(code),
+    }
+  }
+
+  /// Win32 wVk, wScan and dwFlags, shared by down/up and partial-send cleanup.
+  #[cfg(any(target_os = "windows", test))]
+  fn input(self, down: bool) -> (u16, u16, u32) {
+    // NOTICE: Win32 KEYEVENTF values stay numeric here so this encoding can be
+    // tested on any host. See `winuser.h` / KEYBDINPUT:
+    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-keybdinput
+    let (code, scan, flags) = match self {
+      // NOTICE: navigation and keypad keys can share make codes (Left/4).
+      // Preserving the mapped E0 bit keeps their physical identities distinct.
+      Self::ScanCode {
+        make_code,
+        extended,
+      } => (0, make_code, 0x0008 | u32::from(extended)),
+      Self::VirtualKey(code) => (code, 0, u32::from(is_extended_key(code))),
+    };
+    (code, scan, flags | if down { 0 } else { 0x0002 })
+  }
 }
 
 /// A parsed key request: zero or more modifier virtual-keys plus one target key.
@@ -238,9 +285,12 @@ fn combination(options: &PressKeysOptions) -> DriverResult<Vec<u16>> {
 fn press_combination(codes: Vec<u16>) -> DriverResult<InputActionResult> {
   // The existing hold controller releases an injected prefix if a key-down
   // fails, and releases the complete chord in reverse order on success.
-  let mut hold = auv_driver_common::keyboard_hold_controller()
-    .clone()
-    .down(std::sync::Arc::new(HeldKeyboardBackend { keys: codes }), Duration::from_secs(2))?;
+  let mut hold = auv_driver_common::keyboard_hold_controller().clone().down(
+    std::sync::Arc::new(HeldKeyboardBackend {
+      keys: native::physical_keys(&codes),
+    }),
+    Duration::from_secs(2),
+  )?;
   hold.wait_and_release(Duration::ZERO)
 }
 
@@ -333,7 +383,7 @@ impl InputApi<'_> {
 }
 
 struct HeldKeyboardBackend {
-  keys: Vec<u16>,
+  keys: Vec<PhysicalKey>,
 }
 
 impl KeyboardBackend for HeldKeyboardBackend {
@@ -357,7 +407,12 @@ pub fn key_down(target: &InputTarget, keys: Vec<String>, policy: InputPolicy, ti
     ..Default::default()
   })?;
   let controller = auv_driver_common::keyboard_hold_controller().clone();
-  controller.down(std::sync::Arc::new(HeldKeyboardBackend { keys: codes }), timeout)
+  controller.down(
+    std::sync::Arc::new(HeldKeyboardBackend {
+      keys: native::physical_keys(&codes),
+    }),
+    timeout,
+  )
 }
 
 pub fn key_up(hold: KeyboardHoldId) -> DriverResult<InputActionResult> {
@@ -741,15 +796,16 @@ mod native {
   use auv_driver_common::geometry::Point;
   use auv_driver_common::input::TypeTextOptions;
   use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
+    VkKeyScanExW,
   };
   use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
   };
 
-  use super::{KeyChord, normalize_absolute};
+  use super::{KeyChord, PhysicalKey, normalize_absolute};
   use crate::error::backend;
 
   /// Sends one batch of synthetic input events, failing if the OS rejected any
@@ -796,26 +852,43 @@ mod native {
     }
   }
 
-  fn virtual_key_input(vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    // NOTICE: navigation keys share scan codes with the numeric keypad. Without
-    // KEYEVENTF_EXTENDEDKEY, applications that read scan codes can see a
-    // keypad key (for example `4` instead of Left when Num Lock is on).
-    let flags = if super::is_extended_key(vk) {
-      flags | KEYEVENTF_EXTENDEDKEY
-    } else {
-      flags
-    };
+  fn keyboard_input(key: PhysicalKey, down: bool) -> INPUT {
+    let (code, scan, flags) = key.input(down);
     INPUT {
       r#type: INPUT_KEYBOARD,
       Anonymous: INPUT_0 {
         ki: KEYBDINPUT {
-          wVk: VIRTUAL_KEY(vk),
-          wScan: 0,
-          dwFlags: flags,
+          wVk: VIRTUAL_KEY(code),
+          wScan: scan,
+          dwFlags: KEYBD_EVENT_FLAGS(flags),
           time: 0,
           dwExtraInfo: 0,
         },
       },
+    }
+  }
+
+  /// Resolve the complete combination once; releases must not query a new HKL.
+  pub(super) fn physical_keys(keys: &[u16]) -> Vec<PhysicalKey> {
+    let layout = foreground_layout();
+    keys
+      .iter()
+      .map(|code| {
+        // SAFETY: layout came from GetKeyboardLayout; this mapping takes values,
+        // has no pointer outputs, and does not inject input or change focus.
+        let mapped = unsafe { MapVirtualKeyExW(u32::from(*code), MAPVK_VK_TO_VSC_EX, layout) };
+        PhysicalKey::from_mapping(*code, mapped)
+      })
+      .collect()
+  }
+
+  fn foreground_layout() -> HKL {
+    // SAFETY: these queries borrow no memory. Thread 0 selects the caller's
+    // layout when there is no foreground window/thread to query.
+    unsafe {
+      let foreground = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+      let thread = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(foreground, None);
+      GetKeyboardLayout(thread)
     }
   }
 
@@ -828,9 +901,7 @@ mod native {
   /// the foreground window's thread is used. Characters that need Ctrl, Alt
   /// (AltGr) or other shift-state bits cannot be expressed as one key name.
   pub(super) fn layout_virtual_key(character: char) -> Option<(u16, bool)> {
-    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    let thread = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(foreground, None) };
-    let layout = unsafe { GetKeyboardLayout(thread) };
+    let layout = foreground_layout();
     let scan = unsafe { VkKeyScanExW(character as u16, layout) };
     if scan == -1 {
       return None;
@@ -889,6 +960,7 @@ mod native {
           unsafe { GetAsyncKeyState(i32::from(*key)) >= 0 }
         })
         .collect();
+      let keys = physical_keys(&keys);
       let inputs = click_inputs(button, &keys);
       // SAFETY: inputs contains initialized INPUT unions matching their tags,
       // and its slice remains live throughout SendInput.
@@ -919,22 +991,22 @@ mod native {
     }
   }
 
-  pub(super) fn click_inputs(button: auv_driver_common::MouseButton, keys: &[u16]) -> Vec<INPUT> {
-    let mut inputs: Vec<_> = keys.iter().map(|key| virtual_key_input(*key, KEYBD_EVENT_FLAGS(0))).collect();
+  pub(super) fn click_inputs(button: auv_driver_common::MouseButton, keys: &[PhysicalKey]) -> Vec<INPUT> {
+    let mut inputs: Vec<_> = keys.iter().map(|key| keyboard_input(*key, true)).collect();
     inputs.push(mouse_input(0, 0, 0, button_flags(button).0));
     inputs.push(mouse_input(0, 0, 0, button_flags(button).1));
-    inputs.extend(keys.iter().rev().map(|key| virtual_key_input(*key, KEYEVENTF_KEYUP)));
+    inputs.extend(keys.iter().rev().map(|key| keyboard_input(*key, false)));
     inputs
   }
 
-  pub(super) fn click_cleanup(button: auv_driver_common::MouseButton, keys: &[u16], sent: usize) -> Vec<INPUT> {
+  pub(super) fn click_cleanup(button: auv_driver_common::MouseButton, keys: &[PhysicalKey], sent: usize) -> Vec<INPUT> {
     let mut inputs = Vec::new();
     if sent == keys.len() + 1 {
       inputs.push(mouse_input(0, 0, 0, button_flags(button).1));
     }
     let pressed = sent.min(keys.len());
     let released = sent.saturating_sub(keys.len() + 2).min(keys.len());
-    inputs.extend(keys[..pressed.saturating_sub(released)].iter().rev().map(|key| virtual_key_input(*key, KEYEVENTF_KEYUP)));
+    inputs.extend(keys[..pressed.saturating_sub(released)].iter().rev().map(|key| keyboard_input(*key, false)));
     inputs
   }
 
@@ -957,10 +1029,8 @@ mod native {
         modifiers: vec![super::vk::CONTROL],
         key: u16::from(b'A'),
       })?;
-      send_inputs(&[
-        virtual_key_input(super::vk::BACK, KEYBD_EVENT_FLAGS(0)),
-        virtual_key_input(super::vk::BACK, KEYEVENTF_KEYUP),
-      ])?;
+      let key = physical_keys(&[super::vk::BACK])[0];
+      send_inputs(&[keyboard_input(key, true), keyboard_input(key, false)])?;
     }
     let inter_char_delay = options.inter_char_delay;
     for character in text.chars() {
@@ -976,37 +1046,25 @@ mod native {
       }
     }
     if let Some(vk) = submit_key {
-      send_inputs(&[
-        virtual_key_input(vk, KEYBD_EVENT_FLAGS(0)),
-        virtual_key_input(vk, KEYEVENTF_KEYUP),
-      ])?;
+      let key = physical_keys(&[vk])[0];
+      send_inputs(&[keyboard_input(key, true), keyboard_input(key, false)])?;
     }
     Ok(())
   }
 
   pub(super) fn press_chord(chord: &KeyChord) -> DriverResult<()> {
     let mut inputs = Vec::new();
-    for modifier in &chord.modifiers {
-      inputs.push(virtual_key_input(*modifier, KEYBD_EVENT_FLAGS(0)));
-    }
-    inputs.push(virtual_key_input(chord.key, KEYBD_EVENT_FLAGS(0)));
-    inputs.push(virtual_key_input(chord.key, KEYEVENTF_KEYUP));
+    let mut codes = chord.modifiers.clone();
+    codes.push(chord.key);
+    let keys = physical_keys(&codes);
+    inputs.extend(keys.iter().map(|key| keyboard_input(*key, true)));
     // Release modifiers in reverse press order.
-    for modifier in chord.modifiers.iter().rev() {
-      inputs.push(virtual_key_input(*modifier, KEYEVENTF_KEYUP));
-    }
+    inputs.extend(keys.iter().rev().map(|key| keyboard_input(*key, false)));
     send_inputs(&inputs)
   }
 
-  pub(super) fn key_transition(key: u16, down: bool) -> DriverResult<()> {
-    send_inputs(&[virtual_key_input(
-      key,
-      if down {
-        KEYBD_EVENT_FLAGS(0)
-      } else {
-        KEYEVENTF_KEYUP
-      },
-    )])
+  pub(super) fn key_transition(key: PhysicalKey, down: bool) -> DriverResult<()> {
+    send_inputs(&[keyboard_input(key, down)])
   }
 
   /// The process of the foreground window, the one keyboard input reaches.
@@ -1030,7 +1088,7 @@ mod native {
   use auv_driver_common::geometry::Point;
   use auv_driver_common::input::{MouseButton, TypeTextOptions};
 
-  use super::KeyChord;
+  use super::{KeyChord, PhysicalKey};
 
   pub(super) fn current_position() -> DriverResult<Point> {
     Err(DriverError::unsupported("input.current_position"))
@@ -1060,7 +1118,11 @@ mod native {
     Err(DriverError::unsupported("input.press_key"))
   }
 
-  pub(super) fn key_transition(_key: u16, _down: bool) -> DriverResult<()> {
+  pub(super) fn physical_keys(keys: &[u16]) -> Vec<PhysicalKey> {
+    keys.iter().map(|code| PhysicalKey::from_mapping(*code, 0)).collect()
+  }
+
+  pub(super) fn key_transition(_key: PhysicalKey, _down: bool) -> DriverResult<()> {
     Err(DriverError::unsupported("input.key_down"))
   }
 

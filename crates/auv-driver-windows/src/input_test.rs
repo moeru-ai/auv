@@ -1,5 +1,92 @@
 use super::*;
 
+// ROOT CAUSE:
+//
+// If Meta was pressed, LWIN lost its E0 identity because the fallback table
+// omitted Windows keys. Before the fix, Meta was never flagged as extended.
+// The fix preserves that flag for both Windows keys when VK fallback is needed.
+#[test]
+fn meta_virtual_key_fallback_is_extended() {
+  assert!(is_extended_key(vk::LWIN));
+  assert!(is_extended_key(vk::RWIN));
+  assert_eq!(PhysicalKey::from_mapping(vk::LWIN, 0).input(true), (vk::LWIN, 0, 0x0001));
+  assert_eq!(PhysicalKey::from_mapping(vk::RWIN, 0).input(true), (vk::RWIN, 0, 0x0001));
+}
+
+// ROOT CAUSE:
+//
+// If an ordinary key was injected, its physical identity was absent because
+// the builder emitted wScan=0 without consulting the foreground layout.
+// Before the fix, no ordinary key carried KEYEVENTF_SCANCODE.
+// The fix uses the mapped make code, with only E0 marking an extended key.
+#[test]
+fn ordinary_keys_use_the_layout_make_code() {
+  for (code, mapped) in [
+    (u16::from(b'A'), 0x1E),
+    (vk::CONTROL, 0x1D),
+    (vk::SHIFT, 0x2A),
+    (vk::RETURN, 0x1C),
+    (vk::BACK, 0x0E),
+  ] {
+    let key = PhysicalKey::from_mapping(code, mapped);
+    // KEYEVENTF_SCANCODE ignores wVk; the make code supplies the identity.
+    assert_eq!(key.input(true), (0, mapped as u16, 0x0008));
+  }
+  // Mapping comes from the foreground layout, rather than a hardcoded US table.
+  assert_eq!(PhysicalKey::from_mapping(u16::from(b'A'), 0x10).input(true), (0, 0x10, 0x0008));
+}
+
+#[test]
+fn e0_mapping_sets_extended_flag_and_strips_prefix() {
+  for (code, mapped) in [
+    (vk::LEFT, 0xE04B),
+    (vk::RIGHT, 0xE04D),
+    (vk::UP, 0xE048),
+    (vk::DOWN, 0xE050),
+    (vk::DELETE, 0xE053),
+    (vk::LWIN, 0xE05B),
+    (vk::RWIN, 0xE05C),
+    (0xA3, 0xE01D), // VK_RCONTROL
+    (0xA5, 0xE038), // VK_RMENU (right Alt)
+    (0x6F, 0xE035), // VK_DIVIDE
+  ] {
+    assert_eq!(PhysicalKey::from_mapping(code, mapped).input(true), (0, (mapped & 0xFF) as u16, 0x0009));
+  }
+}
+
+#[test]
+fn navigation_and_keypad_keep_distinct_physical_identity() {
+  assert_eq!(PhysicalKey::from_mapping(vk::LEFT, 0xE04B).input(true), (0, 0x4B, 0x0009));
+  assert_eq!(PhysicalKey::from_mapping(0x64, 0x4B).input(true), (0, 0x4B, 0x0008)); // VK_NUMPAD4
+  // The mapping, rather than the fallback VK classification, owns the E0 bit.
+  assert_eq!(PhysicalKey::from_mapping(vk::NUMLOCK, 0x45).input(true), (0, 0x45, 0x0008));
+}
+
+#[test]
+fn pause_e1_and_unmapped_media_keys_fall_back_to_virtual_keys() {
+  assert_eq!(PhysicalKey::from_mapping(vk::PAUSE, 0xE145).input(true), (vk::PAUSE, 0, 0));
+  assert_eq!(PhysicalKey::from_mapping(vk::MEDIA_PLAY_PAUSE, 0).input(true), (vk::MEDIA_PLAY_PAUSE, 0, 0));
+  assert_eq!(PhysicalKey::from_mapping(vk::MEDIA_NEXT_TRACK, 0).input(true), (vk::MEDIA_NEXT_TRACK, 0, 0));
+  // Even an E0 prefix must not turn an empty make code into a physical stroke.
+  assert_eq!(PhysicalKey::from_mapping(vk::LEFT, 0xE000).input(true), (vk::LEFT, 0, 0x0001));
+  assert_eq!(PhysicalKey::from_mapping(vk::PAUSE, 0xE245).input(true), (vk::PAUSE, 0, 0));
+}
+
+#[test]
+fn resolved_key_up_changes_only_the_release_flag() {
+  for (code, mapping) in [
+    (u16::from(b'A'), 0x1E),
+    (vk::LEFT, 0xE04B),
+    (vk::LWIN, 0xE05B),
+    (vk::PAUSE, 0xE145),
+    (vk::MEDIA_STOP, 0),
+  ] {
+    let key = PhysicalKey::from_mapping(code, mapping);
+    let down = key.input(true);
+    assert_eq!(key.input(false), (down.0, down.1, down.2 | 0x0002));
+  }
+}
+
 // https://github.com/moeru-ai/auv/actions/runs/30574130256/job/90978006366
 #[test]
 fn ci_90978006366_click_parts_support_repeated_clicks() {
@@ -142,15 +229,21 @@ fn click_modifiers_map_to_standard_platform_keys() {
 #[test]
 fn click_batch_and_partial_delivery_cleanup_preserve_release_order() {
   use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
   };
-  let keys = [0x10, 0x11];
+  let keys = [
+    PhysicalKey::from_mapping(vk::SHIFT, 0x2A),
+    PhysicalKey::from_mapping(vk::LWIN, 0xE05B),
+  ];
   let batch = native::click_inputs(auv_driver_common::MouseButton::Left, &keys);
   assert_eq!(batch.len(), 6);
   // SAFETY: Read each union only after checking its INPUT tag.
-  for (index, key) in [(0, 0x10), (1, 0x11), (4, 0x11), (5, 0x10)] {
+  for (index, scan) in [(0, 0x2A), (1, 0x5B), (4, 0x5B), (5, 0x2A)] {
     assert_eq!(batch[index].r#type, INPUT_KEYBOARD);
-    assert_eq!(unsafe { batch[index].Anonymous.ki.wVk.0 }, key);
+    assert_eq!(unsafe { batch[index].Anonymous.ki.wVk.0 }, 0);
+    assert_eq!(unsafe { batch[index].Anonymous.ki.wScan }, scan);
+    assert!(unsafe { batch[index].Anonymous.ki.dwFlags.contains(KEYEVENTF_SCANCODE) });
+    assert_eq!(unsafe { batch[index].Anonymous.ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY) }, scan == 0x5B);
     assert_eq!(unsafe { batch[index].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) }, index >= 4);
   }
   for (index, flags) in [(2, MOUSEEVENTF_LEFTDOWN), (3, MOUSEEVENTF_LEFTUP)] {
@@ -161,15 +254,20 @@ fn click_batch_and_partial_delivery_cleanup_preserve_release_order() {
     let cleanup = native::click_cleanup(auv_driver_common::MouseButton::Left, &keys, sent);
     let expected_keys: &[u16] = match sent {
       0 | 6 => &[],
-      1 | 5 => &[0x10],
-      _ => &[0x11, 0x10],
+      1 | 5 => &[0x2A],
+      _ => &[0x5B, 0x2A],
     };
     let mut released = Vec::new();
     let mut mouse_releases = 0;
     for event in cleanup {
       if event.r#type == INPUT_KEYBOARD {
-        assert!(unsafe { event.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) });
-        released.push(unsafe { event.Anonymous.ki.wVk.0 });
+        // SAFETY: the tag above identifies the initialized keyboard union field.
+        let key = unsafe { event.Anonymous.ki };
+        assert!(key.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(key.wVk.0, 0);
+        assert!(key.dwFlags.contains(KEYEVENTF_SCANCODE));
+        assert_eq!(key.dwFlags.contains(KEYEVENTF_EXTENDEDKEY), key.wScan == 0x5B);
+        released.push(key.wScan);
       } else {
         assert_eq!(event.r#type, INPUT_MOUSE);
         assert_eq!(unsafe { event.Anonymous.mi.dwFlags }, MOUSEEVENTF_LEFTUP);
