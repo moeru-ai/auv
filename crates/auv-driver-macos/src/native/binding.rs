@@ -488,7 +488,8 @@ pub(crate) mod ffi {
     fn capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse;
     fn window_ax_size(pid: i64, window_number: i64) -> NativeWindowAxSizeResponse;
     fn capture_display_without_self(display_id: u32) -> NativeImageCaptureResponse;
-    fn open_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
+    fn prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
+    fn start_capture_stream(stream_id: u64) -> NativeActionResponse;
     fn stop_capture_stream(stream_id: u64) -> NativeActionResponse;
     fn release_stream_frame(handle: u64);
     fn copy_stream_frame_rgba(handle: u64, destination: *mut u8, capacity: usize) -> bool;

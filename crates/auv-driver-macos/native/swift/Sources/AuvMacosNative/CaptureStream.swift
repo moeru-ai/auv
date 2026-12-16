@@ -62,7 +62,7 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     queue = DispatchQueue(label: "auv.capture-stream.\(id)", qos: .userInteractive)
   }
 
-  func start(filter: SCContentFilter, configuration: SCStreamConfiguration) -> Error? {
+  func prepare(filter: SCContentFilter, configuration: SCStreamConfiguration) -> Error? {
     let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
     do {
       try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -70,6 +70,13 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
       return error
     }
     self.stream = stream
+    return nil
+  }
+
+  func start() -> Error? {
+    guard let stream else {
+      return NSError(domain: "AuvMacosNative.CaptureStream", code: 2, userInfo: [NSLocalizedDescriptionKey: "SCStream was not prepared"])
+    }
     let semaphore = DispatchSemaphore(value: 0)
     var startError: Error?
     stream.startCapture { error in
@@ -170,6 +177,10 @@ private final class WindowStreams {
     lock.withLock { streams[id] = stream }
   }
 
+  func get(_ id: UInt64) -> AnyObject? {
+    lock.withLock { streams[id] }
+  }
+
   func remove(_ id: UInt64) -> AnyObject? {
     lock.withLock { streams.removeValue(forKey: id) }
   }
@@ -181,7 +192,7 @@ private func streamOpenError(_ message: String, _ recovery: String) -> NativeStr
     error_message: message.intoRustString(), recovery_hint: recovery.intoRustString())
 }
 
-func open_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse {
+func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse {
   guard #available(macOS 14.0, *) else {
     return streamOpenError("capture streams require macOS 14.0 or newer", "use a supported macOS version")
   }
@@ -223,8 +234,8 @@ func open_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenRes
   configuration.queueDepth = Int(min(max(request.queue_depth, 3), 8))
 
   let stream = WindowStream(id: request.stream_id)
-  if let error = stream.start(filter: filter, configuration: configuration) {
-    return streamOpenError("ScreenCaptureKit stream start failed: \(error)", "verify the window is capturable and retry")
+  if let error = stream.prepare(filter: filter, configuration: configuration) {
+    return streamOpenError("ScreenCaptureKit stream preparation failed: \(error)", "verify the window is capturable and retry")
   }
   WindowStreams.shared.insert(request.stream_id, stream)
   return NativeStreamOpenResponse(
@@ -232,6 +243,17 @@ func open_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenRes
     window_x: Double(window.frame.minX), window_y: Double(window.frame.minY),
     window_width: Double(window.frame.width), window_height: Double(window.frame.height),
     error_message: nil, recovery_hint: nil)
+}
+
+// Rust installs its callback context after preparation and before activation.
+func start_capture_stream(stream_id: UInt64) -> NativeActionResponse {
+  guard #available(macOS 14.0, *), let stream = WindowStreams.shared.get(stream_id) as? WindowStream else {
+    return nativeActionError("capture stream was not prepared", "prepare a window stream before starting it")
+  }
+  if let error = stream.start() {
+    return nativeActionError("ScreenCaptureKit stream start failed: \(error)", "verify the window is capturable and retry")
+  }
+  return nativeActionOk()
 }
 
 func stop_capture_stream(stream_id: UInt64) -> NativeActionResponse {

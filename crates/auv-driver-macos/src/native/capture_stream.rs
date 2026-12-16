@@ -49,10 +49,9 @@ pub(crate) fn open_window_stream(
   context: impl FnOnce(OpenedWindowStream) -> (Rect, f64, Option<Position>),
 ) -> AuvResult<(NativeWindowStream, OpenedWindowStream)> {
   let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-  // The context needs the geometry the stream opened with, so it is
-  // registered after `startCapture` returns. A frame delivered before that
-  // finds no context and is released unseen.
-  let response = ffi::open_window_stream(ffi::NativeStreamOpenRequest {
+  // Prepare geometry without delivering callbacks. Register the context before
+  // activation: a static window may produce only one complete frame.
+  let response = ffi::prepare_window_stream(ffi::NativeStreamOpenRequest {
     stream_id,
     window_id,
     logical,
@@ -62,6 +61,10 @@ pub(crate) fn open_window_stream(
   if response.error_message.is_some() {
     return super::error::native_result("open_window_stream", None, response.error_message, response.recovery_hint);
   }
+  // Own cleanup immediately, including invalid geometry and failed activation.
+  let stream = NativeWindowStream {
+    id: Some(stream_id),
+  };
   let opened = OpenedWindowStream {
     pixel_size: PixelSize::new(
       u32::try_from(response.pixel_width).map_err(|error| format!("invalid stream width: {error}"))?,
@@ -70,21 +73,33 @@ pub(crate) fn open_window_stream(
     window_frame: Rect::new(response.window_x, response.window_y, response.window_width, response.window_height),
   };
   let (bounds, scale_factor, origin) = context(opened);
-  STREAMS.lock().expect("capture stream registry poisoned").insert(
-    stream_id,
-    Arc::new(StreamContext {
+  let stream = start_stream(
+    stream,
+    StreamContext {
       sink,
       bounds,
       scale_factor,
       origin,
-    }),
-  );
-  Ok((
-    NativeWindowStream {
-      id: Some(stream_id),
     },
-    opened,
-  ))
+    ffi::start_capture_stream,
+  )?;
+  Ok((stream, opened))
+}
+
+/// Install the callback context before crossing the native activation boundary.
+/// The handle drains callbacks and removes the context if activation fails.
+fn start_stream(
+  stream: NativeWindowStream,
+  context: StreamContext,
+  start: impl FnOnce(u64) -> ffi::NativeActionResponse,
+) -> AuvResult<NativeWindowStream> {
+  let stream_id = stream.id.expect("prepared stream has an ID");
+  STREAMS.lock().expect("capture stream registry poisoned").insert(stream_id, Arc::new(context));
+  let response = start(stream_id);
+  if !response.ok {
+    return super::error::native_result("start_capture_stream", None, response.error_message, response.recovery_hint);
+  }
+  Ok(stream)
 }
 
 /// An open native window stream. Dropping it stops the stream.
@@ -190,5 +205,59 @@ impl FramePixels for RetainedFrame {
 impl Drop for RetainedFrame {
   fn drop(&mut self) {
     ffi::release_stream_frame(self.handle);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[derive(Default)]
+  struct Sink(Mutex<Vec<StreamFrame>>);
+
+  impl FrameSink for Sink {
+    fn frame(&self, frame: StreamFrame) {
+      self.0.lock().unwrap().push(frame);
+    }
+    fn unchanged(&self, _: i64) {}
+    fn interrupted(&self, _: StreamInterruption) {}
+    fn resumed(&self) {}
+  }
+
+  // ROOT CAUSE:
+  //
+  // A static window's only complete frame could arrive during native start,
+  // before Rust registered its callback context. Activation must see it already.
+  #[test]
+  fn activation_delivers_the_first_frame_before_start_returns() {
+    let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let sink = Arc::new(Sink::default());
+    let stream = start_stream(
+      NativeWindowStream { id: Some(id) },
+      StreamContext {
+        sink: sink.clone(),
+        bounds: Rect::new(1., 2., 3., 4.),
+        scale_factor: 2.,
+        origin: None,
+      },
+      |id| {
+        // Handle 0 is absent from the retained-buffer table; releasing it is a
+        // no-op. No ScreenCaptureKit, window lookup, or pixel read is invoked.
+        deliver_frame(id, 0, 10, 9, 1, 6, 8);
+        ffi::NativeActionResponse {
+          ok: true,
+          error_message: None,
+          recovery_hint: None,
+        }
+      },
+    )
+    .unwrap();
+    let frames = sink.0.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].time.source_sequence, 1);
+    assert_eq!(frames[0].bounds, Rect::new(1., 2., 3., 4.));
+    drop(frames);
+    drop(stream);
+    assert!(context(id).is_none());
   }
 }
