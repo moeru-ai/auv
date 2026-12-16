@@ -60,6 +60,7 @@ fn large_capture_metadata() -> proto::CapturedFrame {
     backend: "fixture".to_string(),
     fallback_reason: None,
     thumbhash: vec![1, 2, 3],
+    ..Default::default()
   }
 }
 

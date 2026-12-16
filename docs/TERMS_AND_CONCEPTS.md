@@ -1689,6 +1689,41 @@ platforms.
   frames would no longer line up with the window's bounds), and the session replaces it on the
   next read.
 
+## Capture Stream
+
+Capture stream is a provisional term for a resident, Runner-owned capture of
+one window or display. Its platform-independent contract and fake-stream
+validation are documented in [capture-stream-core.md](ai/references/driver/capture-stream-core.md).
+The [umbrella design](ai/references/driver/2026-10-22-video-stream-first-capture-design.md)
+contains later slices as historical design context. The core slice has no
+native backend: platform openers return typed unsupported errors.
+
+- **Stream registry**: at most one stream per target identity and capture
+  resolution, shared by commands and subscriptions in one Runner. The
+  provisional limit is eight streams.
+- **Stream lease**: a consumer's hold on a stream. Explicit leases have an
+  idle timeout (60 seconds by default); streaming calls hold implicit leases.
+  After the last lease is released, a 10 second linger permits reuse.
+- **Latest-value slot**: stores the newest frame and freshness. Slow consumers
+  skip replaced frames instead of blocking the producer. Frame subscriptions
+  report sequence gaps, stream state, and optional capture references.
+- **Frame time** (`FrameTime`): OS source time when available, source kind,
+  host monotonic arrival time, and strictly increasing stream-local sequence.
+  Freshness uses arrival time. The host clock is macOS `CLOCK_UPTIME_RAW`,
+  Linux `CLOCK_MONOTONIC`, or Windows QueryPerformanceCounter.
+- **Capture on stream**: window and display capture handlers first consult
+  a matching open stream. The frame must be fresh (two frame intervals,
+  capped at 100 ms by default, or the caller's explicit maximum age). The
+  frame is copied into the existing capture store and returned as a
+  `CapturedFrame` containing a `CaptureRef`, stream identity and frame time.
+  Full pixels remain an explicit `GetCaptureImage` fetch. A one-shot fallback
+  records its reason in `stream_fallback_reason`.
+
+TODO(capture-stream-consumers): pinned surfaces in the capture store,
+recognition, encoders, recording, region streams, profile reconfiguration,
+and input timing remain separate owner-approved slices. Current captures
+copy RGBA at storage time; this is not a zero-copy persistence claim.
+
 ## Input Mode
 
 Input mode is a provisional term for the caller's allowed input disturbance

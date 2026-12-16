@@ -1,0 +1,367 @@
+//! `CaptureStreamService`: resident stream leases, frame subscriptions, and
+//! captures answered from a stream.
+//! TODO(capture-stream-consumers): recognition, video and recording land in
+//! their approved follow-up slice; no placeholder RPCs are exposed here.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use auv_api_proto::auv::api::driver::v1 as proto;
+use auv_api_proto::auv::api::driver::v1::capture_stream_service_server::CaptureStreamService;
+use auv_driver::{CaptureResolution, FrameTime, SourceTimeKind, StreamConfig};
+use futures_core::Stream;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+
+use super::capture_store::CaptureStore;
+use super::capture_stream::{ExplicitLeases, Lease, SlotState, StreamCapture, StreamOpener, StreamOptions, StreamTarget, Streams};
+
+const DEFAULT_MAX_FPS: u32 = 60;
+const MAX_FPS: u32 = 120;
+const DEFAULT_LEASE_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub(super) struct Service {
+  streams: Streams,
+  leases: ExplicitLeases,
+  captures: CaptureStore,
+}
+
+impl Service {
+  /// Must be called inside the Runner's Tokio runtime: it starts the lease
+  /// expiry task.
+  pub(super) fn new(opener: Arc<dyn StreamOpener>, options: StreamOptions, captures: CaptureStore) -> Self {
+    let service = Self {
+      streams: Streams::new(opener, options),
+      leases: ExplicitLeases::default(),
+      captures,
+    };
+    let leases = service.leases.clone();
+    tokio::spawn(async move {
+      let mut interval = tokio::time::interval(Duration::from_secs(1));
+      loop {
+        interval.tick().await;
+        leases.expire(Instant::now());
+      }
+    });
+    service
+  }
+
+  pub(super) async fn shutdown(&self) {
+    self.leases.clear();
+    self.streams.shutdown().await;
+  }
+
+  /// A capture of `window` from its open stream, stored in the capture store,
+  /// or why it must be taken one-shot.
+  pub(super) async fn capture_window(
+    &self,
+    window: &auv_driver::Window,
+    resolution: CaptureResolution,
+    max_age: Option<Duration>,
+  ) -> Result<proto::CapturedFrame, String> {
+    self.capture_target(&StreamTarget::Window(window.clone()), resolution, max_age).await
+  }
+
+  /// A capture of a display from its open stream, or why it must be taken
+  /// one-shot. The display is resolved only when a display stream is open.
+  pub(super) async fn capture_display(
+    &self,
+    selector: Option<String>,
+    resolution: CaptureResolution,
+    max_age: Option<Duration>,
+  ) -> Result<(auv_driver::Display, proto::CapturedFrame), String> {
+    if !self.streams.has_display_streams().await {
+      return Err("no capture stream is open for this display".to_string());
+    }
+    let display =
+      self.streams.resolve_display(selector).map_err(|error| format!("the display could not be resolved: {}", error.message()))?;
+    let capture = self.capture_target(&StreamTarget::Display(display.clone()), resolution, max_age).await?;
+    Ok((display, capture))
+  }
+
+  async fn capture_target(
+    &self,
+    target: &StreamTarget,
+    resolution: CaptureResolution,
+    max_age: Option<Duration>,
+  ) -> Result<proto::CapturedFrame, String> {
+    let capture = self.streams.capture(target, resolution, max_age).await?;
+    self.leases.touch_stream(&capture.stream_id);
+    store_stream_capture(&self.captures, capture).await.map_err(|error| format!("the stream frame could not be read: {error}"))
+  }
+
+  async fn lease_for(&self, selector: Option<proto::StreamSelector>, profile: Option<proto::StreamProfile>) -> Result<Lease, Status> {
+    match selector.and_then(|selector| selector.selector) {
+      Some(proto::stream_selector::Selector::Lease(lease)) => self.leases.share(&lease.lease_id).await,
+      Some(proto::stream_selector::Selector::Target(target)) => self.open(target, profile).await,
+      None => Err(Status::invalid_argument("stream is required")),
+    }
+  }
+
+  async fn open(&self, target: proto::CaptureTarget, profile: Option<proto::StreamProfile>) -> Result<Lease, Status> {
+    let target = match target.target {
+      Some(proto::capture_target::Target::Window(window)) => StreamTarget::Window(self.streams.resolve(window)?),
+      // Platforms without a display stream backend answer UNIMPLEMENTED from
+      // the opener (`DriverStreamOpener::open_display`).
+      Some(proto::capture_target::Target::Display(display)) => {
+        StreamTarget::Display(self.streams.resolve_display(super::local_driver::display_selector_from_proto(display.selector)?)?)
+      }
+      Some(proto::capture_target::Target::Region(_)) => {
+        // TODO(capture-stream-region-targets): a region target reads a crop
+        // of its display's stream (design §9); not part of this slice.
+        return Err(Status::unimplemented("capture streams support window and display targets"));
+      }
+      None => return Err(Status::invalid_argument("target is required")),
+    };
+    self.streams.acquire(target, stream_config(profile)?).await
+  }
+}
+
+fn stream_config(profile: Option<proto::StreamProfile>) -> Result<StreamConfig, Status> {
+  let profile = profile.unwrap_or_default();
+  let max_fps = match profile.max_fps {
+    0 => DEFAULT_MAX_FPS,
+    fps if fps > MAX_FPS => return Err(Status::invalid_argument(format!("profile.max_fps must be at most {MAX_FPS}"))),
+    fps => fps,
+  };
+  Ok(StreamConfig {
+    resolution: super::local_driver::capture_resolution_from_proto(profile.resolution)?,
+    max_fps,
+  })
+}
+
+fn decimation(max_fps: u32) -> Result<Option<Duration>, Status> {
+  match max_fps {
+    0 => Ok(None),
+    fps if fps > MAX_FPS => Err(Status::invalid_argument(format!("max_fps must be at most {MAX_FPS}"))),
+    fps => Ok(Some(Duration::from_secs(1) / fps)),
+  }
+}
+
+pub(super) fn frame_time_to_proto(time: FrameTime) -> proto::FrameTime {
+  proto::FrameTime {
+    source_time_ns: time.source_time_ns,
+    source_kind: match time.source_kind {
+      SourceTimeKind::Unknown => proto::SourceTimeKind::Unspecified,
+      SourceTimeKind::PresentTarget => proto::SourceTimeKind::PresentTarget,
+      SourceTimeKind::Composite => proto::SourceTimeKind::Composite,
+      SourceTimeKind::Capture => proto::SourceTimeKind::Capture,
+    } as i32,
+    arrival_time_ns: time.arrival_time_ns,
+    source_sequence: time.source_sequence,
+  }
+}
+
+/// Copies a stream frame to CPU pixels and stores it as an ordinary capture.
+///
+/// TODO(capture-stream-pinned-frames): the design keeps the frame's surface
+/// pinned and copies pixels only on first use. This slice copies at capture
+/// time (BGRA to RGBA, see the stream note for its cost), so the capture
+/// store, its dedupe and `GetCaptureImage` stay unchanged.
+async fn store_stream_capture(captures: &CaptureStore, capture: StreamCapture) -> Result<proto::CapturedFrame, Status> {
+  let StreamCapture { stream_id, frame } = capture;
+  let time = frame.time;
+  let captures = captures.clone();
+  tokio::task::spawn_blocking(move || {
+    let pixels = frame.to_capture().map_err(super::local_driver::driver_status)?;
+    let mut stored = super::local_driver::stored_capture_to_proto(&captures, pixels);
+    stored.source = proto::CaptureSource::Stream as i32;
+    stored.frame_time = Some(frame_time_to_proto(time));
+    stored.stream = Some(proto::CaptureStreamRef { stream_id });
+    Ok(stored)
+  })
+  .await
+  .map_err(|error| Status::internal(format!("stream capture task failed: {error}")))?
+}
+
+type FrameEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeFramesResponse, Status>> + Send>>;
+/// What a subscription loop does with each new frame.
+enum Next {
+  Frame(Arc<auv_driver::StreamFrame>, u64),
+  Status(proto::StreamStatus),
+  End,
+}
+
+/// Waits for the next new frame or state change of a leased stream. Frames
+/// the slot replaced while the consumer was busy are counted, never queued.
+struct SlotReader {
+  receiver: tokio::sync::watch::Receiver<super::capture_stream::Slot>,
+  last_sequence: Option<u64>,
+  last_state: SlotState,
+}
+
+impl SlotReader {
+  fn new(lease: &Lease) -> Self {
+    let mut receiver = lease.stream().subscribe();
+    // The current frame counts as new: a subscriber joining a running stream
+    // gets the newest frame at once.
+    receiver.mark_changed();
+    Self {
+      receiver,
+      last_sequence: None,
+      last_state: SlotState::Opening,
+    }
+  }
+
+  async fn next(&mut self, lease: &Lease) -> Next {
+    loop {
+      if self.receiver.changed().await.is_err() {
+        return Next::End;
+      }
+      let slot = self.receiver.borrow_and_update().clone();
+      // Every state change is reported except the first frame of an opening
+      // stream, which the frame itself announces.
+      let first_frame = self.last_state == SlotState::Opening && slot.state == SlotState::Live;
+      if slot.state != self.last_state && !first_frame {
+        self.last_state = slot.state.clone();
+        return Next::Status(lease.stream().status());
+      }
+      self.last_state = slot.state.clone();
+      let Some(frame) = slot.frame else {
+        continue;
+      };
+      let sequence = frame.time.source_sequence;
+      if self.last_sequence.is_some_and(|last| sequence <= last) {
+        continue;
+      }
+      let skipped = self.last_sequence.map_or(0, |last| sequence - last - 1);
+      self.last_sequence = Some(sequence);
+      return Next::Frame(frame, skipped);
+    }
+  }
+}
+
+#[tonic::async_trait]
+impl CaptureStreamService for Service {
+  type SubscribeFramesStream = FrameEvents;
+
+  async fn open_capture_stream(
+    &self,
+    request: Request<proto::OpenCaptureStreamRequest>,
+  ) -> Result<Response<proto::OpenCaptureStreamResponse>, Status> {
+    let request = request.into_inner();
+    let target = request.target.ok_or_else(|| Status::invalid_argument("target is required"))?;
+    let idle_timeout = match request.idle_timeout {
+      None => DEFAULT_LEASE_IDLE,
+      Some(duration) => Duration::try_from(duration).map_err(|_| Status::invalid_argument("idle_timeout must be non-negative"))?,
+    };
+    if idle_timeout.is_zero() {
+      return Err(Status::invalid_argument("idle_timeout must be positive"));
+    }
+    let lease = self.open(target, request.profile).await?;
+    let stream = lease.stream().id.clone();
+    let status = lease.stream().status();
+    let lease_id = self.leases.insert(lease, idle_timeout);
+    Ok(Response::new(proto::OpenCaptureStreamResponse {
+      stream: Some(proto::CaptureStreamRef { stream_id: stream }),
+      lease: Some(proto::StreamLeaseRef { lease_id }),
+      status: Some(status),
+    }))
+  }
+
+  async fn close_capture_stream(
+    &self,
+    request: Request<proto::CloseCaptureStreamRequest>,
+  ) -> Result<Response<proto::CloseCaptureStreamResponse>, Status> {
+    let lease = request.into_inner().lease.ok_or_else(|| Status::invalid_argument("lease is required"))?;
+    if !self.leases.remove(&lease.lease_id) {
+      return Err(Status::not_found(format!("capture stream lease {} was not found", lease.lease_id)));
+    }
+    Ok(Response::new(proto::CloseCaptureStreamResponse {}))
+  }
+
+  async fn subscribe_frames(
+    &self,
+    request: Request<proto::SubscribeFramesRequest>,
+  ) -> Result<Response<Self::SubscribeFramesStream>, Status> {
+    let request = request.into_inner();
+    let interval = decimation(request.max_fps)?;
+    let lease = self.lease_for(request.stream, request.profile).await?;
+    let include_capture_ref = request.include_capture_ref;
+    let captures = self.captures.clone();
+    // One transport handoff slot: the latest-value slot is the only buffer.
+    let (sender, receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+      let mut reader = SlotReader::new(&lease);
+      let status = proto::SubscribeFramesResponse {
+        event: Some(proto::subscribe_frames_response::Event::Status(lease.stream().status())),
+      };
+      if sender.send(Ok(status)).await.is_err() {
+        return;
+      }
+      loop {
+        let next = tokio::select! {
+          _ = sender.closed() => break,
+          next = reader.next(&lease) => next,
+        };
+        let event = match next {
+          Next::End => break,
+          Next::Status(status) => {
+            let lost = status.state == proto::StreamState::Lost as i32;
+            if sender
+              .send(Ok(proto::SubscribeFramesResponse {
+                event: Some(proto::subscribe_frames_response::Event::Status(status)),
+              }))
+              .await
+              .is_err()
+              || lost
+            {
+              break;
+            }
+            continue;
+          }
+          Next::Frame(frame, skipped) => {
+            let capture = if include_capture_ref {
+              let stored = store_stream_capture(
+                &captures,
+                StreamCapture {
+                  stream_id: lease.stream().id.clone(),
+                  frame: Arc::clone(&frame),
+                },
+              )
+              .await;
+              match stored {
+                Ok(stored) => Some(stored),
+                Err(status) => {
+                  let _ = sender.send(Err(status)).await;
+                  break;
+                }
+              }
+            } else {
+              None
+            };
+            proto::subscribe_frames_response::Event::Frame(proto::StreamFrame {
+              stream: Some(proto::CaptureStreamRef {
+                stream_id: lease.stream().id.clone(),
+              }),
+              time: Some(frame_time_to_proto(frame.time)),
+              pixel_size: Some(auv_api_proto::auv::api::image::v1::PixelSize {
+                width: frame.pixel_size.width,
+                height: frame.pixel_size.height,
+              }),
+              capture,
+              skipped_since_last: skipped,
+              sent_time_ns: auv_driver::host_monotonic_ns(),
+            })
+          }
+        };
+        let started = Instant::now();
+        if sender.send(Ok(proto::SubscribeFramesResponse { event: Some(event) })).await.is_err() {
+          break;
+        }
+        if let Some(interval) = interval {
+          tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
+        }
+      }
+      drop(lease);
+    });
+    Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+  }
+}
+
+#[cfg(test)]
+#[path = "capture_stream_test.rs"]
+mod tests;

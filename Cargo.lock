@@ -785,8 +785,10 @@ name = "auv-driver-common"
 version = "0.0.44"
 dependencies = [
  "image",
+ "libc",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "xkeysym",
 ]
 

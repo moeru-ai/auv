@@ -759,6 +759,7 @@ impl DisplaysClient {
       .capture_display(proto::CaptureDisplayRequest {
         selector: selector.map(display_selector_to_proto),
         resolution: capture_resolution_to_proto(resolution) as i32,
+        max_stream_frame_age: None,
       })
       .await
       .map_err(capability_status)?
@@ -1019,6 +1020,10 @@ impl WindowClient {
       .capture_window(proto::CaptureWindowRequest {
         window: Some(self.window_ref.clone()),
         resolution: capture_resolution_to_proto(resolution) as i32,
+        // TODO(capture-stream-client): the typed client does not open capture
+        // streams or set a frame age yet; the Runner's default applies when a
+        // stream is open.
+        max_stream_frame_age: None,
       })
       .await
       .map_err(capability_status)?
