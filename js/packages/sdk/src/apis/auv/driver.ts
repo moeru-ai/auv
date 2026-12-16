@@ -148,13 +148,14 @@ export interface RunnerClient {
   readonly captures: {
     image: (capture: CaptureTarget, options?: CaptureImageOptions) => Promise<CaptureImage>
   }
-  /** EXPERIMENTAL: Runner-owned stream leases and frame metadata; never pixels.
+  /**
+   * EXPERIMENTAL: Runner-owned stream leases and frame metadata; never pixels.
    * TODO(capture-stream-consumers): video, recognition and recording wrappers
    * land with the approved consumer slice.
    */
   readonly captureStreams: {
-    open: (request: Init<typeof CaptureStreamService.method.openCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.openCaptureStream.output>>
     close: (request: Init<typeof CaptureStreamService.method.closeCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.closeCaptureStream.output>>
+    open: (request: Init<typeof CaptureStreamService.method.openCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.openCaptureStream.output>>
     subscribeFrames: (request: Init<typeof CaptureStreamService.method.subscribeFrames.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeFramesResponse>>
   }
   readonly displays: {
@@ -685,8 +686,8 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       },
     },
     captureStreams: {
-      open: (request, options) => unary(CaptureStreamService.method.openCaptureStream, request, options),
       close: (request, options) => unary(CaptureStreamService.method.closeCaptureStream, request, options),
+      open: (request, options) => unary(CaptureStreamService.method.openCaptureStream, request, options),
       subscribeFrames: (request, options) => serverStream(CaptureStreamService.method.subscribeFrames, request, options),
     },
     displays: {
