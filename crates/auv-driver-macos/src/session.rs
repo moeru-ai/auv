@@ -337,6 +337,42 @@ impl WindowApi<'_> {
     capture_window(window, options.resolution)
   }
 
+  /// Opens a resident ScreenCaptureKit stream of `window` that pushes every
+  /// new frame into `sink`, stamped on the host monotonic clock.
+  ///
+  /// NOTICE(capture-stream-window-geometry): frames carry the window frame
+  /// resolved at open as their bounds. Moves do not change the window-local
+  /// origin, but screen bounds go stale; a resize is scaled into the opened
+  /// size by ScreenCaptureKit and cropped back to the content. Following
+  /// window geometry (`updateConfiguration`) is deferred to the stream
+  /// profile slice (TODO(capture-stream-profile)).
+  #[cfg(target_os = "macos")]
+  pub fn open_stream(
+    &self,
+    window: &Window,
+    config: auv_driver_common::StreamConfig,
+    sink: std::sync::Arc<dyn auv_driver_common::FrameSink>,
+  ) -> DriverResult<Box<dyn auv_driver_common::CaptureStream>> {
+    let _ = self.session;
+    let native_window_id = window
+      .reference
+      .id
+      .parse::<i64>()
+      .map_err(|error| invalid_input(format!("window ref {} was not a native macOS window id: {error}", window.reference.id)))?;
+    let logical = config.resolution == CaptureResolution::Logical;
+    let reference = window.reference.clone();
+    let (stream, _) = crate::native::capture_stream::open_window_stream(native_window_id, logical, config.max_fps.max(1), sink, |opened| {
+      let scale_factor = if opened.window_frame.size.width > 0.0 {
+        f64::from(opened.pixel_size.width) / opened.window_frame.size.width
+      } else {
+        1.0
+      };
+      (opened.window_frame, scale_factor, Some(auv_driver_common::Position::in_window(&reference, WindowPoint::new(0.0, 0.0))))
+    })
+    .map_err(backend)?;
+    Ok(Box::new(stream))
+  }
+
   pub fn find_text(&self, window: &Window, query: &str, region: RelativeRect, wait: WaitOptions) -> DriverResult<OcrMatches> {
     let started = std::time::Instant::now();
     loop {

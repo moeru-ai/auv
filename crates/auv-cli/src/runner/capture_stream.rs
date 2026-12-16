@@ -67,10 +67,15 @@ impl StreamOpener for DriverStreamOpener {
   }
 
   fn open(&self, target: &StreamTarget, config: StreamConfig, sink: Arc<dyn FrameSink>) -> auv_driver::DriverResult<Box<dyn CaptureStream>> {
-    // TODO(capture-stream-platform-backends): native openers land in the
-    // approved platform slices; this contract/core slice is fake-stream only.
+    #[cfg(target_os = "macos")]
+    if let StreamTarget::Window(window) = target {
+      return self.session.window().open_stream(window, config, sink);
+    }
+    // TODO(capture-stream-platform-backends): Windows/Linux openers land in
+    // their approved platform slices. macOS display and region streams stay
+    // deferred pending the target decision in the design (§9).
     let _ = (target, config, sink);
-    Err(auv_driver::DriverError::unsupported("capture streams on this platform"))
+    Err(auv_driver::DriverError::unsupported("capture streams for this target on this platform"))
   }
 }
 

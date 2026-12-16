@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **90**
+Count: **91**
+
+- [`capture-stream-macos.md`](capture-stream-macos.md): ScreenCaptureKit window backend split; retained frame references, native lifecycle, compile/pure-test evidence, no live capture claim.
 
 - [`capture-stream-core.md`](capture-stream-core.md): contract/core split from verified integration `6dae330c`; registry, leases, frame subscriptions, capture references, fake tests, and explicit platform/consumer deferrals.
 - [`2026-10-22-video-stream-first-capture-design.md`](2026-10-22-video-stream-first-capture-design.md): historical umbrella design; current implementation boundaries are in the core note.
