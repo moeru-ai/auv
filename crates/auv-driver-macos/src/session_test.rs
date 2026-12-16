@@ -1204,6 +1204,10 @@ fn keyboard_combination_accepts_navigation_and_function_keys_with_modifiers() {
   assert_eq!(recorder.calls, vec![(None, vec![59, 123, 111])]);
 }
 
+fn process_is_alive(pid: u32) -> bool {
+  pid != 0 && Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().is_ok_and(|status| status.success())
+}
+
 // https://github.com/moeru-ai/auv/pull/177
 // Exercise the real validate -> System Events activation -> focus confirmation
 // chain against the running AppKit fixture, without posting input events.
@@ -1373,4 +1377,171 @@ fn captured_frame_without_application_size_is_treated_as_transformed() {
     classify_captured_frame(Size::new(1644.0, 960.0), Size::new(1056.0, 752.0), || None),
     CapturedWindowFrame::Transformed { minimized: false }
   );
+}
+
+struct TempLockDir {
+  path: std::path::PathBuf,
+}
+
+impl TempLockDir {
+  fn new(label: &str) -> Self {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("auv-macos-clipboard-lock-{label}-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("create temp lock dir");
+    Self { path }
+  }
+
+  fn lock_path(&self) -> std::path::PathBuf {
+    self.path.join("auv-macos-clipboard.lock")
+  }
+}
+
+impl Drop for TempLockDir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.path);
+  }
+}
+
+#[cfg(unix)]
+fn file_inode(path: &Path) -> u64 {
+  use std::os::unix::fs::MetadataExt;
+  std::fs::metadata(path).expect("lock file metadata").ino()
+}
+
+#[test]
+fn clipboard_lock_serializes_concurrent_threads_without_unlinking() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let dir = TempLockDir::new("threads");
+  let lock_path = dir.lock_path();
+
+  let first = ClipboardLock::acquire(&lock_path, Duration::from_secs(1)).expect("acquire first lock");
+  #[cfg(unix)]
+  let first_inode = file_inode(&lock_path);
+
+  let immediate_error = ClipboardLock::acquire(&lock_path, Duration::ZERO).err().expect("contender must time out");
+  assert!(
+    matches!(&immediate_error, DriverError::Backend { message } if message.contains("timed out")),
+    "expected timeout backend error, got {immediate_error:?}"
+  );
+
+  let second_acquired = Arc::new(AtomicBool::new(false));
+  let second_acquired_flag = Arc::clone(&second_acquired);
+  let contender_path = lock_path.clone();
+  let contender = thread::spawn(move || {
+    let _second = ClipboardLock::acquire(&contender_path, Duration::from_secs(2)).expect("acquire after release");
+    second_acquired_flag.store(true, Ordering::Release);
+  });
+
+  thread::sleep(Duration::from_millis(60));
+  assert!(!second_acquired.load(Ordering::Acquire), "second thread entered critical section while first held lock");
+
+  drop(first);
+  contender.join().expect("contender thread join");
+  assert!(second_acquired.load(Ordering::Acquire));
+  assert!(lock_path.is_file(), "lock file must stay in place instead of being unlinked");
+  #[cfg(unix)]
+  assert_eq!(file_inode(&lock_path), first_inode, "lock file inode must remain stable across acquire/release");
+}
+
+#[test]
+fn clipboard_lock_recovers_stale_and_empty_lock_files_on_same_inode() {
+  let dir = TempLockDir::new("stale");
+  let lock_path = dir.lock_path();
+
+  std::fs::write(&lock_path, "pid=999999\n").expect("seed stale pid lock file");
+  #[cfg(unix)]
+  let seeded_inode = file_inode(&lock_path);
+
+  let guard = ClipboardLock::acquire(&lock_path, Duration::from_millis(100)).expect("acquire over stale pid file");
+  #[cfg(unix)]
+  assert_eq!(file_inode(&lock_path), seeded_inode);
+
+  let contender_error = ClipboardLock::acquire(&lock_path, Duration::from_millis(20)).err().expect("live lock must block");
+  assert!(matches!(contender_error, DriverError::Backend { .. }));
+  #[cfg(unix)]
+  assert_eq!(file_inode(&lock_path), seeded_inode);
+  drop(guard);
+
+  std::fs::write(&lock_path, "").expect("seed empty lock file");
+  let guard = ClipboardLock::acquire(&lock_path, Duration::from_millis(100)).expect("acquire over empty lock file");
+  #[cfg(unix)]
+  assert_eq!(file_inode(&lock_path), seeded_inode);
+  drop(guard);
+}
+
+#[test]
+fn clipboard_lock_releases_automatically_after_holder_process_is_killed() {
+  use std::io::{BufRead, BufReader};
+  use std::process::Stdio;
+
+  let dir = TempLockDir::new("process-kill");
+  let lock_path = dir.lock_path();
+  let exe = std::env::current_exe().expect("current test binary");
+
+  let mut child = Command::new(exe)
+    .args([
+      "--exact",
+      "session::tests::clipboard_lock_child_holder_helper",
+      "--ignored",
+      "--nocapture",
+    ])
+    .env("AUV_TEST_CLIPBOARD_LOCK_PATH", &lock_path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit())
+    .spawn()
+    .expect("spawn child lock holder");
+
+  let stdout = child.stdout.take().expect("child stdout");
+  let mut reader = BufReader::new(stdout);
+  let mut locked = false;
+  let mut seen_output = String::new();
+  loop {
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line).expect("read child readiness");
+    if bytes == 0 {
+      break;
+    }
+    if line.trim() == "LOCKED" {
+      locked = true;
+      break;
+    }
+    seen_output.push_str(&line);
+  }
+  assert!(locked, "child helper failed to acquire lock; stdout={seen_output:?}");
+
+  #[cfg(unix)]
+  let held_inode = file_inode(&lock_path);
+
+  let contended = ClipboardLock::acquire(&lock_path, Duration::from_millis(25)).err().expect("child must hold lock");
+  assert!(
+    matches!(&contended, DriverError::Backend { message } if message.contains("timed out")),
+    "expected timeout while child holds lock, got {contended:?}"
+  );
+
+  child.kill().expect("kill child lock holder");
+  let _ = child.wait();
+
+  let recovered = ClipboardLock::acquire(&lock_path, Duration::from_secs(2)).expect("kernel must release lock after child exit");
+  #[cfg(unix)]
+  assert_eq!(file_inode(&lock_path), held_inode, "recovery must lock the same inode without unlinking");
+  drop(recovered);
+}
+
+#[test]
+#[ignore = "helper subprocess invoked by clipboard_lock_releases_automatically_after_holder_process_is_killed"]
+fn clipboard_lock_child_holder_helper() {
+  use std::io::Write;
+
+  let Ok(path) = std::env::var("AUV_TEST_CLIPBOARD_LOCK_PATH") else {
+    return;
+  };
+  let _lock = ClipboardLock::acquire(Path::new(&path), Duration::from_secs(2)).expect("child acquire clipboard lock");
+  println!("LOCKED");
+  let _ = std::io::stdout().flush();
+  thread::sleep(Duration::from_secs(30));
 }

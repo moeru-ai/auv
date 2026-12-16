@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -2828,56 +2828,41 @@ fn text_submit_key_code(submit: TextSubmit) -> DriverResult<Option<i32>> {
 }
 
 struct ClipboardLock {
-  path: PathBuf,
+  /// Held for the paste critical section. Never unlink the lock file on drop:
+  /// removing the path lets a contender create a new inode and take a concurrent lock.
+  _file: File,
 }
 
-impl Drop for ClipboardLock {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_file(&self.path);
-  }
-}
-
-fn acquire_clipboard_lock(timeout: Duration) -> DriverResult<ClipboardLock> {
-  let path = std::env::temp_dir().join("auv-macos-clipboard.lock");
-  let started = std::time::Instant::now();
-  loop {
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-      Ok(mut file) => {
-        let _ = writeln!(file, "pid={}", std::process::id());
-        return Ok(ClipboardLock { path });
-      }
-      Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-        clear_stale_clipboard_lock(&path)?;
-        if started.elapsed() >= timeout {
-          return Err(backend(format!("timed out waiting for macOS clipboard lock at {}", path.display())));
+impl ClipboardLock {
+  fn acquire(path: &Path, timeout: Duration) -> DriverResult<Self> {
+    let file = OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .read(true)
+      .write(true)
+      .open(path)
+      .map_err(|error| backend(format!("failed to open macOS clipboard lock {}: {error}", path.display())))?;
+    let started = std::time::Instant::now();
+    loop {
+      match file.try_lock() {
+        Ok(()) => return Ok(Self { _file: file }),
+        Err(TryLockError::WouldBlock) => {
+          if started.elapsed() >= timeout {
+            return Err(backend(format!("timed out waiting for macOS clipboard lock at {}", path.display())));
+          }
+          let remaining = timeout.saturating_sub(started.elapsed());
+          thread::sleep(remaining.min(Duration::from_millis(50)));
         }
-        thread::sleep(Duration::from_millis(50));
-      }
-      Err(error) => {
-        return Err(backend(format!("failed to acquire macOS clipboard lock {}: {error}", path.display())));
+        Err(TryLockError::Error(error)) => {
+          return Err(backend(format!("failed to acquire macOS clipboard lock {}: {error}", path.display())));
+        }
       }
     }
   }
 }
 
-fn clear_stale_clipboard_lock(path: &PathBuf) -> DriverResult<()> {
-  let Ok(content) = std::fs::read_to_string(path) else {
-    return Ok(());
-  };
-  let Some(pid) = content.lines().find_map(|line| line.strip_prefix("pid=")).and_then(|raw| raw.trim().parse::<u32>().ok()) else {
-    return Ok(());
-  };
-  if process_is_alive(pid) {
-    return Ok(());
-  }
-  std::fs::remove_file(path).map_err(|error| backend(format!("failed to remove stale clipboard lock {}: {error}", path.display())))
-}
-
-fn process_is_alive(pid: u32) -> bool {
-  if pid == 0 {
-    return false;
-  }
-  Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().is_ok_and(|status| status.success())
+fn acquire_clipboard_lock(timeout: Duration) -> DriverResult<ClipboardLock> {
+  ClipboardLock::acquire(&std::env::temp_dir().join("auv-macos-clipboard.lock"), timeout)
 }
 
 fn escape_applescript(value: &str) -> String {
