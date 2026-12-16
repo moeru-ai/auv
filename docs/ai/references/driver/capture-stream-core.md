@@ -36,7 +36,7 @@ and linger, stream count bounds, display selection and unsupported targets.
 frame-to-capture metadata/pixel validation. No native/live support is claimed.
 
 TODO(capture-stream-platform-backends): all native openers return typed
-unsupported in this core slice. macOS, Windows and Linux arrive as separate
-approved platform slices. Region streams, pinned capture-store surfaces,
+unsupported in the core-only commit. The stacked [macOS slice](capture-stream-macos.md)
+adds window delivery; Windows and Linux remain separate approved slices. Region streams, pinned capture-store surfaces,
 profile reconfiguration, input timing, recognition, encoding and recording
 remain deferred to their named slices; inline markers identify those gaps.

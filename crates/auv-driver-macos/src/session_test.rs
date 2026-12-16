@@ -1374,3 +1374,84 @@ fn captured_frame_without_application_size_is_treated_as_transformed() {
     CapturedWindowFrame::Transformed { minimized: false }
   );
 }
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct CollectingSink {
+  frames: std::sync::Mutex<Vec<auv_driver_common::StreamFrame>>,
+}
+
+#[cfg(target_os = "macos")]
+impl auv_driver_common::FrameSink for CollectingSink {
+  fn frame(&self, frame: auv_driver_common::StreamFrame) {
+    let mut frames = self.frames.lock().unwrap();
+    // Keep a few frames alive, as a Runner slot plus consumers would; the rest
+    // only leave their timestamps behind.
+    if let Some(index) = frames.len().checked_sub(4) {
+      frames[index].pixels = std::sync::Arc::new(ReleasedPixels);
+    }
+    frames.push(frame);
+  }
+
+  fn unchanged(&self, _arrival_time_ns: i64) {}
+
+  fn interrupted(&self, interruption: auv_driver_common::StreamInterruption) {
+    panic!("test window stream was interrupted: {interruption:?}");
+  }
+
+  fn resumed(&self) {}
+}
+
+#[cfg(target_os = "macos")]
+struct ReleasedPixels;
+
+#[cfg(target_os = "macos")]
+impl auv_driver_common::FramePixels for ReleasedPixels {
+  fn to_rgba(&self) -> DriverResult<image::RgbaImage> {
+    Err(backend("released by the test sink"))
+  }
+
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
+  }
+}
+
+// Live check of the ScreenCaptureKit stream backend against a test-owned
+// window (`devtools/capture-stream-bench/TestWindow.swift`), never the user's
+// desktop: frames arrive continuously with increasing sequences and arrival
+// times, carry a source time on the same clock, materialize at the opened
+// pixel size, and stop arriving once the stream is stopped.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Screen Recording permission and the capture stream test window running"]
+fn window_stream_delivers_timestamped_frames_of_the_test_window() {
+  let title = std::env::var("AUV_STREAM_TEST_WINDOW_TITLE").unwrap_or_else(|_| "AUV Capture Stream Bench".to_string());
+  let session = MacosDriverSession::new();
+  let window = session.window().resolve(WindowSelector::default().title_contains(title)).unwrap();
+  let sink = std::sync::Arc::new(CollectingSink::default());
+  let mut stream = session.window().open_stream(&window, auv_driver_common::StreamConfig::default(), sink.clone()).unwrap();
+  thread::sleep(Duration::from_secs(2));
+  let opened_at = auv_driver_common::host_monotonic_ns();
+  let newest = sink.frames.lock().unwrap().last().cloned().expect("at least one frame");
+  stream.stop().unwrap();
+  let stopped_count = sink.frames.lock().unwrap().len();
+  thread::sleep(Duration::from_millis(300));
+
+  let frames = sink.frames.lock().unwrap();
+  assert_eq!(frames.len(), stopped_count, "no frames after stop");
+  assert!(frames.len() >= 30, "expected a 60 Hz test window to deliver >= 30 frames in 2 s, got {}", frames.len());
+  for pair in frames.windows(2) {
+    assert!(pair[1].time.source_sequence > pair[0].time.source_sequence);
+    assert!(pair[1].time.arrival_time_ns >= pair[0].time.arrival_time_ns);
+  }
+  for frame in frames.iter() {
+    let source = frame.time.source_time_ns.expect("window frames carry a PTS");
+    let age_ms = (frame.time.arrival_time_ns - source) as f64 / 1e6;
+    assert!((-50.0..250.0).contains(&age_ms), "source time {age_ms} ms from arrival is not on the host clock");
+    assert!(frame.time.arrival_time_ns <= opened_at);
+  }
+  let capture = newest.to_capture().unwrap();
+  assert_eq!(capture.image.width(), newest.pixel_size.width);
+  assert_eq!((f64::from(capture.image.width()) / capture.scale_factor).round(), window.frame.size.width.round());
+  assert_eq!(capture.backend, "macos.screencapturekit.stream");
+}

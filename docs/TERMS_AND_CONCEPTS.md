@@ -1696,7 +1696,9 @@ one window or display. Its platform-independent contract and fake-stream
 validation are documented in [capture-stream-core.md](ai/references/driver/capture-stream-core.md).
 The [umbrella design](ai/references/driver/2026-10-22-video-stream-first-capture-design.md)
 contains later slices as historical design context. The core slice has no
-native backend: platform openers return typed unsupported errors.
+native backend. The stacked [macOS backend](ai/references/driver/capture-stream-macos.md)
+adds window streams; other platform/target openers return typed unsupported
+errors. Backend evidence is compile and pure unit coverage only.
 
 - **Stream registry**: at most one stream per target identity and capture
   resolution, shared by commands and subscriptions in one Runner. The

@@ -2,6 +2,8 @@ pub mod auth;
 #[cfg(target_os = "macos")]
 pub(crate) mod binding;
 pub mod capture;
+#[cfg(target_os = "macos")]
+pub(crate) mod capture_stream;
 pub mod clipboard;
 pub mod error;
 pub mod input;
