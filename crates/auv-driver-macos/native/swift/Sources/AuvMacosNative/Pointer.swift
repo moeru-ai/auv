@@ -330,6 +330,16 @@ private func runPidTargetedWindowClick(
   return nativeActionOk()
 }
 
+private func microseconds(_ value: UInt64) -> useconds_t {
+  useconds_t(min(value, UInt64(useconds_t.max)))
+}
+
+private func sleepIfNonzero(_ micros: useconds_t) {
+  if micros > 0 {
+    usleep(micros)
+  }
+}
+
 private func runCompatibilityWindowClick(
   source: CGEventSource?,
   pid: Int64,
@@ -339,6 +349,9 @@ private func runCompatibilityWindowClick(
   windowLocation: CGPoint,
   clickCount: Int,
   clickIntervalMicros: useconds_t,
+  pointerSettleMicros: useconds_t,
+  buttonHoldMicros: useconds_t,
+  primerSettleMicros: useconds_t,
   setWindowLocation: CGEventSetWindowLocationFn,
   flags: CGEventFlags
 ) -> NativeActionResponse {
@@ -378,7 +391,7 @@ private func runCompatibilityWindowClick(
     flags: flags
   )
   postCompatibilityMouseEvent(move, pid: pid)
-  usleep(15_000)
+  sleepIfNonzero(pointerSettleMicros)
 
   guard
     let primerDown = CGEvent(
@@ -424,9 +437,9 @@ private func runCompatibilityWindowClick(
     flags: flags
   )
   postCompatibilityMouseEvent(primerDown, pid: pid)
-  usleep(1_000)
+  sleepIfNonzero(buttonHoldMicros)
   postCompatibilityMouseEvent(primerUp, pid: pid)
-  usleep(100_000)
+  sleepIfNonzero(primerSettleMicros)
 
   for pairIndex in 1...clickPairs {
     guard
@@ -474,7 +487,7 @@ private func runCompatibilityWindowClick(
       flags: flags
     )
     postCompatibilityMouseEvent(down, pid: pid)
-    usleep(1_000)
+    sleepIfNonzero(buttonHoldMicros)
     postCompatibilityMouseEvent(up, pid: pid)
     if pairIndex < clickPairs {
       usleep(clickIntervalMicros)
@@ -490,7 +503,8 @@ func click_point(
   button_code: Int32,
   click_count: Int64,
   click_interval_ms: UInt64,
-  modifier_flags: UInt64
+  modifier_flags: UInt64,
+  pointer_settle_us: UInt64
 ) -> NativeActionResponse {
   // TODO(click-key-transitions): This operation stamps mouse-event state only.
   // Physical modifier transitions for input forwarders need a separately
@@ -511,7 +525,8 @@ func click_point(
   // immediately after a cursor warp because they have not observed pointer
   // motion into the hit target yet. If a click reports success but the UI does
   // not react, posting a real move event and giving the event tap a short
-  // settle is a useful first mitigation to try.
+  // settle is a useful first mitigation to try. The settle defaults to 15 ms
+  // on the Rust side (`CLICK_POINTER_SETTLE`) and arrives as `pointer_settle_us`.
   if let move = CGEvent(
     mouseEventSource: nil,
     mouseType: .mouseMoved,
@@ -520,7 +535,7 @@ func click_point(
   ) {
     move.flags = flags
     move.post(tap: .cghidEventTap)
-    usleep(15_000)
+    sleepIfNonzero(microseconds(pointer_settle_us))
   }
 
   for clickNumber in 1...clickCount {
@@ -590,7 +605,10 @@ func click_window_point(
   click_count: Int64,
   click_interval_ms: UInt64,
   window_strategy_code: Int32,
-  modifier_flags: UInt64
+  modifier_flags: UInt64,
+  pointer_settle_us: UInt64,
+  button_hold_us: UInt64,
+  primer_settle_us: UInt64
 ) -> NativeActionResponse {
   let flags = CGEventFlags(rawValue: modifier_flags)
   let button = mouseButton(button_code)
@@ -646,6 +664,9 @@ func click_window_point(
       windowLocation: windowLocation,
       clickCount: Int(clickCount),
       clickIntervalMicros: clickIntervalMicros,
+      pointerSettleMicros: microseconds(pointer_settle_us),
+      buttonHoldMicros: microseconds(button_hold_us),
+      primerSettleMicros: microseconds(primer_settle_us),
       setWindowLocation: setWindowLocation,
       flags: flags
     )

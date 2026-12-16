@@ -381,3 +381,10 @@ fn a_paste_read_first_by_anyone_else_is_held_before_the_clipboard_comes_back() {
 fn a_paste_nobody_read_is_unread() {
   assert_eq!(paste_read(None, Instant::now(), Some(42)), PasteRead::Unread);
 }
+
+#[test]
+fn paste_hold_keeps_its_default_value() {
+  use auv_driver_common::{InputPacing, InputPacingField};
+  assert_eq!(InputPacing::default().resolve(InputPacingField::PasteHold, PASTE_UNATTRIBUTED_HOLD), Duration::from_millis(500));
+  assert_eq!(InputPacing::minimal().resolve(InputPacingField::PasteHold, PASTE_UNATTRIBUTED_HOLD), Duration::ZERO);
+}

@@ -6,6 +6,7 @@ use ashpd::enumflags2::BitFlags;
 use auv_driver_common::error::DriverResult;
 use auv_driver_common::geometry::Point;
 use auv_driver_common::input::{Click, MouseButton, Scroll};
+use auv_driver_common::input_pacing::{InputPacing, InputPacingField};
 use evdev::KeyCode;
 
 use crate::error::{backend, invalid_input};
@@ -19,10 +20,12 @@ use super::request::{run, run_with_consent, session_connection};
 // NOTICE(portal-pointer-settle): games may update hover hit-testing only once
 // per rendered frame. Let an absolute EIS motion survive one 60 Hz frame
 // before pressing so the click is dispatched to the newly hovered control.
+// `InputPacing::pointer_settle` overrides it.
 const POINTER_SETTLE_DURATION: Duration = Duration::from_millis(20);
 // NOTICE(portal-game-click-pulse): some games sample mouse state once per
 // rendered frame. Hold the EIS button across two 60 Hz frames so a delivered
 // click is observable even when press begins just after a frame boundary.
+// `InputPacing::button_hold` overrides it.
 const CLICK_PRESS_DURATION: Duration = Duration::from_millis(34);
 
 pub struct InputSession {
@@ -30,16 +33,22 @@ pub struct InputSession {
   devices: BitFlags<DeviceType>,
   eis: EisInput,
   wheel_remainder: (f64, f64),
+  pacing: InputPacing,
 }
 
 impl std::fmt::Debug for InputSession {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    formatter.debug_struct("InputSession").field("session", &self.session).field("devices", &self.devices).finish()
+    formatter
+      .debug_struct("InputSession")
+      .field("session", &self.session)
+      .field("devices", &self.devices)
+      .field("pacing", &self.pacing)
+      .finish()
   }
 }
 
 impl InputSession {
-  pub fn open(restore_tokens: Option<&RestoreTokenStore>, app_id: Option<&ashpd::AppID>) -> DriverResult<Self> {
+  pub fn open(restore_tokens: Option<&RestoreTokenStore>, app_id: Option<&ashpd::AppID>, pacing: InputPacing) -> DriverResult<Self> {
     let connection = session_connection(app_id)?;
     let remote_desktop = run("open RemoteDesktop", RemoteDesktop::with_connection(connection))?;
     let session = run("create input session", remote_desktop.create_session(Default::default()))?;
@@ -74,6 +83,7 @@ impl InputSession {
       devices,
       eis,
       wheel_remainder: (0.0, 0.0),
+      pacing,
     })
   }
 
@@ -100,7 +110,11 @@ impl InputSession {
       self.eis.keymap()?.held_keys(modifiers)?
     };
     self.eis.move_to(point)?;
-    std::thread::sleep(POINTER_SETTLE_DURATION);
+    let pointer_settle = self.pacing.resolve(InputPacingField::PointerSettle, POINTER_SETTLE_DURATION);
+    let button_hold = self.pacing.resolve(InputPacingField::ButtonHold, CLICK_PRESS_DURATION);
+    if !pointer_settle.is_zero() {
+      std::thread::sleep(pointer_settle);
+    }
     with_held_keys(
       &modifier_keys,
       |key, pressed| self.eis.key_transition(key, pressed),
@@ -109,8 +123,8 @@ impl InputSession {
           // A failed reply may follow delivery: attempt release even when the
           // press reports an error, before unwinding modifier state.
           let press = self.eis.button(point, button, true);
-          if press.is_ok() {
-            std::thread::sleep(CLICK_PRESS_DURATION);
+          if press.is_ok() && !button_hold.is_zero() {
+            std::thread::sleep(button_hold);
           }
           let release = self.eis.button(point, button, false);
           combine_release(press, release)?;

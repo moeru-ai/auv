@@ -7,6 +7,18 @@ use super::binding::ffi::{
 };
 use super::types::AuvResult;
 
+/// Waits inside the Chromium-compatible window click sequence. The
+/// pid-targeted strategy has no fixed waits and ignores these values.
+#[derive(Clone, Copy, Debug)]
+pub struct CompatibleClickPacing {
+  /// After the move event, before the primer click.
+  pub pointer_settle: std::time::Duration,
+  /// Down-to-up gap of the primer and target click pairs.
+  pub button_hold: std::time::Duration,
+  /// After the primer click, before the target click.
+  pub primer_settle: std::time::Duration,
+}
+
 #[cfg(target_os = "macos")]
 pub fn click_window_point(
   pid: i64,
@@ -20,6 +32,7 @@ pub fn click_window_point(
   click_interval_ms: u64,
   window_strategy_code: i32,
   modifiers: auv_driver_common::ClickModifiers,
+  pacing: CompatibleClickPacing,
 ) -> AuvResult<()> {
   action_result(
     "click_window_point",
@@ -35,6 +48,9 @@ pub fn click_window_point(
       click_interval_ms,
       window_strategy_code,
       super::pointer::click_flags(modifiers),
+      super::pointer::duration_micros(pacing.pointer_settle),
+      super::pointer::duration_micros(pacing.button_hold),
+      super::pointer::duration_micros(pacing.primer_settle),
     ),
   )
 }
@@ -52,6 +68,7 @@ pub fn click_window_point(
   _click_interval_ms: u64,
   _window_strategy_code: i32,
   _modifiers: auv_driver_common::ClickModifiers,
+  _pacing: CompatibleClickPacing,
 ) -> AuvResult<()> {
   Err("macOS native window-targeted click is unsupported on this target".to_string())
 }

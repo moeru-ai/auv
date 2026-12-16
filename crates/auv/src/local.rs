@@ -13,7 +13,9 @@ pub const PORTAL_APP_ID: &str = "ai.moeru.auv";
 /// the user's durable AUV state directory, which the direct path and the
 /// first-party local Runner share; a library host may pass its own directory.
 pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
-  let driver = LocalDriver::new();
+  // `AUV_INPUT_PACING=minimal` zeroes backend input waits for latency
+  // measurement; see `auv_driver::InputPacing::from_env`.
+  let driver = LocalDriver::new().with_input_pacing(auv_driver::InputPacing::from_env()?);
   #[cfg(target_os = "linux")]
   {
     let backend = match std::env::var("AUV_LINUX_INPUT_BACKEND").as_deref() {
@@ -21,12 +23,21 @@ pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
       Ok("uinput") => auv_driver::LinuxInputBackend::Uinput,
       _ => return Err(config_error("AUV_LINUX_INPUT_BACKEND must be portal or uinput")),
     };
-    Ok(driver.with_linux_input_backend(backend).with_linux_portal_app_id(PORTAL_APP_ID.to_string())?.with_linux_portal_state_root(
-      match portal_state_root {
-        Some(root) => root,
-        None => default_portal_state_root()?,
-      },
-    ))
+    let layout_cache = match std::env::var("AUV_LINUX_UINPUT_LAYOUT_CACHE").as_deref() {
+      Ok("0") | Err(std::env::VarError::NotPresent) => false,
+      Ok("1") => true,
+      _ => return Err(config_error("AUV_LINUX_UINPUT_LAYOUT_CACHE must be 0 or 1")),
+    };
+    Ok(
+      driver
+        .with_linux_input_backend(backend)
+        .with_linux_uinput_layout_cache(layout_cache)
+        .with_linux_portal_app_id(PORTAL_APP_ID.to_string())?
+        .with_linux_portal_state_root(match portal_state_root {
+          Some(root) => root,
+          None => default_portal_state_root()?,
+        }),
+    )
   }
   #[cfg(not(target_os = "linux"))]
   {
