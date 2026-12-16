@@ -7,7 +7,10 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **88**
+Count: **90**
+
+- [`capture-stream-core.md`](capture-stream-core.md): contract/core split from verified integration `6dae330c`; registry, leases, frame subscriptions, capture references, fake tests, and explicit platform/consumer deferrals.
+- [`2026-10-22-video-stream-first-capture-design.md`](2026-10-22-video-stream-first-capture-design.md): historical umbrella design; current implementation boundaries are in the core note.
 
 - [`2026-11-03-windows-dpi-awareness.md`](2026-11-03-windows-dpi-awareness.md): issue #460 fix: `auv.exe` declares per-monitor-v2 DPI awareness in its manifest, the driver never changes a host's awareness (warns instead), tests and evals opt in; `PrintWindow` bitmap sized at the window DPI; before/after live numbers at 150%.
 

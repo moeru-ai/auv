@@ -14,6 +14,7 @@ const SCHEMA_PATHS: &[&str] = &[
   "auv/api/transport/websocket/v1/websocket.proto",
   "auv/api/driver/v1/capture.proto",
   "auv/api/driver/v1/recent_frames.proto",
+  "auv/api/driver/v1/capture_stream.proto",
   "auv/api/driver/v1/display.proto",
   "auv/api/driver/v1/display_service.proto",
   "auv/api/driver/v1/window.proto",

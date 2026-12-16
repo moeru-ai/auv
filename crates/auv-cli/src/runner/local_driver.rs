@@ -8,6 +8,7 @@ use auv_api_proto::auv::api::driver::v1 as proto;
 use auv_api_proto::auv::api::driver::v1::accessibility_service_server::{AccessibilityService, AccessibilityServiceServer};
 use auv_api_proto::auv::api::driver::v1::application_service_server::{ApplicationService, ApplicationServiceServer};
 use auv_api_proto::auv::api::driver::v1::capture_service_server::{CaptureService, CaptureServiceServer};
+use auv_api_proto::auv::api::driver::v1::capture_stream_service_server::CaptureStreamServiceServer;
 use auv_api_proto::auv::api::driver::v1::display_service_server::{DisplayService, DisplayServiceServer};
 use auv_api_proto::auv::api::driver::v1::frame_buffer_service_server::FrameBufferServiceServer;
 use auv_api_proto::auv::api::driver::v1::input_service_server::{InputService, InputServiceServer};
@@ -28,11 +29,13 @@ use auv_driver::{Driver as _, WindowInput as _};
 struct LocalDisplayService {
   session: auv_driver::LocalDriverSession,
   captures: CaptureStore,
+  streams: super::capture_stream_service::Service,
 }
 
 struct LocalWindowService {
   session: auv_driver::LocalDriverSession,
   captures: CaptureStore,
+  streams: super::capture_stream_service::Service,
 }
 
 struct LocalCaptureService {
@@ -2211,7 +2214,7 @@ impl CaptureService for LocalCaptureService {
   }
 }
 
-fn capture_resolution_from_proto(value: i32) -> Result<auv_driver::CaptureResolution, Status> {
+pub(super) fn capture_resolution_from_proto(value: i32) -> Result<auv_driver::CaptureResolution, Status> {
   match proto::CaptureResolution::try_from(value) {
     Ok(proto::CaptureResolution::Unspecified | proto::CaptureResolution::Native) => Ok(auv_driver::CaptureResolution::Native),
     Ok(proto::CaptureResolution::Logical) => Ok(auv_driver::CaptureResolution::Logical),
@@ -2303,12 +2306,26 @@ impl WindowService for LocalWindowService {
   async fn capture_window(&self, request: Request<proto::CaptureWindowRequest>) -> Result<Response<proto::CaptureWindowResponse>, Status> {
     let request = request.into_inner();
     let window = resolve_window_ref(&self.session, request.window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
-    let options = auv_driver::CaptureOptions {
-      resolution: capture_resolution_from_proto(request.resolution)?,
-      ..Default::default()
+    let resolution = capture_resolution_from_proto(request.resolution)?;
+    let max_stream_frame_age = request
+      .max_stream_frame_age
+      .map(|age| std::time::Duration::try_from(age).map_err(|_| Status::invalid_argument("max_stream_frame_age must be non-negative")))
+      .transpose()?;
+    // A capture stream of this window answers first; see "Capture on stream"
+    // in docs/TERMS_AND_CONCEPTS.md.
+    let capture = match self.streams.capture_window(&window, resolution, max_stream_frame_age).await {
+      Ok(capture) => capture,
+      Err(stream_fallback_reason) => {
+        let options = auv_driver::CaptureOptions {
+          resolution,
+          ..Default::default()
+        };
+        let capture = self.session.window().capture_with(&window, options).map_err(driver_status)?;
+        let mut capture = stored_capture_to_proto(&self.captures, capture);
+        capture.stream_fallback_reason = Some(stream_fallback_reason);
+        capture
+      }
     };
-    let capture = self.session.window().capture_with(&window, options).map_err(driver_status)?;
-    let capture = stored_capture_to_proto(&self.captures, capture);
     record_stored_capture(&self.captures, &capture, "auv.driver.window_capture");
     Ok(Response::new(proto::CaptureWindowResponse {
       window: Some(window_to_proto(window)),
@@ -2577,7 +2594,7 @@ fn record_stored_capture(captures: &CaptureStore, frame: &proto::CapturedFrame, 
   }
 }
 
-fn stored_capture_to_proto(captures: &CaptureStore, capture: auv_driver::Capture) -> proto::CapturedFrame {
+pub(super) fn stored_capture_to_proto(captures: &CaptureStore, capture: auv_driver::Capture) -> proto::CapturedFrame {
   let mut frame = capture_metadata_to_proto(&capture);
   frame.thumbhash = capture_thumbhash(&capture.image);
   frame.r#ref = Some(proto::CaptureRef {
@@ -2619,10 +2636,15 @@ fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFr
       height: capture.image.height(),
     }),
     thumbhash: Vec::new(),
+    // Stream captures override these (`capture_stream_service`).
+    source: proto::CaptureSource::OneShot as i32,
+    frame_time: None,
+    stream: None,
+    stream_fallback_reason: None,
   }
 }
 
-fn driver_status(error: auv_driver::DriverError) -> Status {
+pub(super) fn driver_status(error: auv_driver::DriverError) -> Status {
   let message = error.to_string();
   match error {
     auv_driver::DriverError::InputAction { cause, progress } => {
@@ -2658,19 +2680,33 @@ impl DisplayService for LocalDisplayService {
   ) -> Result<Response<proto::CaptureDisplayResponse>, Status> {
     let request = request.into_inner();
     let display = display_selector_from_proto(request.selector)?;
-    let captured = self
-      .session
-      .display()
-      .capture(auv_driver::CaptureOptions {
-        display,
-        resolution: capture_resolution_from_proto(request.resolution)?,
-        ..Default::default()
-      })
-      .map_err(driver_status)?;
-    let capture = stored_capture_to_proto(&self.captures, captured.capture);
+    let resolution = capture_resolution_from_proto(request.resolution)?;
+    let max_stream_frame_age = request
+      .max_stream_frame_age
+      .map(|age| std::time::Duration::try_from(age).map_err(|_| Status::invalid_argument("max_stream_frame_age must be non-negative")))
+      .transpose()?;
+    // A capture stream of this display answers first; see "Capture on stream"
+    // in docs/TERMS_AND_CONCEPTS.md.
+    let (display, capture) = match self.streams.capture_display(display.clone(), resolution, max_stream_frame_age).await {
+      Ok(streamed) => streamed,
+      Err(stream_fallback_reason) => {
+        let captured = self
+          .session
+          .display()
+          .capture(auv_driver::CaptureOptions {
+            display,
+            resolution,
+            ..Default::default()
+          })
+          .map_err(driver_status)?;
+        let mut capture = stored_capture_to_proto(&self.captures, captured.capture);
+        capture.stream_fallback_reason = Some(stream_fallback_reason);
+        (captured.display, capture)
+      }
+    };
     record_stored_capture(&self.captures, &capture, "auv.driver.display_capture");
     Ok(Response::new(proto::CaptureDisplayResponse {
-      display: Some(display_to_proto(captured.display)),
+      display: Some(display_to_proto(display)),
       capture: Some(capture),
     }))
   }
@@ -2768,13 +2804,22 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
       sweeper.sweep();
     }
   });
+  let capture_stream_service = super::capture_stream_service::Service::new(
+    std::sync::Arc::new(super::capture_stream::DriverStreamOpener {
+      session: session.clone(),
+    }),
+    super::capture_stream::StreamOptions::default(),
+    captures.clone(),
+  );
   let display = DisplayServiceServer::new(LocalDisplayService {
     session: session.clone(),
     captures: captures.clone(),
+    streams: capture_stream_service.clone(),
   });
   let window = WindowServiceServer::new(LocalWindowService {
     session: session.clone(),
     captures: captures.clone(),
+    streams: capture_stream_service.clone(),
   });
   let text_recognition = TextServiceServer::new(LocalTextService {
     session: session.clone(),
@@ -2806,6 +2851,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   let recent_frames = FrameBufferServiceServer::new(recent_frames_service.clone())
     .max_decoding_message_size(auv_api_proto::GRPC_MESSAGE_SIZE_UNLIMITED)
     .max_encoding_message_size(auv_api_proto::GRPC_MESSAGE_SIZE_UNLIMITED);
+  let capture_streams = CaptureStreamServiceServer::new(capture_stream_service.clone());
   let (health_reporter, health) = tonic_health::server::health_reporter();
   health_reporter.set_serving::<DisplayServiceServer<LocalDisplayService>>().await;
   health_reporter
@@ -2813,6 +2859,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .await;
   health_reporter.set_serving::<WindowServiceServer<LocalWindowService>>().await;
   health_reporter.set_serving::<CaptureServiceServer<LocalCaptureService>>().await;
+  health_reporter.set_serving::<CaptureStreamServiceServer<super::capture_stream_service::Service>>().await;
   health_reporter.set_serving::<FrameBufferServiceServer<super::recent_frames::Service>>().await;
   health_reporter.set_serving::<TextServiceServer<LocalTextService>>().await;
   health_reporter.set_serving::<InputServiceServer<LocalInputService>>().await;
@@ -2830,6 +2877,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     "auv.api.driver.v1.DisplayService",
     "auv.api.driver.v1.WindowService",
     "auv.api.driver.v1.CaptureService",
+    "auv.api.driver.v1.CaptureStreamService",
     "auv.api.driver.v1.FrameBufferService",
     "auv.api.driver.v1.TextService",
     "auv.api.driver.v1.InputService",
@@ -2863,6 +2911,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .add_service(window)
     .add_service(capture)
     .add_service(recent_frames)
+    .add_service(capture_streams)
     .add_service(text_recognition)
     .add_service(input)
     .add_service(permission)
@@ -2874,6 +2923,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .await
     .map_err(|error| format!("Runner transport failed: {error}"));
   let shutdown_result = recent_frames_service.shutdown().await.map_err(|error| format!("recent-frame shutdown failed: {error}"));
+  capture_stream_service.shutdown().await;
   super::recording::finish().await;
   let input_shutdown = tokio::task::spawn_blocking(|| auv_driver::mouse_input::mouse_coordinator().shutdown())
     .await
