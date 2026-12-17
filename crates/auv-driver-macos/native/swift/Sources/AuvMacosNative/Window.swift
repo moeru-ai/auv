@@ -608,6 +608,10 @@ func running_application_pid(bundle_id: RustString) -> Int64 {
   return apps.first.map { Int64($0.processIdentifier) } ?? 0
 }
 
+private func inputProcessUnavailable(_ pid: Int64) -> NativeActionResponse {
+  nativeActionError("target process \(pid) is no longer running", "resolve the target again")
+}
+
 // Shared preparation validates before activation. Application scope uses 0 and
 // requires no AX window; exact-window foreground input additionally needs AX.
 func validate_input_target(pid: Int64, window_number: Int64, require_window_focus: Bool) -> NativeActionResponse {
@@ -615,7 +619,7 @@ func validate_input_target(pid: Int64, window_number: Int64, require_window_focu
     return nativeActionError("accessibility permission denied", "grant Accessibility permission")
   }
   guard inputProcessIsRunning(pid) else {
-    return nativeActionError("target is not a running application", "resolve the target again")
+    return inputProcessUnavailable(pid)
   }
   if window_number == 0 { return nativeActionOk() }
   guard window_number > 0, window_number <= Int64(UInt32.max),
@@ -636,11 +640,31 @@ func validate_input_target(pid: Int64, window_number: Int64, require_window_focu
   return nativeActionOk()
 }
 
-// Activation is owned by the existing Rust input preparation lifecycle. Raise
-// an exact window only when requested, then observe the required focus predicate.
+// System Events can omit nested apps like Device Hub (#482). AppKit accepts
+// activation requests by PID, but only confirm_input_focus proves readiness.
+func activate_input_process(pid: Int64) -> NativeActionResponse {
+  guard inputProcessIsRunning(pid) else { return inputProcessUnavailable(pid) }
+  let app = NSRunningApplication(processIdentifier: pid_t(pid))
+  if app?.activate(options: []) == true { return nativeActionOk() }
+
+  // AppKit may miss a live owner on a worker thread or decline activation.
+  // AX addresses the same PID directly, including for bundleless GUI processes.
+  guard inputProcessIsRunning(pid) else { return inputProcessUnavailable(pid) }
+  let element = AXUIElementCreateApplication(pid_t(pid))
+  let result = AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+  if result == .success { return nativeActionOk() }
+  guard inputProcessIsRunning(pid) else { return inputProcessUnavailable(pid) }
+  let reason = app == nil ? "no running application found by AppKit" : "AppKit declined activation"
+  return nativeActionError(
+    "could not activate process \(pid): AXFrontmost returned \(result.rawValue), \(reason)",
+    "check Accessibility permission and resolve the target again"
+  )
+}
+
+// Raise an exact window only when requested, then observe the required focus predicate.
 func confirm_input_focus(pid: Int64, window_number: Int64) -> NativeActionResponse {
   guard inputProcessIsRunning(pid) else {
-    return nativeActionError("target is not a running application", "resolve the target again")
+    return inputProcessUnavailable(pid)
   }
   let appElement = AXUIElementCreateApplication(pid_t(pid))
   if window_number != 0 {
@@ -655,7 +679,7 @@ func confirm_input_focus(pid: Int64, window_number: Int64) -> NativeActionRespon
   }
   let deadline = ProcessInfo.processInfo.systemUptime + 1.0
   repeat {
-    if !inputProcessIsRunning(pid) { break }
+    if !inputProcessIsRunning(pid) { return inputProcessUnavailable(pid) }
     // Read current focus from AX rather than the workspace's cached frontmost app.
     if windowAxBoolAttribute(appElement, kAXFrontmostAttribute as String) {
       if window_number == 0 { return nativeActionOk() }
