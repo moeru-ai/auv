@@ -30,7 +30,7 @@ use auv::AuvContext;
 use auv::selection::RootSelection;
 
 const BUILTIN_COMMANDS: &[&str] = &[
-  "doctor", "invoke", "serve", "devices", "run", "runner", "mcp", "plugin",
+  "doctor", "invoke", "serve", "setup", "devices", "run", "runner", "runners", "mcp", "op", "plugin", "help",
 ];
 
 pub async fn execute(
@@ -342,3 +342,7 @@ fn windows_executable_extensions() -> Vec<String> {
     })
     .unwrap_or_else(|| SUPPORTED.iter().map(|extension| (*extension).to_string()).collect())
 }
+
+#[cfg(test)]
+#[path = "plugin_test.rs"]
+mod tests;
