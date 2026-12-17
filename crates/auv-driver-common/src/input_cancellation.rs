@@ -47,7 +47,11 @@ pub fn wait_until(deadline: Instant, operation: &str) -> DriverResult<()> {
   let signal = Arc::new((Mutex::new(()), Condvar::new()));
   if let Some(cancellation) = &cancellation {
     let wake = signal.clone();
-    cancellation.register_wakeup(move || wake.1.notify_all());
+    cancellation.register_wakeup(move || {
+      // Serialize notification with the flag-check-to-wait transition.
+      let _guard = wake.0.lock().unwrap();
+      wake.1.notify_all();
+    });
   }
   let mut guard = signal.0.lock().unwrap();
   loop {
@@ -76,4 +80,45 @@ pub fn with_input_cancellation<T>(cancelled: Arc<InputCancellation>, action: imp
 
   let _restore = Restore(INPUT_CANCELLATION.with(|value| value.replace(Some(cancelled))));
   action()
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::mpsc;
+  use std::time::Duration;
+
+  use super::*;
+
+  // ROOT CAUSE:
+  //
+  // If cancellation arrived after the flag check but before the condvar wait,
+  // the unlocked notification could be lost.
+  //
+  // Before the fix, the wait could sleep to its deadline after cancellation.
+  // The fix synchronizes wakeup with the check-to-wait transition.
+  #[test]
+  fn cancellation_racing_with_wait_until_never_sleeps_to_the_deadline() {
+    for attempt in 0..10_000 {
+      let cancellation = Arc::new(InputCancellation::default());
+      let waiting = cancellation.clone();
+      let (done_tx, done_rx) = mpsc::channel();
+      let waiter = std::thread::spawn(move || {
+        let result = with_input_cancellation(waiting, || wait_until(Instant::now() + Duration::from_secs(1), "test input"));
+        done_tx.send(result).unwrap();
+      });
+      // Race cancellation against the actual wait's registration/check/wait
+      // sequence, rather than relying on a sleep to guess when it started.
+      let ready_deadline = Instant::now() + Duration::from_secs(2);
+      while cancellation.waiters.lock().unwrap().is_empty() {
+        assert!(Instant::now() < ready_deadline, "waiter did not register");
+        std::hint::spin_loop();
+      }
+      cancellation.cancel();
+      let result = done_rx.recv_timeout(Duration::from_millis(50));
+      // Join even on failure so no blocked test thread survives this attempt.
+      waiter.join().unwrap();
+      let result = result.unwrap_or_else(|error| panic!("cancellation missed the wakeup on attempt {attempt}: {error}"));
+      assert!(matches!(result, Err(DriverError::InvalidInput { message }) if message == "test input cancelled"));
+    }
+  }
 }
