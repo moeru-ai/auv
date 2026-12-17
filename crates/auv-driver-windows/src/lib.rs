@@ -8,6 +8,7 @@ pub mod accessibility;
 mod application;
 mod background_input;
 mod background_session;
+mod capabilities;
 pub mod capture;
 pub mod clipboard;
 #[cfg(target_os = "windows")]

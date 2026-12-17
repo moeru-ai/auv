@@ -15,6 +15,13 @@ use auv_api_proto::auv::api::driver::v1::input_service_server::{InputService, In
 use auv_api_proto::auv::api::driver::v1::overlay_service_server::{OverlayService, OverlayServiceServer};
 use auv_api_proto::auv::api::driver::v1::text_service_server::{TextService, TextServiceServer};
 use auv_api_proto::auv::api::driver::v1::window_service_server::{WindowService, WindowServiceServer};
+use auv_driver::KeyboardCapability as _;
+use auv_driver::MediaCapability as _;
+use auv_driver::OverlayCapability as _;
+use auv_driver::{
+  AccessibilityCapability as _, ApplicationCapability as _, DisplayCapability as _, PermissionCapability as _, PointerCapability as _,
+  VisionCapability as _, WindowCapability as _, WindowInput as _,
+};
 use std::pin::Pin;
 
 use futures_core::Stream;
@@ -24,7 +31,7 @@ use tonic::{Request, Response, Status};
 
 use super::capture_store::{CaptureStore, CaptureStoreOptions, ImageKey, RecognitionKey, RegionKey};
 
-use auv_driver::{Driver as _, WindowInput as _};
+use auv_driver::Driver as _;
 
 struct LocalDisplayService {
   session: auv_driver::LocalDriverSession,
@@ -101,13 +108,13 @@ impl OverlayService for LocalOverlayService {
     }
     let options = overlay_options_from_proto(request.options)?;
     #[cfg(target_os = "macos")]
-    self.session.overlay().show(&overlay, options).map_err(driver_status)?;
+    self.session.show_overlay(&overlay, options).map_err(driver_status)?;
     #[cfg(target_os = "windows")]
     {
       // NOTICE: Win32 AutoAfter sleeps inside the overlay renderer. Keep its
       // lifetime off Tokio workers; AppKit's owner-thread rule is macOS-only.
       let session = self.session.clone();
-      tokio::task::spawn_blocking(move || session.overlay().show(&overlay, options))
+      tokio::task::spawn_blocking(move || session.show_overlay(&overlay, options))
         .await
         .map_err(|error| Status::internal(format!("overlay show task failed: {error}")))?
         .map_err(driver_status)?;
@@ -124,11 +131,11 @@ impl OverlayService for LocalOverlayService {
     // removes all AUV-owned layers. Per-scene handles/replace semantics remain
     // deferred until the owner exposes stable presentation identity.
     #[cfg(target_os = "macos")]
-    self.session.overlay().remove().map_err(driver_status)?;
+    self.session.remove_overlay().map_err(driver_status)?;
     #[cfg(target_os = "windows")]
     {
       let session = self.session.clone();
-      tokio::task::spawn_blocking(move || session.overlay().remove())
+      tokio::task::spawn_blocking(move || session.remove_overlay())
         .await
         .map_err(|error| Status::internal(format!("overlay remove task failed: {error}")))?
         .map_err(driver_status)?;
@@ -324,28 +331,21 @@ impl AccessibilityService for LocalAccessibilityService {
         },
       )
     })?;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-      #[cfg(target_os = "windows")]
-      let result = {
-        let session = self.session.clone();
-        // UIA remains on one COM-initialized worker. Its input reservation
-        // outlives a dropped RPC until the native call returns.
-        run_input_blocking(move || session.accessibility().focus_text(options)).await?
-      };
-      // NOTICE: macOS retains its existing native thread contract. Moving
-      // that backend requires a separately validated execution boundary.
-      #[cfg(target_os = "macos")]
-      let result = self.session.accessibility().focus_text(options).map_err(driver_status)?;
-      Ok(Response::new(proto::FocusTextResponse {
-        result: Some(ax_focus_result_to_proto(result)?),
-      }))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-      let _ = (&self.session, options);
-      Err(Status::unimplemented("AccessibilityService has no backend on this local Driver platform"))
-    }
+    #[cfg(target_os = "windows")]
+    let result = {
+      let session = self.session.clone();
+      // UIA remains on one COM-initialized worker. Its input reservation
+      // outlives a dropped RPC until the native call returns.
+      run_input_blocking(move || session.focus_text(options)).await?
+    };
+    // NOTICE: macOS retains its existing native thread contract. Moving
+    // that backend requires a separately validated execution boundary.
+    // Linux returns the capability's typed Unsupported error.
+    #[cfg(not(target_os = "windows"))]
+    let result = self.session.focus_text(options).map_err(driver_status)?;
+    Ok(Response::new(proto::FocusTextResponse {
+      result: Some(ax_focus_result_to_proto(result)?),
+    }))
   }
 }
 
@@ -392,7 +392,7 @@ impl ApplicationService for LocalApplicationService {
     let settle = duration_from_proto(request.settle, std::time::Duration::from_millis(150), "settle")?;
     // Platforms without activation (Linux today) return a typed Unsupported
     // error, which `driver_status` maps to UNIMPLEMENTED.
-    let result = self.session.applications().activate(application_id, settle).map_err(driver_status)?;
+    let result = self.session.activate_application(application_id, settle).map_err(driver_status)?;
     Ok(Response::new(auv::protocol::application::encode(result)))
   }
 }
@@ -405,8 +405,9 @@ fn requested_application_id(application_id: &str) -> Result<&str, Status> {
   Ok(application_id)
 }
 
-#[derive(Default)]
-struct LocalMediaService;
+struct LocalMediaService {
+  session: auv_driver::LocalDriverSession,
+}
 
 #[tonic::async_trait]
 impl MediaService for LocalMediaService {
@@ -414,7 +415,7 @@ impl MediaService for LocalMediaService {
     &self,
     _request: Request<macos_proto::GetNowPlayingRequest>,
   ) -> Result<Response<macos_proto::GetNowPlayingResponse>, Status> {
-    let state = read_now_playing()?;
+    let state = self.session.now_playing().map_err(driver_status)?;
     Ok(Response::new(macos_proto::GetNowPlayingResponse {
       state: Some(now_playing_to_proto(state)?),
     }))
@@ -422,7 +423,9 @@ impl MediaService for LocalMediaService {
 
   async fn play_media(&self, _request: Request<macos_proto::PlayMediaRequest>) -> Result<Response<macos_proto::PlayMediaResponse>, Status> {
     Ok(Response::new(macos_proto::PlayMediaResponse {
-      outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::Play)?)?),
+      outcome: Some(media_control_outcome_to_proto(
+        self.session.control_media(auv_driver::media::MediaCommand::Play).map_err(media_control_status)?,
+      )?),
     }))
   }
 
@@ -431,7 +434,9 @@ impl MediaService for LocalMediaService {
     _request: Request<macos_proto::PauseMediaRequest>,
   ) -> Result<Response<macos_proto::PauseMediaResponse>, Status> {
     Ok(Response::new(macos_proto::PauseMediaResponse {
-      outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::Pause)?)?),
+      outcome: Some(media_control_outcome_to_proto(
+        self.session.control_media(auv_driver::media::MediaCommand::Pause).map_err(media_control_status)?,
+      )?),
     }))
   }
 
@@ -440,7 +445,9 @@ impl MediaService for LocalMediaService {
     _request: Request<macos_proto::ToggleMediaPlaybackRequest>,
   ) -> Result<Response<macos_proto::ToggleMediaPlaybackResponse>, Status> {
     Ok(Response::new(macos_proto::ToggleMediaPlaybackResponse {
-      outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::TogglePlayPause)?)?),
+      outcome: Some(media_control_outcome_to_proto(
+        self.session.control_media(auv_driver::media::MediaCommand::TogglePlayPause).map_err(media_control_status)?,
+      )?),
     }))
   }
 
@@ -449,7 +456,9 @@ impl MediaService for LocalMediaService {
     _request: Request<macos_proto::SkipToNextTrackRequest>,
   ) -> Result<Response<macos_proto::SkipToNextTrackResponse>, Status> {
     Ok(Response::new(macos_proto::SkipToNextTrackResponse {
-      outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::NextTrack)?)?),
+      outcome: Some(media_control_outcome_to_proto(
+        self.session.control_media(auv_driver::media::MediaCommand::NextTrack).map_err(media_control_status)?,
+      )?),
     }))
   }
 
@@ -458,67 +467,16 @@ impl MediaService for LocalMediaService {
     _request: Request<macos_proto::SkipToPreviousTrackRequest>,
   ) -> Result<Response<macos_proto::SkipToPreviousTrackResponse>, Status> {
     Ok(Response::new(macos_proto::SkipToPreviousTrackResponse {
-      outcome: Some(media_control_outcome_to_proto(control_media(auv_driver::media::MediaCommand::PreviousTrack)?)?),
+      outcome: Some(media_control_outcome_to_proto(
+        self.session.control_media(auv_driver::media::MediaCommand::PreviousTrack).map_err(media_control_status)?,
+      )?),
     }))
   }
 }
 
-fn read_now_playing() -> Result<auv_driver::media::NowPlayingState, Status> {
-  #[cfg(target_os = "macos")]
-  {
-    auv_media_macos::now_playing().map_err(media_status)
-  }
-  #[cfg(target_os = "windows")]
-  {
-    auv_driver_windows::media::now_playing().map_err(windows_media_status)
-  }
-  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-  {
-    Err(Status::unimplemented("MediaService is unsupported on this platform"))
-  }
-}
-
-fn control_media(command: auv_driver::media::MediaCommand) -> Result<auv_driver::media::MediaControlOutcome, Status> {
-  #[cfg(target_os = "macos")]
-  {
-    auv_media_macos::control(command).map_err(media_control_status)
-  }
-  #[cfg(target_os = "windows")]
-  {
-    auv_driver_windows::media::control(command).map_err(windows_media_control_status)
-  }
-  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-  {
-    let _ = command;
-    Err(Status::unimplemented("MediaService is unsupported on this platform"))
-  }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn media_status(error: auv_media_macos::MediaError) -> Status {
-  match error {
-    auv_media_macos::MediaError::Unsupported => Status::unimplemented(error.to_string()),
-    auv_media_macos::MediaError::Native { .. } => Status::unavailable(error.to_string()),
-  }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn media_control_status(error: auv_media_macos::MediaError) -> Status {
-  match error {
-    auv_media_macos::MediaError::Unsupported => Status::unimplemented(error.to_string()),
-    auv_media_macos::MediaError::Native { .. } => {
-      Status::unknown(format!("media command outcome is uncertain; do not retry automatically: {error}"))
-    }
-  }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_media_status(error: auv_driver::DriverError) -> Status {
-  driver_status(error)
-}
-
-#[cfg(target_os = "windows")]
-fn windows_media_control_status(error: auv_driver::DriverError) -> Status {
+// A failed control can have delivered before verification failed. Preserve the
+// uncertain outcome so callers cannot infer that retrying is safe.
+fn media_control_status(error: auv_driver::DriverError) -> Status {
   match error {
     auv_driver::DriverError::Unsupported { .. } => Status::unimplemented(error.to_string()),
     auv_driver::DriverError::NotFound { .. } => Status::not_found(error.to_string()),
@@ -583,16 +541,8 @@ impl PermissionService for LocalPermissionService {
     &self,
     _request: Request<macos_proto::ProbePermissionsRequest>,
   ) -> Result<Response<macos_proto::ProbePermissionsResponse>, Status> {
-    #[cfg(target_os = "macos")]
-    {
-      let probe = self.session.permission().probe().map_err(driver_status)?;
-      Ok(Response::new(permission_probe_to_proto(probe)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-      let _ = &self.session;
-      Err(Status::unimplemented("macOS PermissionService is unavailable on this local Driver platform"))
-    }
+    let probe = self.session.probe_permissions().map_err(driver_status)?;
+    Ok(Response::new(permission_probe_to_proto(probe)))
   }
 }
 
@@ -619,7 +569,7 @@ impl InputService for LocalInputService {
     &self,
     _: Request<proto::GetPointerPositionRequest>,
   ) -> Result<Response<proto::GetPointerPositionResponse>, Status> {
-    let point = self.session.input().current_position().map_err(driver_status)?;
+    let point = self.session.current_position().map_err(driver_status)?;
     Ok(Response::new(proto::GetPointerPositionResponse {
       point: Some(raw_screen_point_to_proto(point)),
     }))
@@ -627,13 +577,13 @@ impl InputService for LocalInputService {
 
   async fn create_mouse(&self, _: Request<proto::CreateMouseRequest>) -> Result<Response<proto::CreateMouseResponse>, Status> {
     Ok(Response::new(proto::CreateMouseResponse {
-      mouse: self.session.input().create_mouse().map_err(driver_status)?,
+      mouse: self.session.create_mouse().map_err(driver_status)?,
     }))
   }
 
   async fn delete_mouse(&self, request: Request<proto::DeleteMouseRequest>) -> Result<Response<proto::DeleteMouseResponse>, Status> {
     let session = self.session.clone();
-    let action = run_input_blocking(move || session.input().remove_mouse(request.into_inner().mouse)).await?;
+    let action = run_input_blocking(move || session.remove_mouse(request.into_inner().mouse)).await?;
     Ok(Response::new(proto::DeleteMouseResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -650,7 +600,7 @@ impl InputService for LocalInputService {
       .transpose()?
       .unwrap_or(auv_driver::InputTarget::Foreground);
     let session = self.session.clone();
-    let action = run_input_blocking(move || session.input().mouse_down(&target, request.mouse, point, button, timeout)).await?;
+    let action = run_input_blocking(move || session.mouse_down(&target, request.mouse, point, button, timeout)).await?;
     Ok(Response::new(proto::MouseDownResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -658,7 +608,7 @@ impl InputService for LocalInputService {
 
   async fn mouse_up(&self, request: Request<proto::MouseUpRequest>) -> Result<Response<proto::MouseUpResponse>, Status> {
     let session = self.session.clone();
-    let action = run_input_blocking(move || session.input().mouse_up(request.into_inner().mouse)).await?;
+    let action = run_input_blocking(move || session.mouse_up(request.into_inner().mouse)).await?;
     Ok(Response::new(proto::MouseUpResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -670,7 +620,7 @@ impl InputService for LocalInputService {
       move_mouse_request_from_proto(&self.session, request.movement.ok_or_else(|| Status::invalid_argument("movement is required"))?)?;
     let button = mouse_button_from_proto(request.button)?;
     let session = self.session.clone();
-    let (point, action) = run_input_blocking(move || session.input().drag_mouse(movement, button)).await?;
+    let (point, action) = run_input_blocking(move || session.drag_mouse(movement, button)).await?;
     Ok(Response::new(proto::DragMouseResponse {
       point: Some(raw_screen_point_to_proto(point)),
       action: Some(input_action_to_proto(action)?),
@@ -702,18 +652,10 @@ impl InputService for LocalInputService {
       })
       .collect::<Result<Vec<_>, _>>()?;
     let target = input_target_from_proto(&self.session, request.target)?;
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-      let actions = self.session.input().input_keyboard(&target, inputs, request.dry_run).map_err(keyboard_input_status)?;
-      Ok(Response::new(proto::PerformKeyboardInputsResponse {
-        actions: actions.unwrap_or_default().into_iter().map(input_action_to_proto).collect::<Result<_, _>>()?,
-      }))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-      let _ = (target, inputs);
-      Err(Status::unimplemented("keyboard sequences are unavailable on this platform"))
-    }
+    let actions = self.session.input_keyboard(&target, inputs, request.dry_run).map_err(keyboard_input_status)?;
+    Ok(Response::new(proto::PerformKeyboardInputsResponse {
+      actions: actions.unwrap_or_default().into_iter().map(input_action_to_proto).collect::<Result<_, _>>()?,
+    }))
   }
 
   /// InputService::PressKeys -> one press action -> InputService::PerformKeyboardInputs.
@@ -746,7 +688,7 @@ impl InputService for LocalInputService {
       return Err(Status::invalid_argument("timeout must be in (0, 30s]"));
     }
     let session = self.session.clone();
-    let hold = run_input_blocking(move || session.input().key_down(&target, request.keys, policy, timeout)).await?;
+    let hold = run_input_blocking(move || session.key_down(&target, request.keys, policy, timeout)).await?;
     let action = input_action_to_proto(hold.down_result().clone())?;
     Ok(Response::new(proto::KeyDownResponse {
       hold_id: hold.into_id(),
@@ -757,7 +699,7 @@ impl InputService for LocalInputService {
   async fn key_up(&self, request: Request<proto::KeyUpRequest>) -> Result<Response<proto::KeyUpResponse>, Status> {
     let hold = request.into_inner().hold_id;
     let session = self.session.clone();
-    let action = run_input_blocking(move || session.input().key_up(hold)).await?;
+    let action = run_input_blocking(move || session.key_up(hold)).await?;
     Ok(Response::new(proto::KeyUpResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -772,7 +714,7 @@ impl InputService for LocalInputService {
       return Err(Status::invalid_argument("duration must be in (0, 30s]"));
     }
     let session = self.session.clone();
-    let action = run_input_blocking(move || session.input().hold_keys(&target, request.keys, policy, duration)).await?;
+    let action = run_input_blocking(move || session.hold_keys(&target, request.keys, policy, duration)).await?;
     Ok(Response::new(proto::HoldKeysResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -796,8 +738,7 @@ impl InputService for LocalInputService {
       let options = global_click_options_from_proto(request.options)?;
       let point = screen_point_for_position(&position, |id| display_origin(&self.session, id))?;
       let session = self.session.clone();
-      let action =
-        run_input_blocking(move || session.input().click_at(point.point(), options.button, options.click, options.modifiers)).await?;
+      let action = run_input_blocking(move || session.click_at(point.point(), options.button, options.click, options.modifiers)).await?;
       return Ok(Response::new(proto::ClickPointResponse {
         window: None,
         screen_point: Some(screen_point_to_proto(point)),
@@ -811,7 +752,7 @@ impl InputService for LocalInputService {
     require_point_inside_window(&window, point)?;
     let session = self.session.clone();
     let target = window.clone();
-    let action = run_input_blocking(move || session.window().click(&target, point, options)).await?;
+    let action = run_input_blocking(move || session.click(&target, point, options)).await?;
     let screen_point = auv_driver::ScreenPoint::new(window.frame.origin.x + point.point().x, window.frame.origin.y + point.point().y);
     Ok(Response::new(proto::ClickPointResponse {
       window: Some(window_to_proto(window)),
@@ -832,23 +773,12 @@ impl InputService for LocalInputService {
     let scroll = scroll_from_proto(request.scroll)?;
     let settle = duration_from_proto(request.settle, std::time::Duration::ZERO, "settle")?;
     let point = screen_point_for_position(&position, |id| display_origin(&self.session, id))?;
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-      let session = self.session.clone();
-      #[cfg(target_os = "macos")]
-      let action = run_input_blocking(move || session.input().scroll_global_hid(point.point(), scroll, settle)).await?;
-      #[cfg(any(target_os = "linux", target_os = "windows"))]
-      let action = run_input_blocking(move || session.input().scroll_at(point.point(), scroll, settle)).await?;
-      Ok(Response::new(proto::ScrollPointResponse {
-        screen_point: Some(screen_point_to_proto(point)),
-        action: Some(input_action_to_proto(action)?),
-      }))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-      let _ = (point, scroll, settle);
-      Err(Status::unimplemented("scrolling without a target window is unavailable on this Runner platform"))
-    }
+    let session = self.session.clone();
+    let action = run_input_blocking(move || session.scroll_at(point.point(), scroll, settle)).await?;
+    Ok(Response::new(proto::ScrollPointResponse {
+      screen_point: Some(screen_point_to_proto(point)),
+      action: Some(input_action_to_proto(action)?),
+    }))
   }
 
   async fn move_mouse(&self, request: Request<proto::MoveMouseRequest>) -> Result<Response<Self::MoveMouseStream>, Status> {
@@ -859,7 +789,7 @@ impl InputService for LocalInputService {
     tokio::spawn(async move {
       let disconnected = sender.clone();
       let operation = run_mouse_motion(
-        move |notify| session.input().move_mouse(request, notify),
+        move |notify| session.move_mouse(request, notify),
         move |event| {
           let sender = sender.clone();
           async move { sender.send(event.map(move_mouse_stream_event)).await.map_err(|_| ()) }
@@ -886,7 +816,7 @@ impl InputService for LocalInputService {
         match collect_mouse_motion(&session, &mut requests, &sender).await {
           Ok(Some(request)) => {
             run_mouse_motion(
-              move |notify| session.input().move_mouse(request, notify),
+              move |notify| session.move_mouse(request, notify),
               move |event| {
                 let sender = sender.clone();
                 async move { sender.send(event.map(stream_mouse_motion_event)).await.map_err(|_| ()) }
@@ -914,7 +844,7 @@ impl InputService for LocalInputService {
       return Err(Status::invalid_argument("text is required"));
     }
     let options = type_text_options_from_proto(request.options)?;
-    let action = self.session.input().type_text(&request.text, options).map_err(driver_status)?;
+    let action = self.session.type_text(&request.text, options).map_err(driver_status)?;
     Ok(Response::new(proto::TypeTextResponse {
       action: Some(input_action_to_proto(action)?),
     }))
@@ -923,18 +853,10 @@ impl InputService for LocalInputService {
   async fn paste_text(&self, request: Request<proto::PasteTextRequest>) -> Result<Response<proto::PasteTextResponse>, Status> {
     let request = request.into_inner();
     let options = paste_text_options_from_proto(request.text, request.options)?;
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    {
-      let action = self.session.input().paste_text(options).map_err(driver_status)?;
-      Ok(Response::new(proto::PasteTextResponse {
-        action: Some(input_action_to_proto(action)?),
-      }))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-      let _ = options;
-      Err(Status::unimplemented("PasteText is unavailable on this local Driver platform"))
-    }
+    let action = self.session.paste_text(options).map_err(driver_status)?;
+    Ok(Response::new(proto::PasteTextResponse {
+      action: Some(input_action_to_proto(action)?),
+    }))
   }
 }
 
@@ -1022,7 +944,7 @@ pub(super) fn resolve_window_ref(
   // NOTICE: every platform's `get` is a full listing plus a lookup today, so
   // this costs what the former list-and-find did. `TODO(window-list-cache)`:
   // the watch model becomes the cache; no other cache is added before it.
-  session.window().get(&window_ref.window_id).map_err(driver_status)
+  session.get_window(&window_ref.window_id).map_err(driver_status)
 }
 
 /// Window-point input is accepted only inside the freshly resolved Window, so a
@@ -1039,8 +961,7 @@ fn require_point_inside_window(window: &auv_driver::Window, point: auv_driver::W
 /// The current frame origin of a display, in logical screen space.
 fn display_origin(session: &auv_driver::LocalDriverSession, id: &str) -> Result<auv_driver::Point, Status> {
   session
-    .display()
-    .list()
+    .list_displays()
     .map_err(driver_status)?
     .displays
     .into_iter()
@@ -1199,7 +1120,7 @@ async fn relay_scroll_motion(
   let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(None);
   let mut tasks = tokio::task::JoinSet::new();
   tasks.spawn(run_input_blocking(move || {
-    session.window().scroll_motion(&window, point, &motion, options, &mut |progress| {
+    session.scroll_motion(&window, point, &motion, options, &mut |progress| {
       progress_tx.send_replace(Some(progress));
     })
   }));
@@ -1262,7 +1183,7 @@ async fn relay_scroll_stream(
   let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(None);
   let mut tasks = tokio::task::JoinSet::new();
   tasks.spawn(run_input_blocking(move || {
-    session.window().scroll_stream(&window, point, &native_control, stream, options, &mut |progress| {
+    session.scroll_stream(&window, point, &native_control, stream, options, &mut |progress| {
       progress_tx.send_replace(Some(progress));
     })
   }));
@@ -1994,7 +1915,6 @@ impl TextService for LocalTextService {
     let region = image_region_from_proto(request.region, request.screen_region, capture.bounds)?;
     let recognition = self
       .session
-      .vision()
       .recognize_text_in_capture_with_options(&capture, region, recognition_options(request.custom_words, request.recognition_languages))
       .map_err(driver_status)?;
     if let Some(id) = cached_as {
@@ -2266,7 +2186,7 @@ impl WindowService for LocalWindowService {
       exclude_other_desktops: request.exclude_other_desktops,
     };
     let windows =
-      self.session.window().list().map_err(driver_status)?.into_iter().filter(|window| filter.keeps(window)).map(window_to_proto).collect();
+      self.session.list_windows().map_err(driver_status)?.into_iter().filter(|window| filter.keeps(window)).map(window_to_proto).collect();
     Ok(Response::new(proto::ListWindowsResponse { windows }))
   }
 
@@ -2290,7 +2210,7 @@ impl WindowService for LocalWindowService {
     }
     let window = resolve_window_ref(&self.session, request.window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
     let session = self.session.clone();
-    let result = run_input_blocking(move || session.window().set_frame(&window, origin, size, Default::default())).await?;
+    let result = run_input_blocking(move || session.set_window_frame(&window, origin, size, Default::default())).await?;
     Ok(Response::new(proto::SetWindowFrameResponse {
       result: Some(auv::protocol::window::encode_mutation_result(result)),
     }))
@@ -2305,7 +2225,7 @@ impl WindowService for LocalWindowService {
       .ok_or_else(|| Status::invalid_argument("state must be NORMAL, MINIMIZED or MAXIMIZED"))?;
     let window = resolve_window_ref(&self.session, request.window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
     let session = self.session.clone();
-    let result = run_input_blocking(move || session.window().set_state(&window, state, Default::default())).await?;
+    let result = run_input_blocking(move || session.set_window_state(&window, state, Default::default())).await?;
     Ok(Response::new(proto::SetWindowStateResponse {
       result: Some(auv::protocol::window::encode_mutation_result(result)),
     }))
@@ -2315,7 +2235,7 @@ impl WindowService for LocalWindowService {
     let window =
       resolve_window_ref(&self.session, request.into_inner().window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
     let session = self.session.clone();
-    let result = run_input_blocking(move || session.window().focus(&window, Default::default())).await?;
+    let result = run_input_blocking(move || session.focus_window(&window, Default::default())).await?;
     Ok(Response::new(proto::FocusWindowResponse {
       result: Some(auv::protocol::window::encode_mutation_result(result)),
     }))
@@ -2323,7 +2243,7 @@ impl WindowService for LocalWindowService {
 
   async fn resolve_window(&self, request: Request<proto::ResolveWindowRequest>) -> Result<Response<proto::ResolveWindowResponse>, Status> {
     let selector = selector_from_proto(request.into_inner().selector.ok_or_else(|| Status::invalid_argument("selector is required"))?)?;
-    let window = self.session.window().resolve(selector).map_err(driver_status)?;
+    let window = self.session.resolve_window(selector).map_err(driver_status)?;
     Ok(Response::new(proto::ResolveWindowResponse {
       window: Some(window_to_proto(window)),
     }))
@@ -2336,7 +2256,7 @@ impl WindowService for LocalWindowService {
       resolution: capture_resolution_from_proto(request.resolution)?,
       ..Default::default()
     };
-    let capture = self.session.window().capture_with(&window, options).map_err(driver_status)?;
+    let capture = self.session.capture_window_with(&window, options).map_err(driver_status)?;
     let capture = stored_capture_to_proto(&self.captures, capture);
     record_stored_capture(&self.captures, &capture, "auv.driver.window_capture");
     Ok(Response::new(proto::CaptureWindowResponse {
@@ -2354,11 +2274,10 @@ impl WindowService for LocalWindowService {
       return Err(Status::invalid_argument("query is required"));
     }
     let window = resolve_window_ref(&self.session, request.window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
-    let capture = self.session.window().capture(&window).map_err(driver_status)?;
+    let capture = self.session.capture_window(&window).map_err(driver_status)?;
     let region = image_region_from_proto(request.region, request.screen_region, capture.bounds)?;
     let matches = self
       .session
-      .vision()
       .find_text_in_capture_with_options(
         &capture,
         &request.query,
@@ -2398,7 +2317,7 @@ impl WindowService for LocalWindowService {
     require_point_inside_window(&window, point)?;
     let session = self.session.clone();
     let target = window.clone();
-    let action = run_input_blocking(move || session.window().scroll(&target, point, scroll, options)).await?;
+    let action = run_input_blocking(move || session.scroll(&target, point, scroll, options)).await?;
     Ok(Response::new(proto::ScrollWindowResponse {
       window: Some(window_to_proto(window)),
       point: Some(window_point_to_proto(point)),
@@ -2676,7 +2595,7 @@ fn driver_status(error: auv_driver::DriverError) -> Status {
 #[tonic::async_trait]
 impl DisplayService for LocalDisplayService {
   async fn list_displays(&self, _request: Request<proto::ListDisplaysRequest>) -> Result<Response<proto::ListDisplaysResponse>, Status> {
-    let observed = self.session.display().list().map_err(driver_status)?;
+    let observed = self.session.list_displays().map_err(driver_status)?;
     let displays = observed.displays.into_iter().map(display_to_proto).collect();
     Ok(Response::new(proto::ListDisplaysResponse { displays }))
   }
@@ -2689,8 +2608,7 @@ impl DisplayService for LocalDisplayService {
     let display = display_selector_from_proto(request.selector)?;
     let captured = self
       .session
-      .display()
-      .capture(auv_driver::CaptureOptions {
+      .capture_display(auv_driver::CaptureOptions {
         display,
         resolution: capture_resolution_from_proto(request.resolution)?,
         ..Default::default()
@@ -2713,8 +2631,7 @@ impl DisplayService for LocalDisplayService {
     let region = rect_from_proto(request.region.ok_or_else(|| Status::invalid_argument("region is required"))?, "region")?;
     let captured = self
       .session
-      .display()
-      .capture_region(auv_driver::CaptureOptions {
+      .capture_display_region(auv_driver::CaptureOptions {
         display,
         region: Some(region),
         resolution: capture_resolution_from_proto(request.resolution)?,
@@ -2740,8 +2657,7 @@ impl DisplayService for LocalDisplayService {
     let display = display_selector_from_proto(request.selector)?;
     let captured = self
       .session
-      .display()
-      .capture(auv_driver::CaptureOptions {
+      .capture_display(auv_driver::CaptureOptions {
         display,
         ..Default::default()
       })
@@ -2749,7 +2665,6 @@ impl DisplayService for LocalDisplayService {
     let region = image_region_from_proto(request.region, request.screen_region, captured.capture.bounds)?;
     let matches = self
       .session
-      .vision()
       .find_text_in_capture_with_options(
         &captured.capture,
         &request.query,
@@ -2823,7 +2738,9 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   let accessibility = AccessibilityServiceServer::new(LocalAccessibilityService {
     session: session.clone(),
   });
-  let media_control = MediaServiceServer::new(LocalMediaService);
+  let media_control = MediaServiceServer::new(LocalMediaService {
+    session: session.clone(),
+  });
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   let overlay = OverlayServiceServer::new(LocalOverlayService {
     session: session.clone(),

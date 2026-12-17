@@ -206,7 +206,11 @@ concrete gRPC error-details schema is deferred to an implementation slice.
 The operation interface owns this local/remote selection and consistent developer
 experience; it does not own the underlying capability implementations or
 daemon lifecycle. `auv-api-client` remains the remote wire client and
-`auv-driver` remains the local Driver contract. Application code must not branch
+`auv-driver` remains the local Driver contract. Its session identity and independent
+subdomain capability traits are defined in `auv-driver-common`;
+`LocalDriverSession` delegates those traits without exposing a native session
+through `Deref`. Native-only extensions use explicit platform accessors. See
+[the driver capability facade](ai/references/driver/2026-12-17-driver-capability-facade.md). Application code must not branch
 between separate local and remote operation APIs merely because an executable
 is running directly or as a daemon-managed Runner. The `auv-core` package
 (imported as `auv` inside this workspace) is a thin SDK/interface, not an

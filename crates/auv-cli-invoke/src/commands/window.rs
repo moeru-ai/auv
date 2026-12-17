@@ -12,6 +12,7 @@ use auv_driver::overlay::{
   layers::Outline,
   style::{Insets, OutlineStyle},
 };
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 use auv_tracing::ArtifactMetadata;
 use clap::{Args, ValueEnum};
 use std::time::Duration;
@@ -94,7 +95,7 @@ pub async fn observe_windows() -> Result<Vec<auv_driver::Window>, crate::InvokeF
   #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    Ok(session.window().list().map_err(|error| error.to_string())?)
+    Ok(session.list_windows().map_err(|error| error.to_string())?)
   }
   #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
   {
@@ -215,10 +216,9 @@ async fn set_window_frame(input: InvokeCommandInput, args: SetWindowFrameArgs) -
     let window = super::input::resolve_local_window(&session, &input, args.title.as_deref())?;
     let (origin, size) = args.request(window.frame);
     let target = window.clone();
-    let result = super::input::run_cancellable_input(&input.cancellation, move || {
-      session.window().set_frame(&target, origin, size, Default::default())
-    })
-    .await?;
+    let result =
+      super::input::run_cancellable_input(&input.cancellation, move || session.set_window_frame(&target, origin, size, Default::default()))
+        .await?;
     Ok(window_mutation_output(&window, &result)?)
   }
   #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -279,8 +279,7 @@ async fn set_window_state(input: InvokeCommandInput, args: SetWindowStateArgs) -
     let window = super::input::resolve_local_window(&session, &input, args.title.as_deref())?;
     let (target, state) = (window.clone(), args.state.into());
     let result =
-      super::input::run_cancellable_input(&input.cancellation, move || session.window().set_state(&target, state, Default::default()))
-        .await?;
+      super::input::run_cancellable_input(&input.cancellation, move || session.set_window_state(&target, state, Default::default())).await?;
     Ok(window_mutation_output(&window, &result)?)
   }
   #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -318,8 +317,7 @@ async fn focus_window(input: InvokeCommandInput, args: FocusWindowArgs) -> crate
     let session = auv::local::open()?;
     let window = super::input::resolve_local_window(&session, &input, args.title.as_deref())?;
     let target = window.clone();
-    let result =
-      super::input::run_cancellable_input(&input.cancellation, move || session.window().focus(&target, Default::default())).await?;
+    let result = super::input::run_cancellable_input(&input.cancellation, move || session.focus_window(&target, Default::default())).await?;
     Ok(window_mutation_output(&window, &result)?)
   }
   #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -508,8 +506,8 @@ async fn capture_selected_window_recorded_with_session(
   session: &auv_driver::LocalDriverSession,
   selector: auv_driver::WindowSelector,
 ) -> Result<(WindowCapture, Option<ArtifactMetadata>), String> {
-  let window = session.window().resolve(selector).map_err(|error| error.to_string())?;
-  let capture = session.window().capture(&window).map_err(|error| error.to_string())?;
+  let window = session.resolve_window(selector).map_err(|error| error.to_string())?;
+  let capture = session.capture_window(&window).map_err(|error| error.to_string())?;
   // NOTICE: window is the selector snapshot; a Driver can refresh geometry
   // before capture. The captured region is authoritative in capture.bounds.
   // TODO: descriptor refresh remains deferred until an owner-approved result
@@ -869,19 +867,17 @@ async fn click_recognized_window_text_with_session(
   index: usize,
   options: auv_driver::ClickOptions,
 ) -> Result<WindowTextClick, crate::InvokeFailure> {
-  let window = session.window().resolve(selector).map_err(crate::InvokeFailure::from)?;
-  let capture = session.window().capture(&window).map_err(crate::InvokeFailure::from)?;
-  let matches = session
-    .vision()
-    .find_text_in_capture(&capture, &query, auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0))
-    .map_err(crate::InvokeFailure::from)?;
+  let window = session.resolve_window(selector).map_err(crate::InvokeFailure::from)?;
+  let capture = session.capture_window(&window).map_err(crate::InvokeFailure::from)?;
+  let matches =
+    session.find_text_in_capture(&capture, &query, auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0)).map_err(crate::InvokeFailure::from)?;
   if matches.matches.is_empty() {
     return Err(crate::InvokeFailure::new(crate::FailureCode::NotFound, format!("window.clickText did not find text {query:?}")));
   }
   let matched = selected_window_text_match(&matches, &query, index)?;
   let point = auv_driver::geometry::ScreenPoint::from(matched.action_point());
   let window_point = matched_window_point(&window, matched)?;
-  let action = session.window().click(&window, window_point, options.clone()).map_err(crate::InvokeFailure::from)?;
+  let action = session.click(&window, window_point, options.clone()).map_err(crate::InvokeFailure::from)?;
   emit_capture("auv.driver.window_ocr_source", &capture);
   Ok(WindowTextClick {
     window,
@@ -922,14 +918,14 @@ async fn recognize_window_text_with_session(
   use auv_driver::RelativeRect;
 
   cancellation.check().map_err(|error| error.to_string())?;
-  let window = session.window().resolve(selector).map_err(|error| error.to_string())?;
+  let window = session.resolve_window(selector).map_err(|error| error.to_string())?;
   let observe = || {
     let window = &window;
     let query = &query;
     async move {
-      let capture = session.window().capture(window).map_err(|error| error.to_string())?;
+      let capture = session.capture_window(window).map_err(|error| error.to_string())?;
       let matches =
-        session.vision().find_text_in_capture(&capture, query, RelativeRect::new(0.0, 0.0, 1.0, 1.0)).map_err(|error| error.to_string())?;
+        session.find_text_in_capture(&capture, query, RelativeRect::new(0.0, 0.0, 1.0, 1.0)).map_err(|error| error.to_string())?;
       // The ascription keeps this local OCR observation text-errors, which also
       // pins the shared wait helper's error type on this path.
       Ok::<_, String>((matches, capture))

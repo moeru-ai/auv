@@ -1,6 +1,7 @@
 use crate::{Inputs, ScrollDirection, SongListItem, SongListPage, SongListScanResult};
 use auv_driver::vision::TextRecognition;
 use auv_driver::{Size, WindowPoint};
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 use auv_view::{
   BoundaryConfidence, ParserDiagnostic, ScanAppContext, ScanWindowContext, ScrollBoundarySummary, ViewBounds, ViewRegionRecord,
 };
@@ -271,13 +272,11 @@ impl<'a> SongListScanner<'a> {
     auv_tracing::in_span!("auv.netease.song_list.read_viewport", || {
       let capture = self
         .session
-        .window()
-        .capture_with(&self.window, crate::window_capture_options())
+        .capture_window_with(&self.window, crate::window_capture_options())
         .map_err(|error| format!("song list capture failed: {error}"))?;
       crate::telemetry::capture_artifact("auv.netease.song_list.capture", &capture);
       let recognition = self
         .session
-        .vision()
         .recognize_text_in_capture_with_options(
           &capture,
           crate::bounds_to_ratio(self.region_bounds, &capture),
@@ -302,8 +301,7 @@ impl<'a> SongListScanner<'a> {
   fn capture_region_crop(&mut self) -> Result<RgbaImage, String> {
     let capture = self
       .session
-      .window()
-      .capture_with(&self.window, crate::window_capture_options())
+      .capture_window_with(&self.window, crate::window_capture_options())
       .map_err(|error| format!("song list seek capture failed: {error}"))?;
     Ok(crate::crop_image(&capture.image, self.region_bounds, capture.scale_factor))
   }
@@ -313,7 +311,6 @@ impl<'a> SongListScanner<'a> {
       WindowPoint::new(self.region_bounds.x + self.region_bounds.width * 0.5, self.region_bounds.y + self.region_bounds.height * 0.65);
     let result = self
       .session
-      .window()
       .scroll(
         &self.window,
         point,

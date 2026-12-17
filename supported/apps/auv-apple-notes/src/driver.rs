@@ -1,6 +1,8 @@
 use std::time::Duration;
 
+use auv_driver::KeyboardCapability as _;
 use auv_driver::LocalDriverSession;
+use auv_driver::WindowCapability as _;
 use auv_driver::{ActivationPolicy, App, InputActionResult, PasteTextOptions, PrepareForInputOptions, TextSubmit, Window, WindowSelector};
 use auv_driver_macos::MacosDriverSession;
 use serde::{Deserialize, Serialize};
@@ -62,7 +64,7 @@ impl MacosNotesDriver {
   }
 
   fn main_window(&self, app_id: &str) -> Result<Window, String> {
-    self.session.window().resolve(main_window_selector(app_id)).map_err(|error| error.to_string())
+    self.session.resolve_window(main_window_selector(app_id)).map_err(|error| error.to_string())
   }
 }
 
@@ -71,6 +73,7 @@ impl NotesDriver for MacosNotesDriver {
     let window = self.main_window(app_id)?;
     self
       .session
+      .macos()
       .window()
       .prepare_for_input(
         &window,
@@ -111,7 +114,6 @@ impl NotesDriver for MacosNotesDriver {
   ) -> Result<NoteActionResult, String> {
     let result = self
       .session
-      .input()
       .paste_text(PasteTextOptions {
         text: text.to_string(),
         replace_existing,

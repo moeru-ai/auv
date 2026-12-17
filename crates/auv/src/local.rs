@@ -144,7 +144,7 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
 #[cfg(target_os = "linux")]
 pub fn authorize_portal(state_root: Option<PathBuf>) -> DriverResult<()> {
   let session = driver(state_root)?.open_local()?;
-  session.permission().authorize_portals()
+  session.linux().permission().authorize_portals()
 }
 
 /// KDE has a separate application-level allow rule. Ordinary operations never

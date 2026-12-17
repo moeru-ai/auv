@@ -33,7 +33,7 @@ pub fn resolve_window(options: &ResolveOptions) -> Result<Option<Window>, String
   let session = auv_driver::open_local().map_err(|error| format!("failed to open Windows driver: {error}"))?;
 
   let by_process = WindowSelector::main_visible().owned_by(App::name(options.process_name.clone()));
-  match session.window().resolve(by_process) {
+  match session.resolve_window(by_process) {
     Ok(window) => return Ok(Some(window)),
     Err(DriverError::NotFound { .. }) => {}
     Err(error) => {
@@ -44,7 +44,7 @@ pub fn resolve_window(options: &ResolveOptions) -> Result<Option<Window>, String
   let mut titles = candidate_titles(options);
   titles.dedup();
   for title in titles {
-    match session.window().resolve(WindowSelector::title_contains(title)) {
+    match session.resolve_window(WindowSelector::title_contains(title)) {
       Ok(window) => return Ok(Some(window)),
       Err(DriverError::NotFound { .. }) => {}
       Err(error) => {

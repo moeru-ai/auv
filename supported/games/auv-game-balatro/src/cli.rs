@@ -464,8 +464,10 @@ pub enum CliError {
 }
 
 #[cfg(target_os = "macos")]
-fn open_macos_session() -> Result<auv_driver::LocalDriverSession, CliError> {
-  Ok(auv_driver::open_local()?)
+fn open_macos_session() -> Result<auv_driver_macos::MacosDriverSession, CliError> {
+  // NOTICE: this native workflow uses macOS preparation leases and positional
+  // click targets; shared capture/input users should use capability traits.
+  Ok(auv_driver::open_local()?.macos().clone())
 }
 
 pub fn run_from_env() -> Result<(), CliError> {

@@ -41,14 +41,11 @@ pub fn now_playing_state_output(state: &NowPlayingState) -> InvokeCommandResult 
 /// Reads the system now-playing state from this platform's media provider: MediaRemote on macOS,
 /// the current SMTC session on Windows. Linux has none and reports unsupported.
 pub async fn read_now_playing() -> Result<NowPlayingOutput, String> {
-  #[cfg(target_os = "windows")]
-  let state = auv_driver_windows::media::now_playing().map_err(|error| error.to_string())?;
-  // TODO(invoke-driver-failure-migration): on Linux, `MediaError::Unsupported` reaches the caller
-  // of this and `control_media` as `command_failed`, not `unsupported`. Both helpers also back the
-  // Runner's media service, so typing them belongs with the Runner route's refusals
-  // (`TODO(invoke-support-runner-route)`), not with the local-handler refusals.
-  #[cfg(not(target_os = "windows"))]
-  let state = auv_media_macos::now_playing().map_err(|error| error.to_string())?;
+  use auv_driver::MediaCapability as _;
+  // TODO(invoke-driver-failure-migration): Linux Unsupported still becomes
+  // command_failed through these string helpers. Preserve that invoke boundary
+  // until an owner-approved typed-failure migration covers the direct media route.
+  let state = auv_driver::open_local().and_then(|session| session.now_playing()).map_err(|error| error.to_string())?;
   Ok(build_now_playing_output(&state))
 }
 
@@ -139,11 +136,8 @@ async fn media_control_previous(input: InvokeCommandInput, _args: PreviousArgs) 
 
 /// Sends `command` through this platform's media provider and reports the state before and after.
 pub async fn control_media(command: MediaCommand) -> Result<MediaControlOutcome, String> {
-  #[cfg(target_os = "windows")]
-  let outcome = auv_driver_windows::media::control(command);
-  #[cfg(not(target_os = "windows"))]
-  let outcome = auv_media_macos::control(command);
-  outcome.map_err(|error| error.to_string())
+  use auv_driver::MediaCapability as _;
+  auv_driver::open_local().and_then(|session| session.control_media(command)).map_err(|error| error.to_string())
 }
 
 pub fn media_control_output(result: &MediaControlOutcome) -> InvokeCommandResult {

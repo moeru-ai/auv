@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
 use crate::Inputs;
 #[cfg(target_os = "macos")]
 use crate::run_live_scan;
@@ -17,6 +16,8 @@ use crate::{SongListScanResult, models::SongSource};
 use auv_driver::selector::{App, Window};
 #[cfg(target_os = "macos")]
 use auv_driver::{RelativeRect, Size};
+#[cfg(target_os = "macos")]
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewReuse {
@@ -316,17 +317,14 @@ impl LiveViewProvider {
   fn observe_window(&self, scope: ViewScope) -> Result<(ScreenView, MainView, PlayerView), String> {
     let session = auv_driver::open_local().map_err(|error| format!("live viewport driver open failed: {error}"))?;
     let window = session
-      .window()
-      .resolve(Window::main_visible().owned_by(App::id(self.inputs.app_id.clone())))
+      .resolve_window(Window::main_visible().owned_by(App::id(self.inputs.app_id.clone())))
       .map_err(|error| format!("live viewport target window not found: {error}"))?;
     let capture = session
-      .window()
-      .capture_with(&window, crate::window_capture_options())
+      .capture_window_with(&window, crate::window_capture_options())
       .map_err(|error| format!("live viewport window capture failed: {error}"))?;
 
     let (screen, main) = if scope.screen || scope.main {
       let recognition = session
-        .vision()
         .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), self.inputs.ocr_options.clone())
         .map_err(|error| format!("live viewport full-window OCR failed: {error}"))?;
       let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;

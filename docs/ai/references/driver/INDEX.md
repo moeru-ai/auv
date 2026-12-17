@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **88**
+Count: **89**
+
+- [`2026-12-17-driver-capability-facade.md`](2026-12-17-driver-capability-facade.md): explicit subdomain traits, local facade delegation, media error ownership, native extensions, and retained OS dependencies; compile/unit evidence only.
 
 - [`2026-11-03-windows-dpi-awareness.md`](2026-11-03-windows-dpi-awareness.md): issue #460 fix: `auv.exe` declares per-monitor-v2 DPI awareness in its manifest, the driver never changes a host's awareness (warns instead), tests and evals opt in; `PrintWindow` bitmap sized at the window DPI; before/after live numbers at 150%.
 

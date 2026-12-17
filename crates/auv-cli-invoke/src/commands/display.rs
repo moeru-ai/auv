@@ -3,6 +3,7 @@ use crate::{
   InvokeReportValue, invoke_command,
 };
 use auv_cli_common::{TableRow, outputs::formats::table::TableOptions};
+use auv_driver::DisplayCapability as _;
 use clap::Args;
 
 use auv_tracing::ArtifactMetadata;
@@ -111,7 +112,7 @@ async fn capture_primary_display_recorded() -> Result<(auv_driver::DisplayCaptur
 async fn capture_primary_display_recorded_with_session(
   session: &auv_driver::LocalDriverSession,
 ) -> Result<(auv_driver::DisplayCapture, Option<ArtifactMetadata>), String> {
-  let result = session.display().capture(auv_driver::CaptureOptions::default()).map_err(|error| error.to_string())?;
+  let result = session.capture_display(auv_driver::CaptureOptions::default()).map_err(|error| error.to_string())?;
   let artifact = emit_capture_with_receipt("auv.driver.display_capture", &result.capture).await;
   Ok((result, artifact))
 }
@@ -148,7 +149,7 @@ pub async fn observe_displays() -> Result<auv_driver::ObservedDisplays, String> 
   #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    session.display().list().map_err(|error| error.to_string())
+    session.list_displays().map_err(|error| error.to_string())
   }
   #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
   {

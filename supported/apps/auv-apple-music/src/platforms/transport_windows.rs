@@ -108,6 +108,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
+  use auv_driver::KeyboardCapability as _;
   use std::time::Duration;
 
   use auv_driver::input::KeyPressOptions;
@@ -131,7 +132,7 @@ mod platform {
       settle: Duration::from_millis(inputs.settle_ms),
     };
 
-    session.input().press_key(opts).map_err(|e| format!("media key '{key}' failed: {e}"))?;
+    session.press_key(opts).map_err(|e| format!("media key '{key}' failed: {e}"))?;
 
     diagnostics.push(format!("sent media key: {key}"));
 

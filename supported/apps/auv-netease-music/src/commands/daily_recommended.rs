@@ -1,9 +1,10 @@
 use crate::*;
 
-#[cfg(target_os = "macos")]
 use crate::telemetry::{DailyRecommendedInputDelivered, DailyRecommendedPlayAllChecked};
 #[cfg(target_os = "macos")]
 use auv_driver::{InputActionResult, WindowInput as _};
+#[cfg(target_os = "macos")]
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 
 #[cfg(target_os = "macos")]
 #[derive(serde::Serialize)]
@@ -114,7 +115,7 @@ pub(crate) fn scan_daily_recommended_songs(inputs: &Inputs) -> Result<SongListSc
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let app = App::id(inputs.app_id.clone());
   let window =
-    session.window().resolve(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
+    session.resolve_window(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
 
   let mut run = DailyRecommendedRun {
     session,
@@ -142,7 +143,7 @@ pub fn run_daily_recommended_play(inputs: &DailyRecommendedPlayInputs) -> Result
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let app = App::id(inputs.app_id.clone());
   let window =
-    session.window().resolve(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
+    session.resolve_window(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
 
   let app_context = ScanAppContext {
     app_id: window.application_id.clone().or_else(|| Some(inputs.app_id.clone())),
@@ -200,7 +201,7 @@ impl DailyRecommendedRun<'_> {
     let bounds = broad_sidebar_probe_bounds(window_size);
     let anchor = WindowPoint::new(bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.45);
     for index in 0..self.inputs.max_top_scrolls {
-      match self.session.window().scroll(
+      match self.session.scroll(
         &self.window,
         anchor,
         Scroll::new(0.0, -self.inputs.top_scroll_amount),
@@ -232,13 +233,11 @@ impl DailyRecommendedRun<'_> {
     let action_id = action.action_id();
     let capture = self
       .session
-      .window()
-      .capture_with(&self.window, crate::window_capture_options())
+      .capture_window_with(&self.window, crate::window_capture_options())
       .map_err(|error| format!("{action_id}: capture failed: {error}"))?;
     crate::telemetry::capture_artifact(action.capture_purpose(), &capture);
     let recognition = self
       .session
-      .vision()
       .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), self.inputs.ocr_options.clone())
       .map_err(|error| format!("{action_id}: OCR failed: {error}"))?;
     let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -253,6 +252,7 @@ impl DailyRecommendedRun<'_> {
     );
     let result = self
       .session
+      .macos()
       .window()
       .click_target(&target, daily_recommended_window_click_options())
       .map_err(|error| format!("{action_id}: click failed: {error}"))?;
@@ -272,13 +272,11 @@ impl DailyRecommendedRun<'_> {
     let action_id = action.action_id();
     let capture = self
       .session
-      .window()
-      .capture_with(&self.window, crate::window_capture_options())
+      .capture_window_with(&self.window, crate::window_capture_options())
       .map_err(|error| format!("{action_id}: capture failed: {error}"))?;
     crate::telemetry::capture_artifact(action.capture_purpose(), &capture);
     let recognition = self
       .session
-      .vision()
       .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), self.inputs.ocr_options.clone())
       .map_err(|error| format!("{action_id}: OCR failed: {error}"))?;
     let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -293,6 +291,7 @@ impl DailyRecommendedRun<'_> {
     );
     let delivery = self
       .session
+      .macos()
       .window()
       .click_target(
         &target,
@@ -339,13 +338,11 @@ impl DailyRecommendedRun<'_> {
   fn find_daily_recommended_card(&mut self) -> Result<Option<auv_driver::Positioned<auv_driver::vision::RecognizedText>>, String> {
     let capture = self
       .session
-      .window()
-      .capture_with(&self.window, crate::window_capture_options())
+      .capture_window_with(&self.window, crate::window_capture_options())
       .map_err(|error| format!("daily recommended card capture failed: {error}"))?;
     crate::telemetry::capture_artifact(DailyRecommendedClick::OpenDailyRecommendedCard.capture_purpose(), &capture);
     let recognition = self
       .session
-      .vision()
       .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), self.inputs.ocr_options.clone())
       .map_err(|error| format!("daily recommended card OCR failed: {error}"))?;
     let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -367,6 +364,7 @@ impl DailyRecommendedRun<'_> {
     target.position.point = daily_recommended_card_click_point(bounds);
     let result = self
       .session
+      .macos()
       .window()
       .click_target(&target, daily_recommended_window_click_options())
       .map_err(|error| format!("daily recommended card body click failed: {error}"))?;
@@ -439,13 +437,11 @@ impl DailyRecommendedRun<'_> {
     auv_tracing::in_span!("auv.netease.daily_recommended.play_all_visibility", || {
       let capture = self
         .session
-        .window()
-        .capture_with(&self.window, crate::window_capture_options())
+        .capture_window_with(&self.window, crate::window_capture_options())
         .map_err(|error| format!("daily recommended fallback capture failed: {error}"))?;
       crate::telemetry::capture_artifact("auv.netease.daily_recommended.play_all_visibility_capture", &capture);
       let recognition = self
         .session
-        .vision()
         .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), self.inputs.ocr_options.clone())
         .map_err(|error| format!("daily recommended fallback OCR failed: {error}"))?;
       let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -476,8 +472,7 @@ impl DailyRecommendedRun<'_> {
     auv_tracing::in_span!("auv.netease.daily_recommended.icon_verification", || {
       let capture = self
         .session
-        .window()
-        .capture_with(&self.window, crate::window_capture_options())
+        .capture_window_with(&self.window, crate::window_capture_options())
         .map_err(|error| format!("post-click icon capture failed: {error}"))?;
       crate::telemetry::capture_artifact("auv.netease.daily_recommended.icon_verification_capture", &capture);
       // Templates come from 1x captures, so match at one pixel per point.
@@ -528,14 +523,12 @@ impl DailyRecommendedRun<'_> {
     auv_tracing::in_span!("auv.netease.daily_recommended.playback_verification", || {
       let capture = self
         .session
-        .window()
-        .capture_with(&self.window, crate::window_capture_options())
+        .capture_window_with(&self.window, crate::window_capture_options())
         .map_err(|error| format!("post-click playback-state capture failed: {error}"))?;
       crate::telemetry::capture_artifact("auv.netease.daily_recommended.playback_verification_capture", &capture);
       let control_state = classify_bottom_playback_control_state(&capture.image, capture.scale_factor);
       let bottom_text = self
         .session
-        .vision()
         .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.88, 0.46, 0.12), self.inputs.ocr_options.clone())
         .ok()
         .map(|recognition| recognition.text.trim().to_string())

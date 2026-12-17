@@ -1,5 +1,7 @@
 use crate::{CommandGroup, InvokeCommandInput, InvokeCommandOutput, InvokeCommandResult, artifact::emit_prepared, invoke_command};
 use crate::{InvokeReport, InvokeReportField};
+use auv_driver::KeyboardCapability as _;
+use auv_driver::{AccessibilityCapability as _, DisplayCapability as _, PointerCapability as _, WindowCapability as _};
 use auv_tracing::{Attributes, ByteLength, NewArtifact};
 use clap::{Args, ValueEnum};
 use futures_util::io::Cursor as AsyncCursor;
@@ -58,7 +60,7 @@ async fn pointer_position(input: InvokeCommandInput, _args: PointerPositionArgs)
   #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    pointer_position_output(session.input().current_position().map_err(|error| error.to_string())?)
+    pointer_position_output(session.current_position().map_err(|error| error.to_string())?)
   }
   #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
   {
@@ -112,7 +114,7 @@ async fn move_mouse(input: InvokeCommandInput, args: MoveMouseArgs) -> InvokeCom
   #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let action = session.input().move_to(point.point()).map_err(|error| error.to_string())?;
+    let action = session.move_to(point.point()).map_err(|error| error.to_string())?;
     emit_input_action_result(&action);
     mouse_move_output(MouseMoveResult {
       point,
@@ -216,7 +218,7 @@ async fn scroll_point(input: InvokeCommandInput, args: ScreenScrollArgs) -> Invo
   #[cfg(any(target_os = "linux", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let action = session.input().scroll_at(point, scroll, settle).map_err(|error| error.to_string())?;
+    let action = session.scroll_at(point, scroll, settle).map_err(|error| error.to_string())?;
     emit_input_action_result(&action);
     scroll_point_output(ScrollPointResult {
       point: ScreenPoint::new(point.x, point.y),
@@ -308,7 +310,7 @@ pub async fn focus_text(
     } else {
       auv_driver::AxTextSelector::Path(candidate)
     };
-    Ok(session.accessibility().focus_text(auv_driver::FocusTextOptions {
+    Ok(session.focus_text(auv_driver::FocusTextOptions {
       app,
       selector,
       expected_role,
@@ -350,7 +352,7 @@ pub async fn type_text_into_active_control(text: String) -> Result<auv_driver::I
   #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let result = session.input().type_text(&text, auv_driver::TypeTextOptions::default()).map_err(|error| error.to_string())?;
+    let result = session.type_text(&text, auv_driver::TypeTextOptions::default()).map_err(|error| error.to_string())?;
     emit_input_action_result(&result);
     Ok(result)
   }
@@ -391,7 +393,6 @@ pub async fn paste_text_into_active_control(text: String) -> Result<auv_driver::
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
     let result = session
-      .input()
       .paste_text(auv_driver::PasteTextOptions {
         text,
         ..auv_driver::PasteTextOptions::default()
@@ -508,12 +509,12 @@ async fn execute_hold_keys(
       keys,
       ..Default::default()
     };
-    session.input().input_keyboard(&target, vec![auv_driver::KeyboardInput::PressKeys { options, policy }], true)?;
+    session.input_keyboard(&target, vec![auv_driver::KeyboardInput::PressKeys { options, policy }], true)?;
     return targeted_keyboard_output(None).map_err(Into::into);
   }
 
   // Dropping the invoke future wakes the held-key wait, including RPC cancellation.
-  let action = run_cancellable_input(&input.cancellation, move || session.input().hold_keys(&target, keys, policy, duration)).await?;
+  let action = run_cancellable_input(&input.cancellation, move || session.hold_keys(&target, keys, policy, duration)).await?;
   targeted_keyboard_output(Some(&action)).map_err(Into::into)
 }
 
@@ -808,7 +809,7 @@ async fn click_point(input: InvokeCommandInput, args: ClickPointArgs) -> InvokeC
           input.cancellation.check().map_err(|error| error.to_string())?;
           let session = auv::local::open().map_err(|error| error.to_string())?;
           let action =
-            session.input().click_at(screen_point.point(), click.button, click.click, click.modifiers).map_err(|error| error.to_string())?;
+            session.click_at(screen_point.point(), click.button, click.click, click.modifiers).map_err(|error| error.to_string())?;
           emit_input_action_result(&action);
           Some(action)
         };
@@ -827,10 +828,10 @@ async fn click_point(input: InvokeCommandInput, args: ClickPointArgs) -> InvokeC
         let target = input.target.as_ref().expect("window-relative target validated");
         let window = match target {
           crate::ExecutionTarget::Application { id } => {
-            session.window().resolve(click_window_selector(id, args.title.as_deref())).map_err(|error| error.to_string())?
+            session.resolve_window(click_window_selector(id, args.title.as_deref())).map_err(|error| error.to_string())?
           }
           crate::ExecutionTarget::Window { id } => {
-            auv_driver::find_window(session.window().list().map_err(|error| error.to_string())?, id).map_err(|error| error.to_string())?
+            auv_driver::find_window(session.list_windows().map_err(|error| error.to_string())?, id).map_err(|error| error.to_string())?
           }
           crate::ExecutionTarget::Display { .. } => unreachable!("target/basis validated"),
         };
@@ -845,7 +846,7 @@ async fn click_point(input: InvokeCommandInput, args: ClickPointArgs) -> InvokeC
           None
         } else {
           input.cancellation.check().map_err(|error| error.to_string())?;
-          let action = session.window().click(&window, window_point, click).map_err(|error| error.to_string())?;
+          let action = session.click(&window, window_point, click).map_err(|error| error.to_string())?;
           emit_input_action_result(&action);
           Some(action)
         };
@@ -865,8 +866,7 @@ async fn click_point(input: InvokeCommandInput, args: ClickPointArgs) -> InvokeC
           unreachable!("target/basis validated")
         };
         let display = session
-          .display()
-          .list()
+          .list_displays()
           .map_err(|error| error.to_string())?
           .displays
           .into_iter()
@@ -879,7 +879,7 @@ async fn click_point(input: InvokeCommandInput, args: ClickPointArgs) -> InvokeC
         } else {
           input.cancellation.check().map_err(|error| error.to_string())?;
           let action =
-            session.input().click_at(screen_point.point(), click.button, click.click, click.modifiers).map_err(|error| error.to_string())?;
+            session.click_at(screen_point.point(), click.button, click.click, click.modifiers).map_err(|error| error.to_string())?;
           emit_input_action_result(&action);
           Some(action)
         };
@@ -1164,8 +1164,8 @@ async fn execute_drag(input: &InvokeCommandInput, plan: DragPlan) -> crate::Invo
     RelativeToArg::Window | RelativeToArg::Screen => {
       let session = session.as_ref().expect("window resolution opens a session");
       let window = match input.target.as_ref().expect("window-relative target validated") {
-        crate::ExecutionTarget::Application { id } => session.window().resolve(click_window_selector(id, plan.title.as_deref()))?,
-        crate::ExecutionTarget::Window { id } => auv_driver::find_window(session.window().list()?, id)?,
+        crate::ExecutionTarget::Application { id } => session.resolve_window(click_window_selector(id, plan.title.as_deref()))?,
+        crate::ExecutionTarget::Window { id } => auv_driver::find_window(session.list_windows()?, id)?,
         crate::ExecutionTarget::Display { .. } => unreachable!("target/basis validated"),
       };
       let (start, end) = plan.window_screen_points(window.frame)?;
@@ -1178,7 +1178,7 @@ async fn execute_drag(input: &InvokeCommandInput, plan: DragPlan) -> crate::Invo
         unreachable!("target/basis validated")
       };
       let session = session.as_ref().expect("display resolution opens a session");
-      let display = session.display().list()?.displays.into_iter().find(|display| display.id == *id).ok_or_else(|| {
+      let display = session.list_displays()?.displays.into_iter().find(|display| display.id == *id).ok_or_else(|| {
         crate::InvokeFailure::new(crate::FailureCode::NotFound, format!("input.dragMouse could not find display target {id:?}"))
       })?;
       let (start, end) = plan.screen_points(display.frame, "display")?;
@@ -1200,9 +1200,9 @@ async fn execute_drag(input: &InvokeCommandInput, plan: DragPlan) -> crate::Invo
   let (point, action) = match result.window.clone() {
     Some(window) => {
       let policy = plan.policy.unwrap_or_default();
-      run_cancellable_input(&input.cancellation, move || session.window().drag(&window, movement, button, policy)).await?
+      run_cancellable_input(&input.cancellation, move || session.drag(&window, movement, button, policy)).await?
     }
-    None => run_cancellable_input(&input.cancellation, move || session.input().drag_mouse(movement, button)).await?,
+    None => run_cancellable_input(&input.cancellation, move || session.drag_mouse(movement, button)).await?,
   };
   emit_input_action_result(&action);
   result.final_point = Some(ScreenPoint::new(point.x, point.y));
@@ -1512,12 +1512,11 @@ async fn execute_scroll(input: &InvokeCommandInput, plan: ScrollPlan) -> crate::
   let action = match plan.motion {
     Some(motion) => {
       let completed =
-        run_cancellable_input(&input.cancellation, move || session.window().scroll_motion(&window, point, &motion, options, &mut |_| {}))
-          .await?;
+        run_cancellable_input(&input.cancellation, move || session.scroll_motion(&window, point, &motion, options, &mut |_| {})).await?;
       result.delivered = Some(completed.delivered);
       completed.action
     }
-    None => run_cancellable_input(&input.cancellation, move || session.window().scroll(&window, point, scroll, options)).await?,
+    None => run_cancellable_input(&input.cancellation, move || session.scroll(&window, point, scroll, options)).await?,
   };
   emit_input_action_result(&action);
   result.action = Some(action);
@@ -1533,8 +1532,8 @@ pub(super) fn resolve_local_window(
   title: Option<&str>,
 ) -> Result<auv_driver::Window, crate::InvokeFailure> {
   match input.target.as_ref().expect("window target validated") {
-    crate::ExecutionTarget::Application { id } => Ok(session.window().resolve(click_window_selector(id, title))?),
-    crate::ExecutionTarget::Window { id } => Ok(auv_driver::find_window(session.window().list()?, id)?),
+    crate::ExecutionTarget::Application { id } => Ok(session.resolve_window(click_window_selector(id, title))?),
+    crate::ExecutionTarget::Window { id } => Ok(auv_driver::find_window(session.list_windows()?, id)?),
     crate::ExecutionTarget::Display { .. } => unreachable!("target validated"),
   }
 }
@@ -2051,7 +2050,7 @@ fn execute_keyboard(input: &InvokeCommandInput, keyboard: Vec<auv_driver::Keyboa
   let target = local_keyboard_target(input, &session)?;
 
   input.cancellation.check().map_err(|error| error.to_string())?;
-  let result = session.input().input_keyboard(&target, keyboard, input.dry_run).map_err(Into::into);
+  let result = session.input_keyboard(&target, keyboard, input.dry_run).map_err(Into::into);
   keyboard_output(input, result)
 }
 
@@ -2064,7 +2063,7 @@ fn local_keyboard_target(
     None => auv_driver::InputTarget::Foreground,
     Some(crate::ExecutionTarget::Application { id }) => auv_driver::InputTarget::Application { id: id.clone() },
     Some(crate::ExecutionTarget::Window { id }) => {
-      auv_driver::InputTarget::Window(session.window().list()?.into_iter().find(|window| window.reference.id == *id).ok_or_else(|| {
+      auv_driver::InputTarget::Window(session.list_windows()?.into_iter().find(|window| window.reference.id == *id).ok_or_else(|| {
         auv_driver::DriverError::NotFound {
           target: format!("window:{id}"),
         }

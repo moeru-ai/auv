@@ -56,7 +56,11 @@ pub use scroll_stream::{
   ScrollStreamStopReason, ScrollVelocity,
 };
 pub use selector::{App, AppSelector, TextMatcher, WindowSelector};
-pub use traits::{Driver, DriverDescriptor, DriverSession, PlatformKind};
+pub use traits::{
+  AccessibilityCapability, ApplicationCapability, ClipboardCapability, DisplayCapability, Driver, DriverDescriptor, DriverSession,
+  KeyboardCapability, MediaCapability, OverlayCapability, PermissionCapability, PlatformKind, PointerCapability, VisionCapability,
+  WindowCapability,
+};
 pub use vision::{ImageMatch, ImageMatchResult, OcrMatch, OcrMatches, RecognizedText, TextRecognition, TextRecognitionOptions};
 pub use window::{
   ObservedWindows, Window, WindowDesktop, WindowListFilter, WindowMutationAttempt, WindowMutationCandidate, WindowMutationKind,

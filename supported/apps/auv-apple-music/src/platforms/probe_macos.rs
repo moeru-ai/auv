@@ -3,6 +3,7 @@
 //! Bounded search-field discovery plus toolbar reachability diagnostics. See
 //! `docs/ai/references/apps/apple-music/2026-07-15-apple-music-macos-ax-probe.md`.
 
+use auv_driver::ApplicationCapability as _;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -113,8 +114,7 @@ fn run_probe_macos(inputs: &ProbeInputs) -> Result<ProbeResult, String> {
 
   // Step 1: activate Music.app
   session
-    .applications()
-    .activate(&inputs.bundle_id, Duration::from_millis(inputs.activate_settle_ms))
+    .activate_application(&inputs.bundle_id, Duration::from_millis(inputs.activate_settle_ms))
     .map_err(|error| format!("Music.app activation failed: {error}"))?;
   result.activated = true;
 

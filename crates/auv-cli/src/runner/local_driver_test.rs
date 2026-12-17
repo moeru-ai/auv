@@ -294,7 +294,7 @@ async fn shared_accessibility_service_preserves_windows_missing_app_and_path_ref
 
 #[test]
 fn now_playing_mapper_preserves_owner_state_and_optional_presence() {
-  let mapped = now_playing_to_proto(auv_media_macos::NowPlayingState {
+  let mapped = now_playing_to_proto(auv_driver::media::NowPlayingState {
     present: true,
     is_playing: true,
     source_bundle_id: Some("com.apple.Music".to_string()),
@@ -328,21 +328,21 @@ fn now_playing_mapper_rejects_non_finite_backend_numbers() {
   for (field, state) in [
     (
       "duration_seconds",
-      auv_media_macos::NowPlayingState {
+      auv_driver::media::NowPlayingState {
         duration_seconds: Some(f64::NAN),
         ..Default::default()
       },
     ),
     (
       "elapsed_seconds",
-      auv_media_macos::NowPlayingState {
+      auv_driver::media::NowPlayingState {
         elapsed_seconds: Some(f64::INFINITY),
         ..Default::default()
       },
     ),
     (
       "playback_rate",
-      auv_media_macos::NowPlayingState {
+      auv_driver::media::NowPlayingState {
         playback_rate: Some(f64::NEG_INFINITY),
         ..Default::default()
       },
@@ -356,14 +356,13 @@ fn now_playing_mapper_rejects_non_finite_backend_numbers() {
 
 #[test]
 fn unsupported_media_backend_maps_to_unimplemented() {
-  assert_eq!(media_status(auv_media_macos::MediaError::Unsupported).code(), tonic::Code::Unimplemented);
+  assert_eq!(driver_status(auv_driver::DriverError::unsupported("media")).code(), tonic::Code::Unimplemented);
 }
 
 #[test]
 fn uncertain_media_control_failure_is_not_exposed_as_retryable_unavailable() {
-  let status = media_control_status(auv_media_macos::MediaError::Native {
+  let status = media_control_status(auv_driver::DriverError::Backend {
     message: "verification read failed".to_string(),
-    recovery_hint: "inspect state before retrying".to_string(),
   });
   assert_eq!(status.code(), tonic::Code::Unknown);
   assert!(status.message().contains("do not retry automatically"));
@@ -372,7 +371,7 @@ fn uncertain_media_control_failure_is_not_exposed_as_retryable_unavailable() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_uncertain_media_control_failure_is_not_exposed_as_retryable_unavailable() {
-  let status = windows_media_control_status(auv_driver::DriverError::Backend {
+  let status = media_control_status(auv_driver::DriverError::Backend {
     message: "the media session refused the play command".to_string(),
   });
   assert_eq!(status.code(), tonic::Code::Unknown);
@@ -382,7 +381,7 @@ fn windows_uncertain_media_control_failure_is_not_exposed_as_retryable_unavailab
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_not_found_media_session_maps_to_not_found() {
-  let status = windows_media_control_status(auv_driver::DriverError::NotFound {
+  let status = media_control_status(auv_driver::DriverError::NotFound {
     target: "an active media session".to_string(),
   });
   assert_eq!(status.code(), tonic::Code::NotFound);
@@ -391,7 +390,7 @@ fn windows_not_found_media_session_maps_to_not_found() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_unsupported_media_backend_maps_to_unimplemented() {
-  let status = windows_media_control_status(auv_driver::DriverError::unsupported("media controls"));
+  let status = media_control_status(auv_driver::DriverError::unsupported("media controls"));
   assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
@@ -412,7 +411,9 @@ async fn live_windows_runner_media_control_parity() {
 
   let server_handle = tokio::spawn(async move {
     let _ = tonic::transport::Server::builder()
-      .add_service(MediaServiceServer::new(LocalMediaService))
+      .add_service(MediaServiceServer::new(LocalMediaService {
+        session: auv_driver::open_local().unwrap(),
+      }))
       .serve_with_shutdown(local_addr, async {
         let _ = shutdown_rx.await;
       })
@@ -730,22 +731,22 @@ async fn live_windows_runner_media_control_parity() {
 
 #[test]
 fn media_control_outcome_mapper_preserves_before_after_and_verification() {
-  let before = auv_media_macos::NowPlayingState {
+  let before = auv_driver::media::NowPlayingState {
     present: true,
     title: Some("Before".to_string()),
     is_playing: false,
     ..Default::default()
   };
-  let after = auv_media_macos::NowPlayingState {
+  let after = auv_driver::media::NowPlayingState {
     present: true,
     title: Some("After".to_string()),
     is_playing: true,
     ..Default::default()
   };
-  let mapped = media_control_outcome_to_proto(auv_media_macos::output::MediaControlOutcome {
+  let mapped = media_control_outcome_to_proto(auv_driver::media::MediaControlOutcome {
     command: "play",
-    before: auv_media_macos::output::build_now_playing_output(&before),
-    after: auv_media_macos::output::build_now_playing_output(&after),
+    before: auv_driver::media::build_now_playing_output(&before),
+    after: auv_driver::media::build_now_playing_output(&after),
     verified: true,
   })
   .expect("valid outcome");
@@ -1162,7 +1163,7 @@ fn keyboard_press_request(key: &str, count: u32) -> proto::KeyboardInput {
 #[cfg(target_os = "macos")]
 async fn targeted_keyboard_rpc_rejects_changed_window_owner() {
   let session = auv_driver::open_local().unwrap();
-  let window = session.window().list().unwrap().into_iter().find(|window| window.process_id.is_some()).unwrap();
+  let window = session.list_windows().unwrap().into_iter().find(|window| window.process_id.is_some()).unwrap();
   let service = LocalInputService { session };
   for dry_run in [false, true] {
     let error = service

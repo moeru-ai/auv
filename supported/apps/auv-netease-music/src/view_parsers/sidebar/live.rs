@@ -1,7 +1,8 @@
 use crate::*;
 
-#[cfg(target_os = "macos")]
 use auv_driver::WindowInput as _;
+#[cfg(target_os = "macos")]
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run_live_scan(_inputs: &Inputs) -> Result<PlaylistSidebarScan, String> {
@@ -66,7 +67,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
     }
   };
   let app = App::id(inputs.app_id.clone());
-  let window = match session.window().resolve(Window::main_visible().owned_by(app)) {
+  let window = match session.resolve_window(Window::main_visible().owned_by(app)) {
     Ok(window) => window,
     Err(error) => {
       return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -96,7 +97,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
   let mut pre_scan_diagnostics = Vec::new();
   let mut pre_scan_known_limits = Vec::new();
 
-  let mut capture = match session.window().capture_with(&window, crate::window_capture_options()) {
+  let mut capture = match session.capture_window_with(&window, crate::window_capture_options()) {
     Ok(capture) => capture,
     Err(error) => {
       return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -113,8 +114,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
     }
   };
   let full_window = RelativeRect::new(0.0, 0.0, 1.0, 1.0);
-  let mut full_recognition = match session.vision().recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone())
-  {
+  let mut full_recognition = match session.recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
     Ok(recognition) => recognition.relative_to(&capture).map_err(|error| error.to_string())?,
     Err(error) => {
       return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -159,7 +159,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
       if inputs.scroll_settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(inputs.scroll_settle_ms));
       }
-      capture = match session.window().capture_with(&window, crate::window_capture_options()) {
+      capture = match session.capture_window_with(&window, crate::window_capture_options()) {
         Ok(capture) => capture,
         Err(error) => {
           return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -175,7 +175,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
           ));
         }
       };
-      full_recognition = match session.vision().recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
+      full_recognition = match session.recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
         Ok(recognition) => recognition.relative_to(&capture).map_err(|error| error.to_string())?,
         Err(error) => {
           return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -220,7 +220,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
     } = top_probe;
     session = probe_session;
 
-    capture = match session.window().capture_with(&window, crate::window_capture_options()) {
+    capture = match session.capture_window_with(&window, crate::window_capture_options()) {
       Ok(capture) => capture,
       Err(error) => {
         return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -236,7 +236,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
         ));
       }
     };
-    full_recognition = match session.vision().recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
+    full_recognition = match session.recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
       Ok(recognition) => recognition.relative_to(&capture).map_err(|error| error.to_string())?,
       Err(error) => {
         return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -284,7 +284,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
         if inputs.scroll_settle_ms > 0 {
           std::thread::sleep(std::time::Duration::from_millis(inputs.scroll_settle_ms));
         }
-        capture = match session.window().capture_with(&window, crate::window_capture_options()) {
+        capture = match session.capture_window_with(&window, crate::window_capture_options()) {
           Ok(capture) => capture,
           Err(error) => {
             return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -300,7 +300,7 @@ fn run_live_scan_inner(inputs: &Inputs, query: Option<&str>) -> Result<PlaylistS
             ));
           }
         };
-        full_recognition = match session.vision().recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
+        full_recognition = match session.recognize_text_in_capture_with_options(&capture, full_window, inputs.ocr_options.clone()) {
           Ok(recognition) => recognition.relative_to(&capture).map_err(|error| error.to_string())?,
           Err(error) => {
             return Ok(PlaylistSidebarScan::empty_with_diagnostic(
@@ -401,24 +401,24 @@ struct LiveSidebarObserver {
 #[cfg(target_os = "macos")]
 impl LiveSidebarObserver {
   fn capture_viewport(&mut self, viewport_index: usize) -> Result<(RgbaImage, f64, TextRecognition, SidebarViewport), ParserDiagnostic> {
-    let capture = self.session.window().capture_with(&self.window, crate::window_capture_options()).map_err(|error| ParserDiagnostic {
+    let capture = self.session.capture_window_with(&self.window, crate::window_capture_options()).map_err(|error| ParserDiagnostic {
       code: "window_capture_failed".to_string(),
       message: error.to_string(),
       node_id: None,
     })?;
-    let sidebar_recognition =
-      self.session.vision().recognize_text_in_capture_with_options(&capture, self.sidebar_ratio, self.ocr_options.clone()).map_err(
-        |error| ParserDiagnostic {
-          code: "sidebar_ocr_failed".to_string(),
-          message: error.to_string(),
-          node_id: None,
-        },
-      )?;
+    let sidebar_recognition = self
+      .session
+      .recognize_text_in_capture_with_options(&capture, self.sidebar_ratio, self.ocr_options.clone())
+      .map_err(|error| ParserDiagnostic {
+        code: "sidebar_ocr_failed".to_string(),
+        message: error.to_string(),
+        node_id: None,
+      })?;
     let sidebar_region_count = sidebar_recognition.regions.len();
     let numeric_query = self.ls_query.as_deref().is_some_and(crate::view_parsers::sidebar::parse::is_single_ascii_digit_query);
     let recognition = if numeric_query && sidebar_region_count == 0 {
       let full_window = RelativeRect::new(0.0, 0.0, 1.0, 1.0);
-      self.session.vision().recognize_text_in_capture_with_options(&capture, full_window, self.ocr_options.clone()).map_err(|error| {
+      self.session.recognize_text_in_capture_with_options(&capture, full_window, self.ocr_options.clone()).map_err(|error| {
         ParserDiagnostic {
           code: "sidebar_ocr_full_window_failed".to_string(),
           message: error.to_string(),
@@ -537,7 +537,7 @@ impl SidebarScanReader for LiveSidebarObserver {
 
   fn observe_scroll_seek(&mut self, viewport_index: usize) -> Result<SidebarViewport, ParserDiagnostic> {
     std::thread::sleep(std::time::Duration::from_millis(LIVE_FAST_SEEK_SAMPLE_INTERVAL_MS));
-    let capture = self.session.window().capture_with(&self.window, crate::window_capture_options()).map_err(|error| ParserDiagnostic {
+    let capture = self.session.capture_window_with(&self.window, crate::window_capture_options()).map_err(|error| ParserDiagnostic {
       code: "window_capture_failed".to_string(),
       message: error.to_string(),
       node_id: None,
@@ -586,7 +586,6 @@ impl LiveSidebarObserver {
     let anchor = crate::view_parsers::sidebar::sidebar_scroll_anchor(self.sidebar_bounds).0;
     let result = self
       .session
-      .window()
       .scroll(
         &self.window,
         WindowPoint::new(anchor.x, anchor.y),

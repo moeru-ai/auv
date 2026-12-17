@@ -1,3 +1,4 @@
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
@@ -383,7 +384,7 @@ fn misclassified_target_evidence(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn capture_sidebar_target_probe(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   window: &auv_driver::Window,
   sidebar_bounds: ViewBounds,
   inputs: &crate::Inputs,
@@ -394,13 +395,11 @@ pub(crate) fn capture_sidebar_target_probe(
   previous_sidebar_crop: &mut Option<RgbaImage>,
 ) -> Result<SidebarTargetProbeOutcome, String> {
   let capture = session
-    .window()
-    .capture_with(window, crate::window_capture_options())
+    .capture_window_with(window, crate::window_capture_options())
     .map_err(|error| format!("sidebar target probe capture failed: {error}"))?;
   let sidebar_ratio = crate::bounds_to_ratio(sidebar_bounds, &capture);
   let ocr_options = build_sidebar_target_probe_ocr_options(&inputs.ocr_options, target_label, query);
   let sidebar_recognition = session
-    .vision()
     .recognize_text_in_capture_with_options(&capture, sidebar_ratio, ocr_options.clone())
     .map_err(|error| format!("sidebar target probe OCR failed: {error}"))?;
   let sidebar_region_count = sidebar_recognition.regions.len();
@@ -413,7 +412,6 @@ pub(crate) fn capture_sidebar_target_probe(
   } else {
     let full_window = RelativeRect::new(0.0, 0.0, 1.0, 1.0);
     let fallback_recognition = session
-      .vision()
       .recognize_text_in_capture_with_options(&capture, full_window, ocr_options)
       .map_err(|error| format!("sidebar target probe full-window OCR failed: {error}"))?;
     fallback_recognition.relative_to(&capture).map_err(|error| error.to_string())?

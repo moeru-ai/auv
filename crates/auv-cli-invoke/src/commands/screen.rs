@@ -1,4 +1,5 @@
 use crate::{InvokeCommandInput, InvokeCommandOutput, InvokeCommandResult, InvokeReport, InvokeReportField, invoke_command};
+use auv_driver::{DisplayCapability as _, PointerCapability as _, VisionCapability as _};
 use auv_tracing::ArtifactMetadata;
 use clap::Args;
 
@@ -83,8 +84,7 @@ async fn capture_screen_region_recorded(region: auv_driver::Rect) -> Result<(auv
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
     let capture = session
-      .display()
-      .capture_region(auv_driver::CaptureOptions {
+      .capture_display_region(auv_driver::CaptureOptions {
         region: Some(region),
         ..auv_driver::CaptureOptions::default()
       })
@@ -273,12 +273,10 @@ async fn recognize_screen_text_with_cancellation(
     // NOTICE: capture and OCR are synchronous Driver calls. Cancellation is
     // observed between calls; an active call retains its Driver timeout.
     cancellation.check().map_err(|error| error.to_string())?;
-    let capture = session.display().capture(CaptureOptions::default()).map_err(|error| error.to_string())?;
+    let capture = session.capture_display(CaptureOptions::default()).map_err(|error| error.to_string())?;
     cancellation.check().map_err(|error| error.to_string())?;
-    let matches = session
-      .vision()
-      .find_text_in_capture(&capture.capture, &query, RelativeRect::new(0.0, 0.0, 1.0, 1.0))
-      .map_err(|error| error.to_string())?;
+    let matches =
+      session.find_text_in_capture(&capture.capture, &query, RelativeRect::new(0.0, 0.0, 1.0, 1.0)).map_err(|error| error.to_string())?;
     cancellation.check().map_err(|error| error.to_string())?;
     // The ascription keeps this local OCR observation text-errors, which also
     // pins the shared wait helper's error type on this path.
@@ -461,10 +459,9 @@ async fn click_recognized_screen_text_with_cancellation(
   {
     cancellation.check().map_err(|error| error.to_string())?;
     let session = auv::local::open().map_err(crate::InvokeFailure::from)?;
-    let capture = session.display().capture(auv_driver::CaptureOptions::default()).map_err(crate::InvokeFailure::from)?;
+    let capture = session.capture_display(auv_driver::CaptureOptions::default()).map_err(crate::InvokeFailure::from)?;
     cancellation.check().map_err(|error| error.to_string())?;
     let matches = session
-      .vision()
       .find_text_in_capture(&capture.capture, &query, auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0))
       .map_err(crate::InvokeFailure::from)?;
     cancellation.check().map_err(|error| error.to_string())?;
@@ -474,7 +471,6 @@ async fn click_recognized_screen_text_with_cancellation(
       .action_point();
     check_click_bounds(&point, within)?;
     let action = session
-      .input()
       .click_at(point, auv_driver::MouseButton::Left, auv_driver::Click::Single, Default::default())
       .map_err(crate::InvokeFailure::from)?;
     super::input::emit_input_action_result(&action);

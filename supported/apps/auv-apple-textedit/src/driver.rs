@@ -56,6 +56,7 @@ pub trait TextEditDriver {
 
 #[cfg(target_os = "macos")]
 mod macos {
+  use auv_driver::{AccessibilityCapability as _, ApplicationCapability as _, KeyboardCapability as _};
   use std::time::Duration;
 
   use auv_driver::LocalDriverSession;
@@ -97,7 +98,7 @@ mod macos {
 
   impl TextEditDriver for MacosTextEditDriver {
     fn activate_app(&mut self, app_id: &str, settle: Duration) -> DriverResult<TextEditActionResult> {
-      self.session.applications().activate(app_id, settle)?;
+      self.session.activate_application(app_id, settle)?;
       Ok(TextEditActionResult {
         action: TextEditAction::Activate,
         input_action_result: None,
@@ -110,7 +111,7 @@ mod macos {
       } else {
         auv_driver::AxTextSelector::Path(candidate.to_string())
       };
-      let focus = self.session.accessibility().focus_text(auv_driver::FocusTextOptions {
+      let focus = self.session.focus_text(auv_driver::FocusTextOptions {
         app: app_id.to_string(),
         selector,
         expected_role: Some("AXTextArea".to_string()),
@@ -128,7 +129,7 @@ mod macos {
       replace_existing: bool,
       settle: Duration,
     ) -> DriverResult<TextEditActionResult> {
-      let result = self.session.input().paste_text(PasteTextOptions {
+      let result = self.session.paste_text(PasteTextOptions {
         text: text.to_string(),
         replace_existing,
         submit: TextSubmit::No,
@@ -141,7 +142,7 @@ mod macos {
     }
 
     fn verify_ax_text(&mut self, app_id: &str, target_text: &str, target_role: &str) -> DriverResult<VerificationOutcome> {
-      let read = self.session.accessibility().verify_text(app_id, target_text, target_role)?;
+      let read = self.session.macos().accessibility().verify_text(app_id, target_text, target_role)?;
       Ok(verification_outcome(read, target_text))
     }
   }
