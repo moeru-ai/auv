@@ -1,4 +1,5 @@
 #[cfg(target_os = "linux")]
+use auv_driver::WindowInput as _;
 use std::time::Duration;
 
 use auv_driver::{InputActionResult, WindowInput as _, WindowPoint};
@@ -162,7 +163,6 @@ mod platform {
     })?;
     let clicked_point = slider_click_point(window, &slider_node, position);
     let delivery = session
-      .window()
       .click(
         window,
         clicked_point,

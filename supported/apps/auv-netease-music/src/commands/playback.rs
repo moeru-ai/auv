@@ -6,6 +6,7 @@ use auv_cli_common::outputs::formats::table::{self, TableOptions};
 #[cfg(target_os = "macos")]
 use auv_driver::WindowInput as _;
 use auv_driver::vision::TextRecognitionOptions;
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 use auv_view::{ParserDiagnostic, ScanAppContext, ScanWindowContext};
 use serde::{Deserialize, Serialize};
 
@@ -325,8 +326,7 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
 
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let window = session
-    .window()
-    .resolve(Window::main_visible().owned_by(App::id(inputs.app_id.clone())))
+    .resolve_window(Window::main_visible().owned_by(App::id(inputs.app_id.clone())))
     .map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
   let app = ScanAppContext {
     app_id: window.application_id.clone().or_else(|| Some(inputs.app_id.clone())),
@@ -341,12 +341,10 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
   let window_size = Size::new(window.frame.size.width, window.frame.size.height);
 
   let before_capture = session
-    .window()
-    .capture_with(&window, crate::window_capture_options())
+    .capture_window_with(&window, crate::window_capture_options())
     .map_err(|error| format!("initial playback capture failed: {error}"))?;
   crate::telemetry::capture_artifact("auv.netease.playback.before_capture", &before_capture);
   let before_recognition = session
-    .vision()
     .recognize_text_in_capture_with_options(&before_capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), inputs.ocr_options.clone())
     .map_err(|error| format!("initial playback OCR failed: {error}"))?;
   let before_recognition = before_recognition.relative_to(&before_capture).map_err(|error| error.to_string())?;
@@ -395,7 +393,6 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
   };
 
   let click_result = session
-    .window()
     .click(
       &window,
       WindowPoint::new(click_point.x, click_point.y),
@@ -416,12 +413,10 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
   }
 
   let mut after_capture = session
-    .window()
-    .capture_with(&window, crate::window_capture_options())
+    .capture_window_with(&window, crate::window_capture_options())
     .map_err(|error| format!("post-click detail capture failed: {error}"))?;
   crate::telemetry::capture_artifact("auv.netease.playback.after_click_capture", &after_capture);
   let mut recognition = session
-    .vision()
     .recognize_text_in_capture_with_options(&after_capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), inputs.ocr_options.clone())
     .map_err(|error| format!("post-click detail OCR failed: {error}"))?;
   recognition = recognition.relative_to(&after_capture).map_err(|error| error.to_string())?;
@@ -430,6 +425,7 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
   if !detail_screen_detected {
     known_limits.push("background playback bar click did not reveal song detail; retried with foreground click".to_string());
     let lease = session
+      .macos()
       .window()
       .prepare_for_input(
         &window,
@@ -451,7 +447,7 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
       80,
       Default::default(),
     );
-    let restore_result = session.window().restore_input(lease);
+    let restore_result = session.macos().window().restore_input(lease);
     click_result.map_err(|error| format!("playback bar foreground click failed: {error}"))?;
     restore_result.map_err(|error| format!("playback bar foreground restore failed: {error}"))?;
     if inputs.settle_ms > 0 {
@@ -459,12 +455,10 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
     }
 
     after_capture = session
-      .window()
-      .capture_with(&window, crate::window_capture_options())
+      .capture_window_with(&window, crate::window_capture_options())
       .map_err(|error| format!("post-foreground-click detail capture failed: {error}"))?;
     crate::telemetry::capture_artifact("auv.netease.playback.after_foreground_click_capture", &after_capture);
     recognition = session
-      .vision()
       .recognize_text_in_capture_with_options(&after_capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), inputs.ocr_options.clone())
       .map_err(|error| format!("post-foreground-click detail OCR failed: {error}"))?;
     recognition = recognition.relative_to(&after_capture).map_err(|error| error.to_string())?;

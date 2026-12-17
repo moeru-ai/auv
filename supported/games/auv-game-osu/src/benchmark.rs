@@ -1,3 +1,4 @@
+use auv_driver::WindowCapability as _;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -479,8 +480,7 @@ fn run_typed_dispatch(
   let dispatch_limit = inputs.dispatch_limit.unwrap_or(8).min(schedule.len());
   let session = auv_driver::open_local().map_err(|error| error.to_string())?;
   let window = session
-    .window()
-    .resolve(WindowSelector::default().owned_by(App::name(target_app.to_string())).title_contains("osu"))
+    .resolve_window(WindowSelector::default().owned_by(App::name(target_app.to_string())).title_contains("osu"))
     .map_err(|error| error.to_string())?;
   let window_projection = PlayfieldProjection::for_window(&window, map_summary.circle_size)?;
   let mut projection_artifact = Some(ProjectionArtifact::from_window_projection(
@@ -540,7 +540,6 @@ fn run_typed_dispatch(
     let (window_x, window_y) = window_projection.to_window_point(action.x, action.y);
     let window_point = WindowPoint::new(window_x, window_y);
     let result = session
-      .window()
       .click(
         &window,
         window_point,
@@ -591,7 +590,7 @@ fn run_typed_dispatch(
 
 #[cfg(target_os = "macos")]
 fn warm_up_typed_dispatch_path(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   window: &auv_driver::Window,
   action: &ScheduledAction,
   projection: &PlayfieldProjection,
@@ -599,7 +598,6 @@ fn warm_up_typed_dispatch_path(
   let (window_x, window_y) = projection.to_window_point(action.x, action.y);
   let window_point = WindowPoint::new(window_x, window_y);
   session
-    .window()
     .click(
       window,
       window_point,
@@ -617,7 +615,7 @@ fn warm_up_typed_dispatch_path(
 
 #[cfg(target_os = "macos")]
 fn capture_sample(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   window: &auv_driver::Window,
   output_dir: &Path,
   action: &ScheduledAction,
@@ -628,7 +626,7 @@ fn capture_sample(
   phase_offset_ms: u64,
 ) -> OsuResult<CaptureSample> {
   let capture =
-    session.window().capture(window).map_err(|error| format!("window capture failed at object {}: {error}", action.object_index))?;
+    session.capture_window(window).map_err(|error| format!("window capture failed at object {}: {error}", action.object_index))?;
   capture_to_sample(output_dir, action, phase, start, scheduled_time_ms, actual_dispatch_time_ms, phase_offset_ms, capture)
 }
 

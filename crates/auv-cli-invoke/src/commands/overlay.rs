@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use crate::{CommandGroup, InvokeCommandInput, InvokeCommandOutput, InvokeCommandResult, InvokeReport, InvokeReportField, invoke_command};
+#[cfg(all(target_os = "macos", feature = "overlay"))]
+use auv_driver::OverlayCapability as _;
 use auv_driver::overlay::{
   Easing, Overlay, ShowOptions,
   components::{CaptureFrame, ClickTarget},
@@ -46,7 +48,7 @@ pub(crate) fn show_overlay(
   #[cfg(all(target_os = "macos", feature = "overlay"))]
   {
     let layers = overlay.layers().len();
-    Ok(match session.overlay().show(&overlay, options) {
+    Ok(match session.show_overlay(&overlay, options) {
       Ok(()) => OverlayStatus::Shown { layers },
       Err(error) => OverlayStatus::Unavailable {
         reason: error.to_string(),

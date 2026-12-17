@@ -1,4 +1,5 @@
 #[cfg(target_os = "linux")]
+use auv_driver::ClipboardCapability as _;
 use std::time::Duration;
 
 use auv_driver::InputActionResult;
@@ -63,7 +64,7 @@ mod platform {
     let details_node = select_visible_labeled_node(&session, &window, SYSTEM_DETAILS_PAGE, NodeAction::SelectSystemDetails)?;
     std::thread::sleep(Duration::from_millis(350));
 
-    let clipboard_before = session.clipboard().snapshot().unwrap_or_default();
+    let clipboard_before = session.snapshot_clipboard().unwrap_or_default();
     let (copy_node, delivery) = click_visible_labeled_node_with_delivery(&session, &window, COPY_BUTTON, NodeAction::CopySystemDetails)?;
 
     let clipboard_text = wait_for_clipboard_text(&session, &clipboard_before, Duration::from_secs(2))?;
@@ -85,7 +86,7 @@ mod platform {
     let deadline = Instant::now() + timeout;
     let mut last_text = String::new();
     while Instant::now() < deadline {
-      last_text = session.clipboard().snapshot().map_err(|error| format!("failed to read clipboard after copy: {error}"))?;
+      last_text = session.snapshot_clipboard().map_err(|error| format!("failed to read clipboard after copy: {error}"))?;
       if !last_text.trim().is_empty() && last_text != previous {
         return Ok(last_text);
       }

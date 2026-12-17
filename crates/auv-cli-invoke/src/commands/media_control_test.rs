@@ -1,4 +1,4 @@
-use auv_media_macos::output::{MediaControlOutcome, NowPlayingOutput, SCHEMA_VERSION};
+use auv_driver::media::{MediaControlOutcome, NowPlayingOutput, SCHEMA_VERSION};
 use auv_tracing::RunId;
 
 use super::*;

@@ -7,6 +7,7 @@
 //! and local invoke share one implementation. See
 //! `docs/ai/references/driver/2026-10-06-scroll-motion-design.md`.
 
+use auv_driver::{VisionCapability as _, WindowCapability as _};
 use std::time::Duration;
 
 use auv_driver::{Capture, CaptureResolution, DriverError, DriverResult, InputActionResult, Rect, RelativeRect, Scroll, TextRecognition};
@@ -388,11 +389,11 @@ impl ScrollUntilSurface for WindowScrollUntilSurface<'_> {
     use auv_driver::WindowInput as _;
     match step {
       ScrollUntilStep::Instant { delta } => {
-        let action = self.session.window().scroll(&self.window, self.point, *delta, self.options.clone())?;
+        let action = self.session.scroll(&self.window, self.point, *delta, self.options.clone())?;
         Ok((action, *delta))
       }
       ScrollUntilStep::Motion { motion } => {
-        let result = self.session.window().scroll_motion(&self.window, self.point, motion, self.options.clone(), &mut |_| {})?;
+        let result = self.session.scroll_motion(&self.window, self.point, motion, self.options.clone(), &mut |_| {})?;
         Ok((result.action, result.delivered))
       }
     }
@@ -403,11 +404,11 @@ impl ScrollUntilSurface for WindowScrollUntilSurface<'_> {
       resolution,
       ..Default::default()
     };
-    self.session.window().capture_with(&self.window, options)
+    self.session.capture_window_with(&self.window, options)
   }
 
   fn recognize_text(&mut self, capture: &Capture) -> DriverResult<TextRecognition> {
-    self.session.vision().recognize_text_in_capture(capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0))
+    self.session.recognize_text_in_capture(capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0))
   }
 
   fn wait(&mut self, duration: Duration) -> DriverResult<()> {

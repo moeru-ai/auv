@@ -5,6 +5,8 @@
 //! `AppleMusic.exe`. This module wraps the driver's window selector into a
 //! single typed result so command implementations stay driver-agnostic.
 
+#[cfg(target_os = "windows")]
+use auv_driver::WindowCapability as _;
 use auv_driver::window::Window;
 
 /// Default process name for Apple Music on Windows (Microsoft Store edition).
@@ -56,7 +58,7 @@ pub fn resolve_window(options: &ResolveOptions) -> Result<Option<AppleMusicWindo
     main_visible: false,
   };
 
-  match session.window().resolve(by_name_selector) {
+  match session.resolve_window(by_name_selector) {
     Ok(window) => return Ok(Some(AppleMusicWindow { window })),
     Err(auv_driver::error::DriverError::NotFound { .. }) => {}
     Err(e) => return Err(format!("window resolve by process name failed: {e}")),
@@ -65,7 +67,7 @@ pub fn resolve_window(options: &ResolveOptions) -> Result<Option<AppleMusicWindo
   // Title fallback: useful when the process name differs across Windows
   // editions or locales.
   let by_title_selector = WindowSel::title_contains(&options.title);
-  match session.window().resolve(by_title_selector) {
+  match session.resolve_window(by_title_selector) {
     Ok(window) => Ok(Some(AppleMusicWindow { window })),
     Err(auv_driver::error::DriverError::NotFound { .. }) => Ok(None),
     Err(e) => Err(format!("window resolve by title failed: {e}")),

@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use auv_driver::WindowCapability as _;
 use auv_driver::{Rect, Window};
 use serde::{Deserialize, Serialize};
 
@@ -112,7 +114,7 @@ mod platform {
       SelectWindow::main_visible(),
     ];
     for selector in selectors {
-      match session.window().resolve(selector) {
+      match session.resolve_window(selector) {
         Ok(window) if matches_settings_window(&window) => return Ok(window),
         Ok(_) => {}
         Err(DriverError::NotFound { .. }) => {}

@@ -111,6 +111,7 @@ pub(crate) fn song_detail_restore_point(_window_size: Size) -> Point {
 #[cfg(target_os = "macos")]
 pub(crate) fn click_default_screen_restore(session: &LocalDriverSession, window: &Window, point: Point) -> Result<(), String> {
   let lease = session
+    .macos()
     .window()
     .prepare_for_input(
       window,
@@ -131,7 +132,7 @@ pub(crate) fn click_default_screen_restore(session: &LocalDriverSession, window:
   // clicks; `click_point` carries the mouse-move + settle behavior that makes
   // this class of click observable to those controls.
   let click_result = auv_driver_macos::native::pointer::click_point(global_x, global_y, 0, 1, 80, Default::default());
-  let restore_result = session.window().restore_input(lease);
+  let restore_result = session.macos().window().restore_input(lease);
   click_result.map_err(|error| format!("foreground restore click failed: {error}"))?;
   restore_result.map_err(|error| format!("foreground restore cleanup failed: {error}"))?;
   Ok(())

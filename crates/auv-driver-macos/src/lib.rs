@@ -1,5 +1,6 @@
 mod accessibility;
 mod application;
+mod capabilities;
 mod descriptor;
 #[doc(hidden)]
 pub mod device_session;

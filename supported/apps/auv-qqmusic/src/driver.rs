@@ -1,6 +1,8 @@
 use std::time::Duration;
 
+use auv_driver::KeyboardCapability as _;
 use auv_driver::LocalDriverSession;
+use auv_driver::WindowCapability as _;
 use auv_driver::{
   ActivationPolicy, App, Click, ClickOptions, InputPolicy, KeyPressOptions, PasteTextOptions, PrepareForInputOptions, TextSubmit,
   WaitOptions, Window, WindowInput as _, WindowPoint, WindowSelector,
@@ -39,7 +41,7 @@ impl MacosQqMusicDriver {
   }
 
   fn main_window(&self, app_id: &str) -> Result<Window, String> {
-    self.session.window().resolve(main_window_selector(app_id)).map_err(|error| error.to_string())
+    self.session.resolve_window(main_window_selector(app_id)).map_err(|error| error.to_string())
   }
 }
 
@@ -48,6 +50,7 @@ impl QqMusicDriver for MacosQqMusicDriver {
     let window = self.main_window(app_id)?;
     self
       .session
+      .macos()
       .window()
       .prepare_for_input(
         &window,
@@ -65,7 +68,6 @@ impl QqMusicDriver for MacosQqMusicDriver {
   fn press_search_shortcut(&mut self, shortcut: &str, settle: Duration) -> Result<SearchActionResult, String> {
     let result = self
       .session
-      .input()
       .press_key(KeyPressOptions {
         key: shortcut.to_string(),
         settle,
@@ -77,7 +79,6 @@ impl QqMusicDriver for MacosQqMusicDriver {
   fn paste_query(&mut self, query: &str, settle: Duration) -> Result<SearchActionResult, String> {
     let result = self
       .session
-      .input()
       .paste_text(PasteTextOptions {
         text: query.to_string(),
         replace_existing: true,
@@ -92,8 +93,7 @@ impl QqMusicDriver for MacosQqMusicDriver {
     let window = self.main_window(app_id)?;
     let matches = self
       .session
-      .window()
-      .wait_text(
+      .wait_window_text(
         &window,
         anchor,
         DEFAULT_SEARCH_REGION,
@@ -123,7 +123,6 @@ impl QqMusicDriver for MacosQqMusicDriver {
     let window = self.main_window(app_id)?;
     let result = self
       .session
-      .window()
       .click(
         &window,
         WindowPoint::new(anchor.point.x, anchor.point.y),

@@ -1568,7 +1568,7 @@ fn activation_result_from_proto(
 
 impl MediaControlClient {
   /// Reads the current system-wide now-playing state.
-  pub async fn now_playing(&self) -> Result<auv_media_macos::NowPlayingState, CapabilityError> {
+  pub async fn now_playing(&self) -> Result<auv_driver::media::NowPlayingState, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .get_now_playing(macos_proto::GetNowPlayingRequest {})
       .await
@@ -1578,7 +1578,7 @@ impl MediaControlClient {
   }
 
   /// Requests playback and returns before/after evidence.
-  pub async fn play(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+  pub async fn play(&self) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .play_media(macos_proto::PlayMediaRequest {})
       .await
@@ -1588,7 +1588,7 @@ impl MediaControlClient {
   }
 
   /// Requests pause and returns before/after evidence.
-  pub async fn pause(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+  pub async fn pause(&self) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .pause_media(macos_proto::PauseMediaRequest {})
       .await
@@ -1598,7 +1598,7 @@ impl MediaControlClient {
   }
 
   /// Toggles playback and returns before/after evidence.
-  pub async fn toggle_play_pause(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+  pub async fn toggle_play_pause(&self) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .toggle_media_playback(macos_proto::ToggleMediaPlaybackRequest {})
       .await
@@ -1608,7 +1608,7 @@ impl MediaControlClient {
   }
 
   /// Advances to the next track and returns before/after evidence.
-  pub async fn next_track(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+  pub async fn next_track(&self) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .skip_to_next_track(macos_proto::SkipToNextTrackRequest {})
       .await
@@ -1618,7 +1618,7 @@ impl MediaControlClient {
   }
 
   /// Returns to the previous track and returns before/after evidence.
-  pub async fn previous_track(&self) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+  pub async fn previous_track(&self) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
     let response = macos_proto::media_service_client::MediaServiceClient::new(self.runner.transport()?)
       .skip_to_previous_track(macos_proto::SkipToPreviousTrackRequest {})
       .await
@@ -1628,12 +1628,12 @@ impl MediaControlClient {
   }
 }
 
-fn now_playing_from_proto(response: macos_proto::GetNowPlayingResponse) -> Result<auv_media_macos::NowPlayingState, CapabilityError> {
+fn now_playing_from_proto(response: macos_proto::GetNowPlayingResponse) -> Result<auv_driver::media::NowPlayingState, CapabilityError> {
   let state = required(response.state, "GetNowPlaying response omitted state")?;
   now_playing_state_from_proto(state)
 }
 
-fn now_playing_state_from_proto(state: macos_proto::NowPlayingState) -> Result<auv_media_macos::NowPlayingState, CapabilityError> {
+fn now_playing_state_from_proto(state: macos_proto::NowPlayingState) -> Result<auv_driver::media::NowPlayingState, CapabilityError> {
   for (field, value) in [
     ("duration_seconds", state.duration_seconds),
     ("elapsed_seconds", state.elapsed_seconds),
@@ -1643,7 +1643,7 @@ fn now_playing_state_from_proto(state: macos_proto::NowPlayingState) -> Result<a
       return Err(CapabilityError::InvalidResponse(format!("GetNowPlaying returned non-finite {field}")));
     }
   }
-  Ok(auv_media_macos::NowPlayingState {
+  Ok(auv_driver::media::NowPlayingState {
     present: state.present,
     is_playing: state.is_playing,
     source_bundle_id: state.source_bundle_id,
@@ -1662,14 +1662,14 @@ fn now_playing_state_from_proto(state: macos_proto::NowPlayingState) -> Result<a
 fn media_control_outcome_from_proto(
   outcome: Option<macos_proto::MediaControlOutcome>,
   command: &'static str,
-) -> Result<auv_media_macos::output::MediaControlOutcome, CapabilityError> {
+) -> Result<auv_driver::media::MediaControlOutcome, CapabilityError> {
   let outcome = required(outcome, "media control response omitted outcome")?;
   let before = now_playing_state_from_proto(required(outcome.before, "media control outcome omitted before state")?)?;
   let after = now_playing_state_from_proto(required(outcome.after, "media control outcome omitted after state")?)?;
-  Ok(auv_media_macos::output::MediaControlOutcome {
+  Ok(auv_driver::media::MediaControlOutcome {
     command,
-    before: auv_media_macos::output::build_now_playing_output(&before),
-    after: auv_media_macos::output::build_now_playing_output(&after),
+    before: auv_driver::media::build_now_playing_output(&before),
+    after: auv_driver::media::build_now_playing_output(&after),
     verified: outcome.verified,
   })
 }

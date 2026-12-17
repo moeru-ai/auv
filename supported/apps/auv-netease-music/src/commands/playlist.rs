@@ -1,5 +1,6 @@
 use std::fmt;
 
+use auv_driver::{PointerCapability as _, VisionCapability as _, WindowCapability as _};
 use auv_view::{ParserDiagnostic, ScanAppContext, ScanWindowContext, ViewBounds};
 use serde::{Deserialize, Serialize};
 
@@ -463,7 +464,7 @@ pub(crate) fn scan_playlist_songs(inputs: &Inputs, reference: &crate::PlaylistRe
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let app = App::id(inputs.app_id.clone());
   let window =
-    session.window().resolve(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
+    session.resolve_window(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
   crate::commands::song::scan_open_song_list(
     session,
     window,
@@ -502,7 +503,7 @@ fn run_playlist_select_resolved(
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let app = App::id(inputs.app_id.clone());
   let window =
-    session.window().resolve(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
+    session.resolve_window(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
   let window_size = Size::new(window.frame.size.width, window.frame.size.height);
   let sidebar_bounds = scan.sidebar_region().bounds.unwrap_or_else(|| broad_sidebar_probe_bounds(window_size));
   let sidebar_anchor = sidebar_scroll_anchor(sidebar_bounds);
@@ -520,7 +521,7 @@ fn run_playlist_select_resolved(
     let top_scrolls = top_seek_scroll_budget(inputs.max_scrolls);
     let mut last_scroll_context = None;
     for index in 0..top_scrolls {
-      match session.window().scroll(
+      match session.scroll(
         &window,
         sidebar_anchor,
         Scroll::new(0.0, top_scroll_delta),
@@ -609,7 +610,6 @@ fn run_playlist_select_resolved(
         }
         Some(SidebarTargetSeekStep::ScrollNext(_)) => {
           let result = session
-            .window()
             .scroll(
               &window,
               sidebar_anchor,
@@ -659,7 +659,6 @@ fn run_playlist_select_resolved(
     }
 
     let result = session
-      .window()
       .scroll(
         &window,
         sidebar_anchor,
@@ -741,10 +740,8 @@ fn run_playlist_select_resolved(
   }
 
   let click_point = WindowPoint::new(click_bounds.x + click_bounds.width * 0.5, click_bounds.y + click_bounds.height * 0.5);
-  let click = session
-    .window()
-    .click(&window, click_point, playlist_click_options())
-    .map_err(|error| format!("playlist select click failed: {error}"))?;
+  let click =
+    session.click(&window, click_point, playlist_click_options()).map_err(|error| format!("playlist select click failed: {error}"))?;
   if inputs.scroll_settle_ms > 0 {
     std::thread::sleep(std::time::Duration::from_millis(inputs.scroll_settle_ms));
   }
@@ -758,10 +755,10 @@ fn run_playlist_select_resolved(
   if !verification.passed() {
     known_limits.push("background playlist row click did not verify; retried with foreground click".to_string());
     let screen_point = session
-      .window()
-      .to_screen_point(&window, click_point)
+      .window_to_screen_point(&window, click_point)
       .map_err(|error| format!("playlist select foreground point projection failed: {error}"))?;
     let lease = session
+      .macos()
       .window()
       .prepare_for_input(
         &window,
@@ -775,8 +772,8 @@ fn run_playlist_select_resolved(
         },
       )
       .map_err(|error| format!("playlist select foreground preparation failed: {error}"))?;
-    let click_result = session.input().click_at(screen_point.point(), auv_driver::MouseButton::Left, Click::Single, Default::default());
-    let restore_result = session.window().restore_input(lease);
+    let click_result = session.click_at(screen_point.point(), auv_driver::MouseButton::Left, Click::Single, Default::default());
+    let restore_result = session.macos().window().restore_input(lease);
     click_result.map_err(|error| format!("playlist select foreground click failed: {error}"))?;
     restore_result.map_err(|error| format!("playlist select foreground restore failed: {error}"))?;
     if inputs.scroll_settle_ms > 0 {
@@ -808,7 +805,7 @@ fn run_playlist_select_resolved(
 
 #[cfg(target_os = "macos")]
 fn verify_playlist_select_title(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   window: &auv_driver::Window,
   window_size: auv_driver::Size,
   sidebar_bounds: ViewBounds,
@@ -818,8 +815,7 @@ fn verify_playlist_select_title(
 ) -> Result<PlaylistSelectVerification, String> {
   auv_tracing::in_span!("auv.netease.playlist_select.verification", || {
     let capture = session
-      .window()
-      .capture_with(window, crate::window_capture_options())
+      .capture_window_with(window, crate::window_capture_options())
       .map_err(|error| format!("playlist select verification capture failed: {error}"))?;
     crate::telemetry::capture_artifact("auv.netease.playlist_select.verification_capture", &capture);
 
@@ -839,7 +835,6 @@ fn verify_playlist_select_title(
       final_tier = tier;
       let ocr_ratio = playlist_select_verification_ratio(tier, sidebar_bounds, window_size);
       let recognition = session
-        .vision()
         .recognize_text_in_capture_with_options(&capture, ocr_ratio, ocr_options.clone())
         .map_err(|error| format!("playlist select verification OCR failed: {error}"))?;
       let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -866,7 +861,6 @@ fn verify_playlist_select_title(
         sidebar_bounds.height / window_height,
       );
       let sidebar_recognition = session
-        .vision()
         .recognize_text_in_capture_with_options(&capture, sidebar_ratio, ocr_options.clone())
         .map_err(|error| format!("playlist select verification sidebar echo OCR failed: {error}"))?;
       let sidebar_recognition = sidebar_recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -961,17 +955,15 @@ fn run_playlist_play_resolved(
   let session = auv_driver::open_local().map_err(|error| format!("failed to open macOS driver: {error}"))?;
   let app = App::id(inputs.app_id.clone());
   let window =
-    session.window().resolve(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
+    session.resolve_window(Window::main_visible().owned_by(app)).map_err(|error| format!("failed to resolve NetEase window: {error}"))?;
   let diagnostics = select.diagnostics.clone();
   let mut known_limits = select.known_limits.clone();
 
   let capture = session
-    .window()
-    .capture_with(&window, crate::window_capture_options())
+    .capture_window_with(&window, crate::window_capture_options())
     .map_err(|error| format!("playlist play-all capture failed: {error}"))?;
   crate::telemetry::capture_artifact("auv.netease.playlist_play.target_capture", &capture);
   let recognition = session
-    .vision()
     .recognize_text_in_capture_with_options(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0), inputs.ocr_options.clone())
     .map_err(|error| format!("playlist play-all OCR failed: {error}"))?;
   let recognition = recognition.relative_to(&capture).map_err(|error| error.to_string())?;
@@ -988,8 +980,11 @@ fn run_playlist_play_resolved(
     target.value.bounds.size.width,
     target.value.bounds.size.height,
   );
-  let click =
-    session.window().click_target(&target, playlist_click_options()).map_err(|error| format!("playlist play-all click failed: {error}"))?;
+  let click = session
+    .macos()
+    .window()
+    .click_target(&target, playlist_click_options())
+    .map_err(|error| format!("playlist play-all click failed: {error}"))?;
   if inputs.scroll_settle_ms > 0 {
     std::thread::sleep(std::time::Duration::from_millis(inputs.scroll_settle_ms));
   }
@@ -1003,6 +998,7 @@ fn run_playlist_play_resolved(
   if !verification.passed() {
     known_limits.push("window-targeted Play All click did not verify playback; retried with foreground click".to_string());
     let delivery = session
+      .macos()
       .window()
       .click_target(
         &target,
@@ -1038,7 +1034,7 @@ fn run_playlist_play_resolved(
 
 #[cfg(target_os = "macos")]
 fn capture_playlist_play_verification(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   window: &auv_driver::Window,
   inputs: &Inputs,
   before_bottom_text: Option<&str>,
@@ -1047,8 +1043,7 @@ fn capture_playlist_play_verification(
 
   auv_tracing::in_span!("auv.netease.playlist_play.verification", || {
     let capture = session
-      .window()
-      .capture_with(window, crate::window_capture_options())
+      .capture_window_with(window, crate::window_capture_options())
       .map_err(|error| format!("playlist play verification capture failed: {error}"))?;
     crate::telemetry::capture_artifact("auv.netease.playlist_play.verification_capture", &capture);
     let control_state = classify_bottom_playback_control_state(&capture.image, capture.scale_factor);
@@ -1079,14 +1074,13 @@ fn capture_playlist_play_verification(
 
 #[cfg(target_os = "macos")]
 fn recognize_playlist_bottom_text(
-  session: &auv_driver_macos::MacosDriverSession,
+  session: &auv_driver::LocalDriverSession,
   capture: &auv_driver::Capture,
   inputs: &Inputs,
 ) -> Option<String> {
   use auv_driver::RelativeRect;
 
   session
-    .vision()
     .recognize_text_in_capture_with_options(capture, RelativeRect::new(0.0, 0.88, 0.46, 0.12), inputs.ocr_options.clone())
     .ok()
     .map(|recognition| recognition.text.trim().to_string())

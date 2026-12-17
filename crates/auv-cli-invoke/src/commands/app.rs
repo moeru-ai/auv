@@ -1,5 +1,8 @@
 use crate::{CommandGroup, FailureCode, InvokeCommandInput, InvokeCommandOutput, InvokeCommandResult, InvokeFailure, invoke_command};
 use crate::{InvokeReport, InvokeReportField, InvokeReportSection};
+use auv_driver::ApplicationCapability as _;
+#[cfg(target_os = "macos")]
+use auv_driver::PermissionCapability as _;
 use clap::Args;
 
 #[derive(Clone, Debug, Args, serde::Serialize, serde::Deserialize)]
@@ -47,7 +50,7 @@ pub async fn read_permissions() -> Result<auv_driver::PermissionProbe, InvokeFai
   #[cfg(target_os = "macos")]
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    Ok(session.permission().probe().map_err(|error| error.to_string())?)
+    Ok(session.probe_permissions().map_err(|error| error.to_string())?)
   }
   #[cfg(not(target_os = "macos"))]
   {
@@ -124,7 +127,7 @@ pub async fn activate_application(
     .filter(|value| !value.trim().is_empty())
     .ok_or_else(|| crate::InvokeFailure::new(crate::FailureCode::InvalidTarget, "application.activate requires --target"))?;
   let session = auv::local::open()?;
-  Ok(session.applications().activate(target_application_id, ACTIVATION_SETTLE)?)
+  Ok(session.activate_application(target_application_id, ACTIVATION_SETTLE)?)
 }
 
 fn permission_report(permissions: &auv_driver::PermissionProbe) -> InvokeReport {

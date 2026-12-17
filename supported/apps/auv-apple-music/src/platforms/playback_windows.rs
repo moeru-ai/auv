@@ -120,6 +120,7 @@ mod platform {
 mod platform {
   use auv_driver::geometry::RelativeRect;
   use auv_driver::vision::TextRecognitionOptions;
+  use auv_driver::{VisionCapability as _, WindowCapability as _};
 
   use super::{BOTTOM_BAR_TOP, MetadataSource, PlaybackState, PlaybackStatus, PlaybackStatusInputs};
   use crate::platforms::window_windows::resolve_window;
@@ -139,7 +140,7 @@ mod platform {
     let (state, mut ax_track, mut ax_artist) = probe_via_ax(&session, window, &mut diagnostics);
 
     // --- Capture window (always, for OCR fallback + optional artifact) ---
-    let capture = session.window().capture(window).map_err(|e| format!("window capture failed: {e}"))?;
+    let capture = session.capture_window(window).map_err(|e| format!("window capture failed: {e}"))?;
 
     crate::tracing::capture_artifact("auv.apple_music.playback.capture", &capture);
 
@@ -185,11 +186,11 @@ mod platform {
   ///    `ScrollingText` TextBlock nodes repeat the text many times for the
   ///    marquee ticker, so we read from the LCD group instead.
   fn probe_via_ax(
-    session: &auv_driver_windows::WindowsDriverSession,
+    session: &auv_driver::LocalDriverSession,
     window: &auv_driver::window::Window,
     diagnostics: &mut Vec<String>,
   ) -> (PlaybackState, Option<String>, Option<String>) {
-    let snapshot = match session.accessibility().snapshot_window(window) {
+    let snapshot = match session.windows().accessibility().snapshot_window(window) {
       Ok(snap) => snap,
       Err(e) => {
         diagnostics.push(format!("UIA snapshot failed: {e}"));
@@ -276,12 +277,12 @@ mod platform {
   /// OCR fallback: recognizes text in the bottom-bar strip and heuristically
   /// assigns the first two non-trivial lines to title and artist.
   fn probe_via_ocr(
-    session: &auv_driver_windows::WindowsDriverSession,
+    session: &auv_driver::LocalDriverSession,
     capture: &auv_driver::capture::Capture,
     diagnostics: &mut Vec<String>,
   ) -> (Option<String>, Option<String>) {
     let region = RelativeRect::new(0.0, BOTTOM_BAR_TOP, 1.0, 1.0 - BOTTOM_BAR_TOP);
-    let recognition = match session.vision().recognize_text_in_capture_with_options(capture, region, TextRecognitionOptions::default()) {
+    let recognition = match session.recognize_text_in_capture_with_options(capture, region, TextRecognitionOptions::default()) {
       Ok(r) => r,
       Err(e) => {
         diagnostics.push(format!("bottom-bar OCR failed: {e}"));

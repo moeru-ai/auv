@@ -1,4 +1,4 @@
-use std::ops::Deref;
+use crate::WindowCapability as _;
 
 use crate::{Driver, DriverDescriptor, DriverResult, DriverSession, LocalDriver, PlatformKind};
 
@@ -76,10 +76,26 @@ fn open_local_returns_target_platform_session() -> DriverResult<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
-fn open_local_dereferences_to_target_platform_session() -> DriverResult<()> {
+fn facade_dispatches_geometry_without_desktop_access() -> DriverResult<()> {
   let session = crate::open_local()?;
 
-  assert_eq!(Deref::deref(&session).descriptor().id, expected_driver_id());
+  let window = crate::Window {
+    frame: crate::Rect::new(10.0, 20.0, 300.0, 200.0),
+    reference: crate::WindowRef {
+      id: "fixture".into(),
+    },
+    title: None,
+    app_name: None,
+    application_id: None,
+    process_id: None,
+    coordinate_space: crate::CoordinateSpace::Screen,
+    is_main: false,
+    is_visible: true,
+    state: Default::default(),
+  };
+  let point = session.window_to_screen_point(&window, crate::WindowPoint::new(5.0, 6.0))?;
+  assert_eq!(point.point(), crate::Point::new(15.0, 26.0));
+  assert_eq!(session.screen_to_window_point(&window, point)?, crate::WindowPoint::new(5.0, 6.0));
 
   Ok(())
 }
@@ -130,4 +146,53 @@ fn expected_driver_id() -> &'static str {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn expected_driver_id() -> &'static str {
   "unsupported.local"
+}
+
+// The facade must preserve backend validation before any desktop IO.
+#[test]
+fn facade_preserves_display_validation_before_native_capture() {
+  use crate::{CaptureOptions, DisplayCapability, DriverError};
+  let session = crate::open_local().unwrap();
+  let options = CaptureOptions {
+    window: Some(crate::WindowRef {
+      id: "fixture".into(),
+    }),
+    ..Default::default()
+  };
+  let error = session.capture_display(options.clone()).unwrap_err();
+  assert!(matches!(error, DriverError::InvalidInput { .. }));
+  let direct = match &session {
+    #[cfg(target_os = "macos")]
+    crate::LocalDriverSession::Macos(native) => native.capture_display(options),
+    #[cfg(target_os = "windows")]
+    crate::LocalDriverSession::Windows(native) => native.capture_display(options),
+    #[cfg(target_os = "linux")]
+    crate::LocalDriverSession::Linux(native) => native.capture_display(options),
+  }
+  .unwrap_err();
+  assert_eq!(error.to_string(), direct.to_string());
+}
+
+#[test]
+fn local_session_implements_each_independent_capability() {
+  fn requires_capabilities<
+    T: crate::DriverSession
+      + crate::DisplayCapability
+      + crate::WindowCapability
+      + crate::WindowInput
+      + crate::KeyboardCapability
+      + crate::PointerCapability
+      + crate::ClipboardCapability
+      + crate::VisionCapability
+      + crate::ApplicationCapability
+      + crate::AccessibilityCapability
+      + crate::PermissionCapability
+      + crate::MediaCapability,
+  >() {
+  }
+  requires_capabilities::<crate::LocalDriverSession>();
+  #[cfg(feature = "overlay")]
+  fn requires_overlay<T: crate::OverlayCapability>() {}
+  #[cfg(feature = "overlay")]
+  requires_overlay::<crate::LocalDriverSession>();
 }

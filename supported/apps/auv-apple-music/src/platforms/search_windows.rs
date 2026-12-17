@@ -253,6 +253,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
+  use auv_driver::{KeyboardCapability as _, VisionCapability as _, WindowCapability as _};
   use std::time::{Duration, Instant};
 
   use auv_driver::LocalDriverSession;
@@ -288,8 +289,7 @@ mod platform {
       let title = window.title.clone();
       let result = self
         .session
-        .window()
-        .set_state(
+        .set_window_state(
           &window,
           auv_driver::window::WindowStateTarget::Normal,
           WindowMutationOptions {
@@ -305,14 +305,22 @@ mod platform {
 
     fn focus_search(&mut self, settle: Duration) -> Result<auv_driver::input::InputActionResult, String> {
       let window = self.window.as_ref().ok_or_else(|| "search focus requires a prepared window".to_string())?;
-      let snapshot =
-        self.session.accessibility().snapshot_window(window).map_err(|error| format!("search input UIA snapshot failed: {error}"))?;
+      let snapshot = self
+        .session
+        .windows()
+        .accessibility()
+        .snapshot_window(window)
+        .map_err(|error| format!("search input UIA snapshot failed: {error}"))?;
       let path = search_input_path(snapshot.nodes.iter().map(|node| {
         (node.path.as_str(), node.name.as_str(), node.automation_id.as_str(), node.class_name.as_str(), node.control_type.as_str())
       }))
       .ok_or_else(|| "Apple Music UIA search input was not found (expected edit/TextBox node)".to_string())?;
-      let result =
-        self.session.accessibility().focus_node(window, &path).map_err(|error| format!("search input UIA focus failed: {error}"))?;
+      let result = self
+        .session
+        .windows()
+        .accessibility()
+        .focus_node(window, &path)
+        .map_err(|error| format!("search input UIA focus failed: {error}"))?;
       if !settle.is_zero() {
         std::thread::sleep(settle);
       }
@@ -322,7 +330,6 @@ mod platform {
     fn submit_query(&mut self, query: &str, settle: Duration) -> Result<auv_driver::input::InputActionResult, String> {
       self
         .session
-        .input()
         .type_text(
           query,
           TypeTextOptions {
@@ -344,6 +351,7 @@ mod platform {
       loop {
         let snapshot = self
           .session
+          .windows()
           .accessibility()
           .snapshot_window(window)
           .map_err(|error| format!("search verification UIA snapshot failed: {error}"))?;
@@ -352,7 +360,7 @@ mod platform {
           snapshot.nodes.iter().map(|node| (node.name.as_str(), node.value.as_deref(), node.control_type.as_str(), node.focused)),
         ) {
           crate::tracing::capture_artifact_with("auv.apple_music.search.verification_capture", || {
-            self.session.window().capture(window).map_err(|error| format!("search artifact capture failed: {error}"))
+            self.session.capture_window(window).map_err(|error| format!("search artifact capture failed: {error}"))
           });
           return Ok(SearchVerification {
             status: SearchVerificationStatus::Verified,
@@ -373,10 +381,9 @@ mod platform {
       // verification window. This keeps the stable accessibility path primary
       // while preserving coverage for Apple Music surfaces that omit a usable
       // ValuePattern or accessible result label.
-      let capture = self.session.window().capture(window).map_err(|error| format!("search fallback capture failed: {error}"))?;
+      let capture = self.session.capture_window(window).map_err(|error| format!("search fallback capture failed: {error}"))?;
       let recognition = self
         .session
-        .vision()
         .recognize_text_in_capture(&capture, RelativeRect::new(0.0, 0.0, 1.0, 1.0))
         .map_err(|error| format!("search fallback OCR failed: {error}"))?;
       let verified = normalized(&recognition.text).contains(&normalized(query));
@@ -402,8 +409,12 @@ mod platform {
       let deadline = Instant::now() + timeout;
 
       loop {
-        let snapshot =
-          self.session.accessibility().snapshot_window(window).map_err(|error| format!("result selection UIA snapshot failed: {error}"))?;
+        let snapshot = self
+          .session
+          .windows()
+          .accessibility()
+          .snapshot_window(window)
+          .map_err(|error| format!("result selection UIA snapshot failed: {error}"))?;
         let matched = resolve_result_match(
           anchor,
           snapshot.nodes.iter().map(|node| (node.path.as_str(), node.name.as_str(), node.control_type.as_str(), node.class_name.as_str())),
@@ -411,6 +422,7 @@ mod platform {
         if let Some(matched) = matched {
           let input = self
             .session
+            .windows()
             .accessibility()
             .select_node(window, &matched.path)
             .map_err(|error| format!("result selection UIA action failed: {error}"))?;
@@ -420,6 +432,7 @@ mod platform {
           let verification = loop {
             let after = self
               .session
+              .windows()
               .accessibility()
               .snapshot_window(window)
               .map_err(|error| format!("result verification UIA snapshot failed: {error}"))?;

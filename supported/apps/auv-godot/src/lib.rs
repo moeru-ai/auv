@@ -303,10 +303,9 @@ fn capture_final_window(instance: &InstanceDiscoveryRecord, path: &Path) -> Resu
 
   let session = auv_driver::open_local().map_err(|error| RenderInspectionError::FinalCapture(error.to_string()))?;
   let window = session
-    .window()
-    .resolve(Window::main_visible().owned_by(App::pid(instance.pid)))
+    .resolve_window(Window::main_visible().owned_by(App::pid(instance.pid)))
     .map_err(|error| RenderInspectionError::FinalCapture(error.to_string()))?;
-  let capture = session.window().capture(&window).map_err(|error| RenderInspectionError::FinalCapture(error.to_string()))?;
+  let capture = session.capture_window(&window).map_err(|error| RenderInspectionError::FinalCapture(error.to_string()))?;
 
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent).map_err(|source| RenderInspectionError::CreateOutputDir {

@@ -18,7 +18,7 @@ default = []
 # TODO(driver-overlay-linux): add the Linux adapter after its compositor/session
 # ownership is approved; the shared feature exists now so `auv-driver/overlay`
 # remains portable without claiming rendered support.
-overlay = []
+overlay = ["dep:auv-driver-overlay-common"]
 
 [[example]]
 name = "validate"
@@ -33,6 +33,7 @@ name = "release_pipewire_probe"
 path = "examples/release_pipewire_probe.rs"
 
 [dependencies]
+auv-driver-overlay-common = { version = "0.0.44", path = "../auv-driver-overlay-common", optional = true }
 auv-driver-common = { version = "0.0.44", path = "../auv-driver-common" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }

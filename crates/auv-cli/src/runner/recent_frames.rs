@@ -1,5 +1,6 @@
 //! Bounded recent-frame capture resources owned by the local Driver Runner.
 
+use auv_driver::{DisplayCapability as _, WindowCapability as _};
 use std::{
   collections::{HashMap, VecDeque},
   sync::{Arc, Mutex, mpsc},
@@ -240,19 +241,17 @@ struct DriverFrameSource {
 impl FrameSource for DriverFrameSource {
   fn capture(&mut self) -> Result<auv_driver::Capture, auv_driver::DriverError> {
     match &self.target {
-      DriverCaptureTarget::Window(window) => self.session.window().capture(window),
+      DriverCaptureTarget::Window(window) => self.session.capture_window(window),
       DriverCaptureTarget::Display(display) => self
         .session
-        .display()
-        .capture(auv_driver::CaptureOptions {
+        .capture_display(auv_driver::CaptureOptions {
           display: display.clone(),
           ..Default::default()
         })
         .map(|captured| captured.capture),
       DriverCaptureTarget::Region { region, display } => self
         .session
-        .display()
-        .capture_region(auv_driver::CaptureOptions {
+        .capture_display_region(auv_driver::CaptureOptions {
           display: display.clone(),
           region: Some(*region),
           ..Default::default()
