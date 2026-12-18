@@ -551,11 +551,11 @@ impl WindowApi<'_> {
         return Err(window_mutation_failure(attempts));
       }
     }
-    if let Err(error) = activate_app_for_window(&before) {
-      attempts.push(WindowMutationAttempt::failure(WindowMutationPath::ForegroundSystemEvents, error.to_string()));
+    if let Err(error) = crate::native::window::activate_input_process(pid) {
+      attempts.push(WindowMutationAttempt::failure(WindowMutationPath::PlatformNative, error));
       return Err(window_mutation_failure(attempts));
     }
-    attempts.push(WindowMutationAttempt::success(WindowMutationPath::ForegroundSystemEvents, "System Events set frontmost"));
+    attempts.push(WindowMutationAttempt::success(WindowMutationPath::PlatformNative, format!("requested activation of process {pid}")));
     if !options.settle.is_zero() {
       thread::sleep(options.settle);
     }
@@ -2314,7 +2314,7 @@ fn prepare_input_recipient((pid, number): (i64, i64), options: PrepareForInputOp
         return Err(DriverError::unsupported("foreground_restore"));
       }
       crate::native::window::validate_input_target(pid, number, true).map_err(backend)?;
-      activate_process(pid)?;
+      crate::native::window::activate_input_process(pid).map_err(backend)?;
       crate::native::window::confirm_input_focus(pid, number).map_err(backend)?;
       if !settle.is_zero() {
         thread::sleep(settle);
@@ -2330,28 +2330,17 @@ fn prepare_input_recipient((pid, number): (i64, i64), options: PrepareForInputOp
   Ok(InputPreparationLease::noop())
 }
 
-fn activate_process(pid: i64) -> DriverResult<()> {
-  run_osascript(&[&format!(
-    "tell application \"System Events\" to set frontmost of first application process whose unix id is {pid} to true"
-  )])
-}
-
 fn activate_app_for_window(window: &Window) -> DriverResult<()> {
+  // Bundleless owners such as qemu-system-aarch64 require PID activation.
+  // Never retry a failed PID by name or bundle: it could select another process.
   if let Some(pid) = window.process_id {
-    return activate_process(i64::from(pid));
+    return crate::native::window::activate_input_process(i64::from(pid)).map_err(backend);
   }
   run_osascript(&[&foreground_activation_script(window)?])
 }
 
+// Only legacy windows without an observed owner PID need AppleScript.
 fn foreground_activation_script(window: &Window) -> DriverResult<String> {
-  if let Some(pid) = window.process_id {
-    // NOTICE(bundleless-window-activation): `tell application ... to activate`
-    // cannot resolve executables without a bundle id, including Android
-    // Emulator's `qemu-system-aarch64`. System Events can activate the owning
-    // application process by pid. Keep the bundle/name fallback only for
-    // legacy Window values without an observed owner pid.
-    return Ok(format!("tell application \"System Events\" to set frontmost of first application process whose unix id is {pid} to true"));
-  }
   if let Some(bundle_id) = &window.application_id {
     return Ok(format!("tell application id \"{}\" to activate", escape_applescript(bundle_id)));
   }
