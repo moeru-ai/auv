@@ -299,6 +299,7 @@ fn write_json_artifact(path: &Path, value: &Value) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn capture_final_window(instance: &InstanceDiscoveryRecord, path: &Path) -> Result<FinalCaptureResult> {
+  use auv_driver::WindowCapability as _;
   use auv_driver::selector::{App, Window};
 
   let session = auv_driver::open_local().map_err(|error| RenderInspectionError::FinalCapture(error.to_string()))?;

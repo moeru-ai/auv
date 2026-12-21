@@ -335,16 +335,17 @@ fn load_screenshot(path: &Path) -> AuvResult<RgbImage> {
 }
 
 fn capture_target_screenshot(target_app: &str, target_title: Option<&str>) -> AuvResult<RgbImage> {
+  use auv_driver::WindowCapability as _;
+
   let session = auv_driver::open_local().map_err(|error| error.to_string())?;
   let window = session
-    .window()
-    .resolve(auv_driver::WindowSelector {
+    .resolve_window(auv_driver::WindowSelector {
       app: Some(auv_driver::App::id(target_app)),
       title: target_title.map(|title| auv_driver::TextMatcher::Contains(title.to_string())),
       main_visible: true,
     })
     .map_err(|error| error.to_string())?;
-  let capture = session.window().capture(&window).map_err(|error| error.to_string())?;
+  let capture = session.capture_window(&window).map_err(|error| error.to_string())?;
   validate_minecraft_image_buffer(
     capture.image.width(),
     capture.image.height(),

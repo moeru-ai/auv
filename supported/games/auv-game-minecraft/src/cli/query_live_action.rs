@@ -1,4 +1,4 @@
-use auv_driver::{InputActionResult, WindowInput as _, geometry::WindowPoint};
+use auv_driver::{InputActionResult, WindowCapability as _, WindowInput as _, geometry::WindowPoint};
 
 /// Delivers direct Minecraft window clicks for live projection workflows.
 pub struct DirectWindowPointClickExecutor {
@@ -18,14 +18,13 @@ impl DirectWindowPointClickExecutor {
   pub fn click(&self, window_point: WindowPoint) -> Result<InputActionResult, String> {
     let session = auv_driver::open_local().map_err(|error| error.to_string())?;
     let window = session
-      .window()
-      .resolve(auv_driver::WindowSelector {
+      .resolve_window(auv_driver::WindowSelector {
         app: Some(auv_driver::App::id(self.target_app.clone())),
         title: Some(auv_driver::TextMatcher::Contains(self.target_title.clone())),
         main_visible: true,
       })
       .map_err(|error| error.to_string())?;
-    let action = session.window().click(&window, window_point, auv_driver::ClickOptions::default()).map_err(|error| error.to_string())?;
+    let action = session.click(&window, window_point, auv_driver::ClickOptions::default()).map_err(|error| error.to_string())?;
     Ok(action)
   }
 }

@@ -175,7 +175,7 @@ mod platform {
 
   fn activate(window: &auv_driver::window::Window) -> Result<(), String> {
     let session = auv_driver::open_local().map_err(|error| format!("failed to open Windows driver: {error}"))?;
-    session.window().activate(window).map_err(|error| format!("failed to activate NetEase window: {error}"))
+    session.windows().window().activate(window).map_err(|error| format!("failed to activate NetEase window: {error}"))
   }
 }
 
