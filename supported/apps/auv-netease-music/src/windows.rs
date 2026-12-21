@@ -27,6 +27,7 @@ impl Default for ResolveOptions {
 
 #[cfg(target_os = "windows")]
 pub fn resolve_window(options: &ResolveOptions) -> Result<Option<Window>, String> {
+  use auv_driver::WindowCapability as _;
   use auv_driver::error::DriverError;
   use auv_driver::selector::{App, Window as WindowSelector};
 

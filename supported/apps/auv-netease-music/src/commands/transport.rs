@@ -201,7 +201,7 @@ mod platform {
       resolve_window(&inputs.resolve)?.ok_or_else(|| "NetEase Cloud Music has no visible window; run `open-window` first".to_string())?;
     let session = auv_driver::open_local().map_err(|error| format!("failed to open Windows driver: {error}"))?;
     let snapshot =
-      session.accessibility().snapshot_window(&window).map_err(|error| format!("failed to capture NetEase UIA tree: {error}"))?;
+      session.windows().accessibility().snapshot_window(&window).map_err(|error| format!("failed to capture NetEase UIA tree: {error}"))?;
     let matched = choose_control(
       snapshot.nodes.iter().map(|node| NodeEvidence {
         path: &node.path,
@@ -228,6 +228,7 @@ mod platform {
     let control_name = matched.name.to_string();
     let automation_id = matched.automation_id.to_string();
     let delivery = session
+      .windows()
       .accessibility()
       .select_node(&window, &node_path)
       .map_err(|error| format!("failed to invoke NetEase UIA control {control_name:?} at {node_path}: {error}"))?;

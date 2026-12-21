@@ -246,7 +246,8 @@ pub fn run_playback_status_probe(inputs: &PlaybackStatusInputs) -> Result<Playba
   };
 
   let session = auv_driver::open_local().map_err(|error| format!("failed to open Windows driver: {error}"))?;
-  let snapshot = session.accessibility().snapshot_window(&window).map_err(|error| format!("failed to capture NetEase UIA tree: {error}"))?;
+  let snapshot =
+    session.windows().accessibility().snapshot_window(&window).map_err(|error| format!("failed to capture NetEase UIA tree: {error}"))?;
 
   let matched = match find_playpause_control(
     snapshot.nodes.iter().map(|node| NodeEvidence {

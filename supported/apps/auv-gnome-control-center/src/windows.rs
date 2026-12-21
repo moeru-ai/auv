@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use auv_driver::WindowCapability as _;
 use auv_driver::{Rect, Window};
 use serde::{Deserialize, Serialize};
 
@@ -48,9 +46,8 @@ mod platform {
   use std::process::Stdio;
   use std::time::Instant;
 
-  use auv_driver::DriverError;
   use auv_driver::selector::{AppSelector, TextMatcher, Window as SelectWindow, WindowSelector};
-  use auv_driver_linux::LinuxDriverSession;
+  use auv_driver::{DriverError, LocalDriverSession, WindowCapability as _};
 
   use super::*;
   pub fn open_or_resolve(options: &ResolveOptions) -> Result<(Window, OpenWindowReport), String> {
@@ -99,7 +96,7 @@ mod platform {
     }
   }
 
-  pub fn resolve_window(session: &LinuxDriverSession) -> Result<Window, DriverError> {
+  pub fn resolve_window(session: &LocalDriverSession) -> Result<Window, DriverError> {
     let selectors = [
       WindowSelector::default().owned_by(AppSelector {
         id: Some(TextMatcher::Contains(APP_ID.to_string())),
