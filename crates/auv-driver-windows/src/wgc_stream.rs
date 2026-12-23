@@ -42,8 +42,8 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
-  D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT,
-  D3D11_USAGE_STAGING, ID3D11Texture2D,
+  D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+  D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -154,9 +154,14 @@ impl TexturePool {
         Quality: 0,
       },
       Usage: usage,
-      // TODO(windows-stream-encoder): a stream encoder's video processor needs render-target and
-      // shader-resource bind flags on default-usage frames; add them with that encoder.
-      BindFlags: 0,
+      // A default-usage frame is the input of the stream encoder's D3D11 video processor
+      // (`video_encoder.rs`), which needs a bindable resource; staging textures take no flags.
+      // The pair matches what WGC's own frame-pool surfaces carry.
+      BindFlags: if usage == D3D11_USAGE_DEFAULT {
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+      } else {
+        0
+      },
       CPUAccessFlags: cpu_access,
       MiscFlags: 0,
     };
@@ -225,13 +230,55 @@ impl TexturePool {
 }
 
 /// The pixels of one resident stream frame: a texture of the stream's pool, read back to the CPU
-/// only when a consumer asks.
-///
-/// TODO(windows-stream-encoder): the Media Foundation encoder takes the texture itself through
-/// `as_any`; add an accessor for it with that encoder. Capture consumers only need `to_rgba`.
+/// only when a consumer asks. The stream encoder reads the texture itself ([`frame_texture`]).
 struct WgcFramePixels {
   frame: Arc<PooledTexture>,
   pool: Arc<TexturePool>,
+}
+
+/// The GPU texture behind one stream frame, for an encoder that reads it without a CPU copy.
+pub(crate) struct FrameTexture {
+  pub(crate) texture: ID3D11Texture2D,
+  pub(crate) size: (u32, u32),
+  /// The device the texture lives on; an encoder can only read it on the same device.
+  pub(crate) device: Arc<D3dContext>,
+}
+
+/// The texture behind a frame of a stream opened here, or `None` for frames from any other
+/// source.
+///
+/// NOTICE: the returned texture is not held out of the pool. Once the frame's last `StreamFrame`
+/// drops, the pool may copy a newer frame into it. That is safe for work queued on the device's
+/// immediate context before the drop (the encoder's video-processor blit): the GPU runs
+/// immediate-context work in submission order, so the later copy cannot overtake the read.
+pub(crate) fn frame_texture(pixels: &dyn FramePixels) -> Option<FrameTexture> {
+  let pixels = pixels.as_any().downcast_ref::<WgcFramePixels>()?;
+  Some(FrameTexture {
+    texture: pixels.frame.texture().clone(),
+    size: pixels.frame.size,
+    device: Arc::clone(&pixels.pool.d3d),
+  })
+}
+
+/// A stream texture pool fed from plain textures, for encoder tests that have no window to
+/// capture. Frames go through the same pool copy, recycling and bind flags as WGC frames.
+#[cfg(test)]
+pub(crate) struct TestFramePool(Arc<TexturePool>);
+
+#[cfg(test)]
+impl TestFramePool {
+  pub(crate) fn new(d3d: Arc<D3dContext>) -> Self {
+    Self(TexturePool::new(d3d))
+  }
+
+  /// A frame holding a pool copy of `source`.
+  pub(crate) fn frame(&self, source: &ID3D11Texture2D, size: (u32, u32)) -> Arc<dyn FramePixels> {
+    let frame = self.0.copy(source, size).expect("copying a test texture into a stream pool");
+    Arc::new(WgcFramePixels {
+      frame: Arc::new(frame),
+      pool: Arc::clone(&self.0),
+    })
+  }
 }
 
 impl FramePixels for WgcFramePixels {
