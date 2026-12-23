@@ -34,7 +34,7 @@ pub(crate) use atspi_stub as atspi;
 pub use accessibility::{AxNode, AxTreeSnapshot};
 pub use auv_driver_common::vision::{OcrMatch, OcrMatches};
 pub use descriptor::{LINUX_DESKTOP_CAPABILITIES, LinuxDriverDescriptor, linux_driver_descriptor};
-pub use driver::{CaptureBackend, InputBackend, LinuxDriver, LinuxDriverSession};
+pub use driver::{CaptureBackend, InputBackend, InputTiming, LinuxDriver, LinuxDriverSession};
 pub use ocr::{OcrError, recognize_text_in_rgba};
 pub use permission::{LinuxPortalProbe, PortalInterfaceProbe, probe_portals};
 pub use session::{AccessibilityApi, ApplicationApi, ClipboardApi, DisplayApi, InputApi, PermissionApi, VisionApi, WindowApi};

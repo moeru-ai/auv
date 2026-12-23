@@ -38,6 +38,14 @@ impl LocalDriver {
     self
   }
 
+  /// Replaces the Linux input waits without affecting other platforms. Without
+  /// this call the selected backend keeps its own defaults.
+  #[cfg(target_os = "linux")]
+  pub fn with_linux_input_timing(mut self, timing: LinuxInputTiming) -> Self {
+    self.inner = self.inner.with_input_timing(timing);
+    self
+  }
+
   /// Selects the Linux screen capture backend without affecting other platforms.
   #[cfg(target_os = "linux")]
   pub fn with_linux_capture_backend(mut self, backend: LinuxCaptureBackend) -> Self {
@@ -237,4 +245,4 @@ mod tests;
 pub use auv_driver_linux::{LinuxPortalProbe, kde_authorization, probe_portals, set_kde_authorization, verify_portal_identity};
 
 #[cfg(target_os = "linux")]
-pub use auv_driver_linux::{CaptureBackend as LinuxCaptureBackend, InputBackend as LinuxInputBackend};
+pub use auv_driver_linux::{CaptureBackend as LinuxCaptureBackend, InputBackend as LinuxInputBackend, InputTiming as LinuxInputTiming};
