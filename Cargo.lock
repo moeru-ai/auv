@@ -885,6 +885,7 @@ dependencies = [
  "auv-auto-loop",
  "auv-driver-common",
  "auv-driver-overlay",
+ "auv-video",
  "image",
  "serde",
  "serde_json",

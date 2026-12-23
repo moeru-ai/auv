@@ -9,7 +9,7 @@ use TypeScript. Raw run output stays local.
 
 Count: **90**
 
-- [`2026-12-24-windows-capture-stream.md`](2026-12-24-windows-capture-stream.md): Resident WGC window streams behind `CaptureStreamCapability`: one stream thread per stream, latest-frame-wins slot, `max_fps` pacing, in-place `Recreate` only for resident streams, session settings, and the live checks still to run.
+- [`2026-12-24-windows-capture-stream.md`](2026-12-24-windows-capture-stream.md): Resident WGC window streams behind `CaptureStreamCapability`: one stream thread per stream, latest-frame-wins slot, `max_fps` pacing, in-place `Recreate` only for resident streams, session settings, the Media Foundation H.264 stream encoder with its 1080p/4K encode evidence, and the live checks still to run.
 
 - [`2026-11-03-windows-dpi-awareness.md`](2026-11-03-windows-dpi-awareness.md): issue #460 fix: `auv.exe` declares per-monitor-v2 DPI awareness in its manifest, the driver never changes a host's awareness (warns instead), tests and evals opt in; `PrintWindow` bitmap sized at the window DPI; before/after live numbers at 150%.
 
