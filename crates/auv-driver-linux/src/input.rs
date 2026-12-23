@@ -22,6 +22,8 @@ use crate::clipboard::{
 pub(crate) enum InputSession {
   Portal(PortalSession),
   #[cfg(target_os = "linux")]
+  WaylandVirtual(crate::native::wayland_virtual::InputSession),
+  #[cfg(target_os = "linux")]
   Uinput(crate::native::uinput::InputSession),
 }
 
@@ -40,6 +42,8 @@ impl InputSession {
         }
       }
       #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.keymap()?.held_keys(symbols).map(|keys| keys.into_iter().map(HeldKey::Key).collect()),
+      #[cfg(target_os = "linux")]
       Self::Uinput(session) => {
         let layout = crate::native::keymap::Keymap::load()?;
         session.validate_keys(&layout, symbols)?;
@@ -52,6 +56,7 @@ impl InputSession {
     #[cfg(target_os = "linux")]
     match (self, key) {
       (Self::Portal(session), HeldKey::Key(code)) => session.key_transition(*code, down),
+      (Self::WaylandVirtual(session), HeldKey::Key(code)) => session.key_transition(*code, down),
       (Self::Uinput(session), HeldKey::Key(code)) => session.key_transition(*code, down),
     }
     #[cfg(not(target_os = "linux"))]
@@ -73,6 +78,8 @@ impl InputSession {
         result
       }
       #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.keymap().map(KeyboardLayout::Keymap),
+      #[cfg(target_os = "linux")]
       Self::Uinput(_) => crate::native::keymap::Keymap::load().map(KeyboardLayout::Keymap),
     }
   }
@@ -81,6 +88,11 @@ impl InputSession {
     match (self, layout) {
       #[cfg(target_os = "linux")]
       (Self::Portal(session), KeyboardLayout::Keymap(layout)) => {
+        let keys = plan.steps.iter().flat_map(|(chord, _)| chord.modifiers.iter().copied().chain([chord.key])).collect::<Vec<_>>();
+        session.validate_keys(layout, &keys)
+      }
+      #[cfg(target_os = "linux")]
+      (Self::WaylandVirtual(session), KeyboardLayout::Keymap(layout)) => {
         let keys = plan.steps.iter().flat_map(|(chord, _)| chord.modifiers.iter().copied().chain([chord.key])).collect::<Vec<_>>();
         session.validate_keys(layout, &keys)
       }
@@ -104,6 +116,8 @@ impl InputSession {
         #[cfg(target_os = "linux")]
         (Self::Portal(session), KeyboardLayout::Keymap(layout)) => session.key_chord(layout, &chord.modifiers, chord.key)?,
         #[cfg(target_os = "linux")]
+        (Self::WaylandVirtual(session), KeyboardLayout::Keymap(layout)) => session.key_chord(layout, &chord.modifiers, chord.key)?,
+        #[cfg(target_os = "linux")]
         (Self::Uinput(session), KeyboardLayout::Keymap(layout)) => session.key_chord(layout, &chord.modifiers, chord.key)?,
         #[cfg(not(target_os = "linux"))]
         (Self::Portal(session), KeyboardLayout::Portal) => session.key_chord(&chord.modifiers, chord.key)?,
@@ -117,6 +131,8 @@ impl InputSession {
     match self {
       Self::Portal(session) => session.button(point, button, down),
       #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.button(point, button, down),
+      #[cfg(target_os = "linux")]
       Self::Uinput(session) => session.button(button, down),
     }
   }
@@ -125,6 +141,8 @@ impl InputSession {
     match self {
       Self::Portal(session) => session.move_to(point),
       #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.move_to(point),
+      #[cfg(target_os = "linux")]
       Self::Uinput(session) => session.move_to(point),
     }
   }
@@ -132,12 +150,16 @@ impl InputSession {
     match self {
       Self::Portal(session) => session.click_at(point, button, click, modifiers),
       #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.click_at(point, button, click, modifiers),
+      #[cfg(target_os = "linux")]
       Self::Uinput(session) => session.click_at(point, button, click, modifiers),
     }
   }
   fn scroll_at(&mut self, point: Point, scroll: Scroll) -> DriverResult<()> {
     match self {
       Self::Portal(session) => session.scroll_at(point, scroll),
+      #[cfg(target_os = "linux")]
+      Self::WaylandVirtual(session) => session.scroll_at(point, scroll),
       #[cfg(target_os = "linux")]
       Self::Uinput(session) => session.scroll_at(point, scroll),
     }
@@ -350,6 +372,10 @@ fn input_session(state: &Arc<Mutex<LinuxDriverSessionState>>) -> DriverResult<Ar
     let restore_tokens = state.restore_tokens.clone();
     let input = match state.input_backend {
       InputBackend::Portal => InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref())?),
+      #[cfg(target_os = "linux")]
+      InputBackend::WaylandVirtual => InputSession::WaylandVirtual(crate::native::wayland_virtual::InputSession::open()?),
+      #[cfg(not(target_os = "linux"))]
+      InputBackend::WaylandVirtual => return Err(DriverError::unsupported("Linux Wayland virtual input")),
       #[cfg(target_os = "linux")]
       InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open()?),
       #[cfg(not(target_os = "linux"))]

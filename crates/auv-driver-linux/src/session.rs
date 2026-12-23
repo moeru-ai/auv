@@ -112,29 +112,45 @@ impl ApplicationApi<'_> {
 }
 
 impl PermissionApi<'_> {
-  /// Establishes and retains input/capture Portal sessions without injecting
-  /// keys or pointer events. Each Portal can request its own initial consent.
+  /// Establishes and retains input/capture sessions without injecting keys or
+  /// pointer events. Non-portal input backends skip RemoteDesktop consent.
   pub fn authorize_portals(&self) -> DriverResult<()> {
     let mut state = self.session.state.lock().expect("linux driver session state poisoned");
-    let authorization = if state.input_session.is_none() || state.input_backend == crate::InputBackend::Uinput {
-      Some(crate::native::portal::InputSession::open(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?)
-    } else {
-      None
-    };
-    // Explicit Portal setup must not replace a selected uinput session.
-    let temporary_authorization = if state.input_backend == crate::InputBackend::Portal {
-      if let Some(session) = authorization {
-        state.input_session = Some(std::sync::Arc::new(std::sync::Mutex::new(crate::input::InputSession::Portal(session))));
+    if state.input_session.is_none() {
+      match state.input_backend {
+        crate::InputBackend::Portal => {
+          let session = crate::native::portal::InputSession::open(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?;
+          state.input_session = Some(std::sync::Arc::new(std::sync::Mutex::new(crate::input::InputSession::Portal(session))));
+        }
+        #[cfg(target_os = "linux")]
+        crate::InputBackend::WaylandVirtual => {
+          let session = crate::native::wayland_virtual::InputSession::open()?;
+          state.input_session = Some(std::sync::Arc::new(std::sync::Mutex::new(crate::input::InputSession::WaylandVirtual(session))));
+        }
+        #[cfg(not(target_os = "linux"))]
+        crate::InputBackend::WaylandVirtual => {
+          return Err(DriverError::unsupported("Linux Wayland virtual input"));
+        }
+        // uinput bypasses the RemoteDesktop portal to avoid hanging on compositors without it.
+        crate::InputBackend::Uinput => {}
       }
-      None
-    } else {
-      authorization
-    };
-    if state.screencast_session.is_none() {
-      state.screencast_session =
-        Some(crate::native::portal::ScreenCastSession::open_monitor(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?);
     }
-    drop(temporary_authorization);
+    match state.capture_backend {
+      crate::CaptureBackend::Portal => {
+        if state.screencast_session.is_none() {
+          state.screencast_session =
+            Some(crate::native::portal::ScreenCastSession::open_monitor(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?);
+        }
+      }
+      #[cfg(target_os = "linux")]
+      crate::CaptureBackend::WaylandScreencopy => {
+        crate::native::wlr_screencopy::probe_available()?;
+      }
+      #[cfg(not(target_os = "linux"))]
+      crate::CaptureBackend::WaylandScreencopy => {
+        return Err(DriverError::unsupported("Linux Wayland wlr-screencopy"));
+      }
+    }
     Ok(())
   }
 
@@ -336,7 +352,7 @@ impl WindowInput for WindowApi<'_> {
     let state = self.session.state.lock().expect("linux driver session state poisoned");
     match state.input_backend {
       crate::InputBackend::Uinput => crate::native::SCROLL_PIXELS_PER_WHEEL_NOTCH / crate::native::HI_RES_UNITS_PER_WHEEL_NOTCH,
-      crate::InputBackend::Portal => crate::native::SCROLL_PIXELS_PER_WHEEL_NOTCH,
+      crate::InputBackend::Portal | crate::InputBackend::WaylandVirtual => crate::native::SCROLL_PIXELS_PER_WHEEL_NOTCH,
     }
   }
 

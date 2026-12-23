@@ -11,12 +11,22 @@ use crate::native::portal::{ClipboardSession, RestoreTokenStore, ScreenCastSessi
 pub enum InputBackend {
   #[default]
   Portal,
+  WaylandVirtual,
   Uinput,
+}
+
+/// Select the screen capture mechanism explicitly; delivery failures never switch backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureBackend {
+  #[default]
+  Portal,
+  WaylandScreencopy,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LinuxDriver {
   input_backend: InputBackend,
+  capture_backend: CaptureBackend,
   portal_state_root: Option<PathBuf>,
   #[cfg(target_os = "linux")]
   portal_app_id: Option<ashpd::AppID>,
@@ -32,6 +42,12 @@ impl LinuxDriver {
   /// Selects the foreground input mechanism for newly opened sessions.
   pub fn with_input_backend(mut self, backend: InputBackend) -> Self {
     self.input_backend = backend;
+    self
+  }
+
+  /// Selects the screen capture mechanism for newly opened sessions.
+  pub fn with_capture_backend(mut self, backend: CaptureBackend) -> Self {
+    self.capture_backend = backend;
     self
   }
 
@@ -73,6 +89,7 @@ pub(crate) struct LinuxDriverSessionState {
   pub(crate) clipboard_session: Option<ClipboardSession>,
   pub(crate) input_session: Option<Arc<Mutex<crate::input::InputSession>>>,
   pub(crate) input_backend: InputBackend,
+  pub(crate) capture_backend: CaptureBackend,
   pub(crate) screencast_session: Option<ScreenCastSession>,
   pub(crate) restore_tokens: Option<RestoreTokenStore>,
   #[cfg(target_os = "linux")]
@@ -98,6 +115,7 @@ impl Driver for LinuxDriver {
     Ok(LinuxDriverSession {
       state: Arc::new(Mutex::new(LinuxDriverSessionState {
         input_backend: self.input_backend,
+        capture_backend: self.capture_backend,
         restore_tokens: self.portal_state_root.clone().map(RestoreTokenStore::new),
         portal_app_id: self.portal_app_id.clone(),
         ..Default::default()

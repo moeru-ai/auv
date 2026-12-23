@@ -30,6 +30,11 @@ pub(crate) struct Keymap {
 
 impl Keymap {
   pub fn load() -> DriverResult<Self> {
+    Self::from_xkb_text(&Self::load_xkb_text()?)
+  }
+
+  /// Reads raw XKB keymap text from the compositor's `wl_keyboard`.
+  pub(crate) fn load_xkb_text() -> DriverResult<String> {
     let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland keyboard: {error}")))?;
     let (globals, mut queue) = registry_queue_init::<KeyboardState>(&connection).map_err(|error| backend(error.to_string()))?;
     let qh = queue.handle();
@@ -43,8 +48,7 @@ impl Keymap {
     if seat.version() >= 5 {
       seat.release();
     }
-    let text = state.keymap.ok_or_else(|| backend("compositor did not provide an XKB keymap"))??;
-    Self::from_xkb_text(&text)
+    state.keymap.ok_or_else(|| backend("compositor did not provide an XKB keymap"))?
   }
 
   pub(crate) fn from_xkb_text(text: &str) -> DriverResult<Self> {
