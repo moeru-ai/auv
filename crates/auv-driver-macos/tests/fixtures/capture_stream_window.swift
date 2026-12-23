@@ -59,7 +59,8 @@ DispatchQueue.global().async {
   DispatchQueue.main.async { app.terminate(nil) }
 }
 
-print("ready \(window.windowNumber)")
+// Report once the run loop runs, so the window is on screen at its final frame.
+DispatchQueue.main.async { print("ready \(window.windowNumber)") }
 // A failed test must not leave the window running indefinitely.
 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { app.terminate(nil) }
 app.run()
