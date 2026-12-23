@@ -105,8 +105,8 @@ mod native {
   use windows::Win32::Foundation::{HWND, POINT};
   use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
   use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
   };
   use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
   use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -258,21 +258,52 @@ mod native {
       let mut d3d11_context: Option<ID3D11DeviceContext> = None;
       let mut feature_level = D3D_FEATURE_LEVEL_11_0;
 
-      D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        7,
-        Some(&mut d3d11_device),
-        Some(&mut feature_level),
-        Some(&mut d3d11_context),
-      )
-      .map_err(|e| backend(format!("D3D11CreateDevice failed: {e}")))?;
+      // Video support lets a Media Foundation hardware encoder convert frames with the D3D11
+      // video processor on this same device, so stream frames need no cross-device copy. A driver
+      // without it still captures, so retry without the flag.
+      // TODO(windows-stream-encoder): no encoder consumes the video device yet; the Media
+      // Foundation H.264 stream encoder slice is the consumer.
+      let mut create = |flags| {
+        D3D11CreateDevice(
+          None,
+          D3D_DRIVER_TYPE_HARDWARE,
+          None,
+          flags,
+          Some(&[D3D_FEATURE_LEVEL_11_0]),
+          7,
+          Some(&mut d3d11_device),
+          Some(&mut feature_level),
+          Some(&mut d3d11_context),
+        )
+      };
+      create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+        .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+        .map_err(|e| backend(format!("D3D11CreateDevice failed: {e}")))?;
 
       let d3d_device = d3d11_device.ok_or_else(|| backend("D3D11 device was None"))?;
       let d3d_context = d3d11_context.ok_or_else(|| backend("D3D11 context was None"))?;
+
+      // NOTICE: the immediate context is used from threads that AUV does not schedule. WGC
+      // free-threaded frame pools call `FrameArrived` on their own thread-pool threads (AUV's copy
+      // there takes `D3dContext::context`'s mutex), and a Media Foundation encoder reached through
+      // `IMFDXGIDeviceManager` uses this device's immediate context on its own worker threads,
+      // where that mutex cannot reach. MF requires a multithread-protected device for that
+      // (`IMFDXGIDeviceManager::ResetDevice` documentation); D3D11 then serializes every
+      // immediate-context call internally. AUV's own calls still take the mutex, which also keeps
+      // `Map`/`Unmap` pairs together.
+      // `ID3D11Multithread` is the D3D11.4 form of `ID3D10Multithread` and is exposed by the
+      // immediate context, not the device:
+      // `https://learn.microsoft.com/windows/win32/api/d3d11_4/nn-d3d11_4-id3d11multithread`.
+      // Removal condition: encoders get their own device and frames cross devices through shared
+      // textures.
+      let multithread = d3d_context
+        .cast::<ID3D11Multithread>()
+        .map_err(|error| backend(format!("D3D11 immediate context has no multithread protection: {error}")))?;
+      // Set returns the previous setting; false is not a failure.
+      let _ = multithread.SetMultithreadProtected(true);
+      if !multithread.GetMultithreadProtected().as_bool() {
+        return Err(backend("D3D11 immediate context multithread protection could not be enabled"));
+      }
 
       let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| backend(format!("failed to cast ID3D11Device to IDXGIDevice: {e}")))?;
 
