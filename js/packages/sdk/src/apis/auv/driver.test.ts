@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { FocusTextRequestSchema, FocusTextResponseSchema } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import { ActivateApplicationRequestSchema, ActivateApplicationResponseSchema, ApplicationActivationMethod, ApplicationIdKind } from '../../gen/auv/api/driver/v1/application_pb'
 import { CaptureResolution, CaptureWindowRequestSchema, CaptureWindowResponseSchema, GetCaptureImageRequestSchema, GetCaptureImageResponseSchema } from '../../gen/auv/api/driver/v1/capture_pb'
+import { CloseCaptureStreamRequestSchema, CloseCaptureStreamResponseSchema, OpenCaptureStreamRequestSchema, OpenCaptureStreamResponseSchema, StreamState, SubscribeFramesRequestSchema, SubscribeFramesResponseSchema } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import { ListDisplaysResponseSchema } from '../../gen/auv/api/driver/v1/display_pb'
 import { ClickPointRequestSchema, ClickPointResponseSchema, CreateMouseResponseSchema, DisturbanceLevel, DragMouseRequestSchema, DragMouseResponseSchema, HoldKeysRequestSchema, HoldKeysResponseSchema, InputDeliveryPath, InputPolicy, KeyDownRequestSchema, KeyDownResponseSchema, KeyUpRequestSchema, KeyUpResponseSchema, MouseButton, MouseDownRequestSchema, MouseDownResponseSchema, MouseUpRequestSchema, MouseUpResponseSchema, PerformKeyboardInputsRequestSchema, PerformKeyboardInputsResponseSchema, ScrollDeliveryCandidate, ScrollUntilStopReason, ScrollWindowRequestSchema, ScrollWindowResponseSchema, ScrollWindowUntilRequestSchema, ScrollWindowUntilResponseSchema, ScrollWindowWithMotionRequestSchema, ScrollWindowWithMotionResponseSchema, StandardMotionTimingFunction, StreamWindowScrollRequestSchema, StreamWindowScrollResponseSchema } from '../../gen/auv/api/driver/v1/input_pb'
 import { RecognizeTextRequestSchema, RecognizeTextResponseSchema } from '../../gen/auv/api/driver/v1/text_recognition_pb'
@@ -232,6 +233,78 @@ describe('runner Driver control surface', () => {
     expect(request.options?.policy).toBe(InputPolicy.BACKGROUND_ONLY)
     expect(request.options?.deliveryCandidates).toEqual([ScrollDeliveryCandidate.WINDOW_TARGETED_WHEEL, ScrollDeliveryCandidate.FOREGROUND_HID])
     expect(response.scroll?.deltaY).toBe(300)
+  })
+
+  it('opens, subscribes to and closes a capture stream lease', async () => {
+    const calls: UnaryCall[] = []
+    const sent: Uint8Array[] = []
+    let streamedMethod = ''
+    const connection = await connect({
+      local: true,
+      transport: {
+        close() {},
+        async connect() {},
+        async duplex(call) {
+          streamedMethod = call.method
+          return {
+            close() {},
+            async halfClose() {},
+            responses: (async function* () {
+              yield toBinary(SubscribeFramesResponseSchema, create(SubscribeFramesResponseSchema, {
+                event: { case: 'status', value: { state: StreamState.LIVE, stream: { streamId: 'stream-1' } } },
+              }))
+              yield toBinary(SubscribeFramesResponseSchema, create(SubscribeFramesResponseSchema, {
+                event: { case: 'frame', value: { skippedSinceLast: 2n, stream: { streamId: 'stream-1' }, time: { arrivalTimeNs: 7n, sourceSequence: 3n } } },
+              }))
+            })(),
+            async send(body) { sent.push(body) },
+          }
+        },
+        async unary(call) {
+          calls.push(call)
+          switch (call.method) {
+            case '/auv.api.driver.v1.CaptureStreamService/CloseCaptureStream':
+              return toBinary(CloseCaptureStreamResponseSchema, create(CloseCaptureStreamResponseSchema))
+            case '/auv.api.driver.v1.CaptureStreamService/OpenCaptureStream':
+              return toBinary(OpenCaptureStreamResponseSchema, create(OpenCaptureStreamResponseSchema, {
+                lease: { leaseId: 'lease-1' },
+                stream: { streamId: 'stream-1' },
+              }))
+            default:
+              throw new Error(`unexpected method: ${call.method}`)
+          }
+        },
+      },
+    })
+    const runner = createAuv(connection).runner({ runnerClass: 'auv.core.local' })
+    expect(Object.keys(runner.captureStreams)).toEqual(['close', 'open', 'subscribeFrames'])
+
+    const opened = await runner.captureStreams.open({
+      idleTimeout: 5000,
+      profile: { maxFps: 30, resolution: CaptureResolution.LOGICAL },
+      target: { target: { case: 'window', value: { windowId: 'w-1' } } },
+    })
+    const events = []
+    for await (const event of await runner.captureStreams.subscribeFrames({ includeCaptureRef: true, stream: { selector: { case: 'lease', value: opened.lease! } } }))
+      events.push(event.event)
+    await runner.captureStreams.close({ lease: opened.lease })
+
+    expect(calls.map(call => call.method)).toEqual([
+      '/auv.api.driver.v1.CaptureStreamService/OpenCaptureStream',
+      '/auv.api.driver.v1.CaptureStreamService/CloseCaptureStream',
+    ])
+    const open = fromBinary(OpenCaptureStreamRequestSchema, calls[0]!.body)
+    expect(open.target?.target).toEqual({ case: 'window', value: expect.objectContaining({ windowId: 'w-1' }) })
+    expect(open.profile).toMatchObject({ maxFps: 30, resolution: CaptureResolution.LOGICAL })
+    expect(open.idleTimeout).toMatchObject({ nanos: 0, seconds: 5n })
+    expect(streamedMethod).toBe('/auv.api.driver.v1.CaptureStreamService/SubscribeFrames')
+    const subscribe = fromBinary(SubscribeFramesRequestSchema, sent[0]!)
+    expect(subscribe.includeCaptureRef).toBe(true)
+    expect(subscribe.stream?.selector).toEqual({ case: 'lease', value: expect.objectContaining({ leaseId: 'lease-1' }) })
+    expect(events.map(event => event.case)).toEqual(['status', 'frame'])
+    expect(events[1]).toMatchObject({ value: { skippedSinceLast: 2n, time: { sourceSequence: 3n } } })
+    expect(fromBinary(CloseCaptureStreamRequestSchema, calls[1]!.body).lease?.leaseId).toBe('lease-1')
+    await connection.close()
   })
 
   it('streams a timed window scroll with its motion plan and decodes completion', async () => {
