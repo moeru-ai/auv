@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use auv_driver_common::geometry::Rect;
+#[cfg(target_os = "macos")]
+use auv_driver_common::{CaptureResolution, CaptureStream, FrameSink, Position, StreamConfig, Window, WindowPoint};
 use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
 
 use crate::descriptor::{MacosDriverDescriptor, macos_driver_descriptor};
@@ -68,9 +70,22 @@ impl Driver for MacosDriver {
   }
 }
 
-// TODO(capture-stream-platforms): resident streams land per platform; until then
-// every target reports Unsupported through the trait defaults.
-impl CaptureStreamCapability for MacosDriverSession {}
+/// macOS streams windows through ScreenCaptureKit (macOS 14+).
+///
+/// TODO(macos-display-streams): display streams keep the Unsupported default;
+/// no Runner consumer needs them yet. Add them with the first one.
+impl CaptureStreamCapability for MacosDriverSession {
+  #[cfg(target_os = "macos")]
+  fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    let window_id = crate::session::window_number(window)?;
+    let logical = config.resolution == CaptureResolution::Logical;
+    let prepared =
+      crate::native::capture_stream::prepare_window_stream(window_id, logical, config.max_fps.get()).map_err(crate::session::backend)?;
+    let origin = Position::in_window(&window.reference, WindowPoint::new(0.0, 0.0));
+    let stream = prepared.start(sink, Some(origin)).map_err(crate::session::backend)?;
+    Ok(Box::new(stream))
+  }
+}
 
 // TODO(capture-stream-platforms): native encoders land with each platform's
 // stream slice.
