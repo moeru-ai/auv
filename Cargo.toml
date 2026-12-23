@@ -43,6 +43,7 @@ members = [
   "crates/auv-driver-overlay-macos",
   "crates/auv-driver-overlay-windows",
   "supported/apps/auv-steam",
+  "crates/auv-video",
   "crates/auv-view",
   "crates/auv-bench-osu",
   "crates/auv-trace-atif",
