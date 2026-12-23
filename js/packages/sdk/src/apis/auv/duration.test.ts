@@ -3,7 +3,7 @@ import type { UnaryCall } from '../../transport/types'
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { describe, expect, it } from 'vitest'
 
-import { ClickPointRequestSchema, ClickPointResponseSchema, PressKeysRequestSchema, PressKeysResponseSchema, ScrollUntilBeginSchema, ScrollUntilStopReason, ScrollWindowUntilRequestSchema, ScrollWindowUntilResponseSchema } from '../../gen/auv/api/driver/v1/input_pb'
+import { ClickPointRequestSchema, ClickPointResponseSchema, InputPolicy, PressKeysRequestSchema, PressKeysResponseSchema, ScrollUntilBeginSchema, ScrollUntilStopReason, ScrollWindowUntilRequestSchema, ScrollWindowUntilResponseSchema } from '../../gen/auv/api/driver/v1/input_pb'
 import { ResolveWindowResponseSchema } from '../../gen/auv/api/driver/v1/window_pb'
 import { connect } from '../../node/index'
 import { createAuv } from './client'
@@ -81,6 +81,7 @@ describe('millisecond durations', () => {
     expect(press.options?.settle).toMatchObject({ nanos: 120_000_000, seconds: 0n })
     expect(press.options?.keys).toEqual(['return'])
     expect(press.target?.recipient).toEqual({ case: 'foreground', value: true })
+    expect(press.policy).toBe(InputPolicy.FOREGROUND_PREFERRED)
     const begin = fromBinary(ScrollWindowUntilRequestSchema, sent[0]!).event
     expect(begin.case === 'begin' && begin.value.settle).toMatchObject({ nanos: 300_000_000, seconds: 0n })
   })
