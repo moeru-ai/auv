@@ -1,0 +1,172 @@
+// EXPERIMENTAL / UNSTABLE
+//
+// Resident capture streams owned by the Runner (see "Capture Stream" in
+// docs/TERMS_AND_CONCEPTS.md). Every name here is provisional.
+syntax = "proto3";
+
+package auv.api.driver.v1;
+
+import "auv/api/annotations/v1/annotations.proto";
+import "auv/api/driver/v1/capture.proto";
+import "auv/api/driver/v1/recent_frames.proto";
+import "auv/api/image/v1/image.proto";
+import "google/protobuf/duration.proto";
+
+// Leases on Runner-owned capture streams and their frame timestamps. Pixels
+// never travel through this service: a frame carries at most a CaptureRef,
+// fetched with CaptureService.GetCaptureImage.
+//
+// TODO(capture-stream-video): SubscribeVideo (H.264 for a live viewer) lands
+// with the stream encoder slice.
+// TODO(capture-stream-recording): Start/Stop/GetStreamRecording (fragmented
+// MP4 trace artifacts) land with the stream recording slice. They are named
+// `StreamRecording`, not `Recording`, so they do not collide with run
+// recording.
+// TODO(capture-stream-recognition): in-Runner recognition on stream frames
+// needs an owner decision on whether it belongs in the core lane.
+service CaptureStreamService {
+  // Opens (or reuses) the target's stream and holds it with an explicit lease
+  // until CloseCaptureStream or the lease idle timeout. While a stream is
+  // open, captures of its target are taken from the stream.
+  rpc OpenCaptureStream(OpenCaptureStreamRequest) returns (OpenCaptureStreamResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.open"
+      title: "Open a capture stream"
+      description: "Starts (or joins) a resident capture stream of a window or display and holds it with a lease. While the stream is open, captures of the target are taken from its newest frame instead of a new screenshot."
+    };
+  }
+  rpc CloseCaptureStream(CloseCaptureStreamRequest) returns (CloseCaptureStreamResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.close"
+      title: "Close a capture stream lease"
+      description: "Releases a capture stream lease. The stream stops shortly after its last lease is released."
+    };
+  }
+  // Streams the timestamps of every new frame, and opt-in capture references.
+  // The call holds a lease on the stream for its lifetime. The first message
+  // is the stream status.
+  rpc SubscribeFrames(SubscribeFramesRequest) returns (stream SubscribeFramesResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.subscribeFrames"
+      title: "Subscribe to stream frames"
+      description: "Streams the timestamps of each new frame of a capture stream, newest first when the caller falls behind, with capture references on request. Never sends pixels."
+    };
+  }
+}
+
+// An explicit hold on a capture stream, owned by the caller that opened it.
+message StreamLeaseRef {
+  string lease_id = 1;
+}
+
+// Which stream a subscription reads.
+message StreamSelector {
+  oneof selector {
+    // Opens or reuses the target's stream for the call's lifetime. Window and
+    // display targets stream where the Runner's platform backend provides
+    // them; otherwise the call fails with UNIMPLEMENTED.
+    // TODO(capture-stream-region-targets): region targets read a crop of
+    // their display's stream.
+    CaptureTarget target = 1;
+    // Reuses the stream an explicit lease holds.
+    StreamLeaseRef lease = 2;
+  }
+}
+
+// The delivery state of a capture stream.
+enum StreamState {
+  STREAM_STATE_UNSPECIFIED = 0;
+  // Opened; no frame has arrived yet.
+  STREAM_STATE_OPENING = 1;
+  STREAM_STATE_LIVE = 2;
+  // The target is minimized, hidden or blank; frames resume by themselves.
+  STREAM_STATE_SUSPENDED = 3;
+  // The OS stopped the stream; it must be reopened.
+  STREAM_STATE_LOST = 4;
+  // Windows only: the console display is off. Frames may keep arriving,
+  // paced by the compositor; captures on the stream still answer.
+  STREAM_STATE_DISPLAY_OFF = 5;
+  // TODO(capture-stream-states): `idle` (no new content) is reported through
+  // frame freshness instead.
+}
+
+message StreamStatus {
+  CaptureStreamRef stream = 1;
+  StreamState state = 2;
+  // Why the stream is suspended, lost or display-off; empty otherwise.
+  string reason = 3;
+  // Pixel size of the frames the stream delivers; absent before the first
+  // frame.
+  auv.api.image.v1.PixelSize pixel_size = 4;
+}
+
+// How a stream is opened when a request names a target. A running stream
+// keeps the profile it was opened with.
+// TODO(capture-stream-profile): reconfiguring a running stream for a higher
+// frame rate lands with the encoder slice.
+message StreamProfile {
+  CaptureResolution resolution = 1;
+  // Upper bound on frames per second the OS delivers, at most 120. Absence
+  // means 60.
+  optional uint32 max_fps = 2;
+}
+
+message OpenCaptureStreamRequest {
+  CaptureTarget target = 1;
+  StreamProfile profile = 2;
+  // The lease expires after this long without a capture or a renewal.
+  // Absence means 60 s. At most 1 h; a longer timeout fails with
+  // INVALID_ARGUMENT.
+  google.protobuf.Duration idle_timeout = 3;
+}
+
+message OpenCaptureStreamResponse {
+  CaptureStreamRef stream = 1;
+  StreamLeaseRef lease = 2;
+  StreamStatus status = 3;
+}
+
+message CloseCaptureStreamRequest {
+  StreamLeaseRef lease = 1;
+}
+
+message CloseCaptureStreamResponse {}
+
+message SubscribeFramesRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  // Server-side decimation, at most 120; 0 sends every new frame. Unlike
+  // `profile.max_fps`, it does not change what the OS stream delivers.
+  uint32 max_send_fps = 3;
+  // Pins each sent frame into the capture store and returns its reference.
+  // Costs one CPU copy of the frame per message.
+  bool include_capture_ref = 4;
+}
+
+message SubscribeFramesResponse {
+  oneof event {
+    StreamFrame frame = 1;
+    StreamStatus status = 2;
+  }
+}
+
+// One new frame of a capture stream: its timestamps, never its pixels.
+message StreamFrame {
+  CaptureStreamRef stream = 1;
+  FrameTime time = 2;
+  auv.api.image.v1.PixelSize pixel_size = 3;
+  // Set when `include_capture_ref`; never pixels.
+  CapturedFrame capture = 4;
+  // Frames the latest-value slot replaced since the previous message.
+  uint64 skipped_since_last = 5;
+  // Diagnostic: host monotonic ns when the Runner handed this message to the
+  // transport.
+  int64 sent_time_ns = 6;
+}
