@@ -46,6 +46,10 @@ impl Driver for WindowsDriver {
 // every target reports Unsupported through the trait defaults.
 impl CaptureStreamCapability for WindowsDriverSession {}
 
+// TODO(capture-stream-platforms): native encoders land with each platform's
+// stream slice.
+impl auv_driver_common::VideoEncoderCapability for WindowsDriverSession {}
+
 impl DriverSession for WindowsDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
     self.windows_descriptor().as_driver_descriptor()

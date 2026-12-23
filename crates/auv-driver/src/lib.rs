@@ -207,6 +207,19 @@ impl CaptureStreamCapability for LocalDriverSession {
   }
 }
 
+impl VideoEncoderCapability for LocalDriverSession {
+  fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
+    match self {
+      #[cfg(target_os = "linux")]
+      Self::Linux(session) => session.open_video_encoder(config, sink),
+      #[cfg(target_os = "macos")]
+      Self::Macos(session) => session.open_video_encoder(config, sink),
+      #[cfg(target_os = "windows")]
+      Self::Windows(session) => session.open_video_encoder(config, sink),
+    }
+  }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn unsupported_local_descriptor() -> DriverDescriptor {
   DriverDescriptor {
