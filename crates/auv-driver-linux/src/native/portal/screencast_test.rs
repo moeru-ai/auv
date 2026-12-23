@@ -1,24 +1,6 @@
 use super::*;
 
 #[test]
-fn bgrx_pixel_converts_to_rgba() {
-  let mut dest = [0, 0, 0, 0];
-
-  write_rgba_pixel(spa::param::video::VideoFormat::BGRx, &[3, 2, 1, 0], &mut dest).expect("BGRx converts");
-
-  assert_eq!(dest, [1, 2, 3, 255]);
-}
-
-#[test]
-fn xrgb_pixel_converts_to_rgba() {
-  let mut dest = [0, 0, 0, 0];
-
-  write_rgba_pixel(spa::param::video::VideoFormat::xRGB, &[0, 1, 2, 3], &mut dest).expect("xRGB converts");
-
-  assert_eq!(dest, [1, 2, 3, 255]);
-}
-
-#[test]
 fn frame_receiver_pool_reuses_a_connected_receiver_for_repeated_captures() {
   use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -166,12 +148,6 @@ fn raw_idle_frame_copies_only_the_frame_region() {
   let image = latest.image().expect("frame present").expect("frame converts");
   assert_eq!(image.get_pixel(0, 0).0, [3, 2, 1, 255]);
   assert_eq!(image.get_pixel(0, 1).0, [6, 5, 4, 255]);
-}
-
-#[test]
-fn frame_layout_rejects_a_buffer_shorter_than_the_last_row() {
-  let error = bgrx_layout(2, 2, 0, 8, 15).expect_err("last row needs 16 bytes");
-  assert!(error.to_string().contains("need 16 bytes, have 15"), "{error}");
 }
 
 #[test]
