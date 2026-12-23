@@ -88,6 +88,10 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Sample-queue state.
   private var sequence: UInt64 = 0
   private var stopped = false
+  /// The configuration the stream runs with; resizes update it in place.
+  private var configuration: SCStreamConfiguration?
+  /// A scheduled output resize and the pixel size it applies.
+  private var resize: (work: DispatchWorkItem, width: Int, height: Int)?
 
   init(id: UInt64) {
     self.id = id
@@ -103,6 +107,7 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
       return error
     }
     self.stream = stream
+    self.configuration = configuration
     return nil
   }
 
@@ -130,10 +135,12 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     // instead of deadlocking.
     if DispatchQueue.getSpecific(key: Self.queueKey) == id {
       stopped = true
+      resize?.work.cancel()
+      resize = nil
       stream.stopCapture { _ in }
       return streamError(4, "capture stream \(id) was stopped from its own frame callback; stopped without draining")
     }
-    // A stream SCK already ended (window closed, `didStopWithError`) has
+    // A stream SCK already ended (owning process exited, `didStopWithError`) has
     // nothing left to stop: `stopCapture` on it fails, or never completes.
     // Stopping it is a quiet no-op apart from the drain below.
     let alreadyEnded = ended
@@ -152,7 +159,11 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     // sample queue has necessarily run its last callback. Draining the queue
     // here keeps the "no sink calls after stop" contract of `CaptureStream`;
     // `stopped` drops any sample SCK still enqueues afterwards.
-    queue.sync { stopped = true }
+    queue.sync {
+      stopped = true
+      resize?.work.cancel()
+      resize = nil
+    }
     if waited == .timedOut {
       // SCK may end the stream while `stopCapture` is in flight; that stop
       // then fails or hangs for the same reason and is not an error either.
@@ -182,6 +193,7 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     case .complete:
       guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
       let content = contentPixelRect(buffer: buffer, contentRect: contentRect, scaleFactor: scaleFactor)
+      followWindowSize(stream, content: content, contentScale: contentScale)
       let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
       // PTS is on the host time clock (`mach_absolute_time`); in ns it is the
       // CLOCK_UPTIME_RAW domain the arrival time uses.
@@ -191,6 +203,14 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
       native_capture_stream_frame(NativeStreamFrame(
         stream_id: id, frame_handle: handle, arrival_ns: arrival, source_ns: source, sequence: sequence,
         width: UInt32(content.width), height: UInt32(content.height), content_scale: Double(contentScale)))
+    // TODO(macos-closed-window-stream): a closed window is never reported as lost. Checked live on
+    // macOS 26 while the owning process keeps running: ScreenCaptureKit reports `.idle` for about
+    // 0.4 s after `close()` and then `.suspended`, the same as a minimized window, so the stream
+    // reports it as interrupted. No public signal tested separates closed from other hidden states:
+    // `SCShareableContent(onScreenWindowsOnly: false)` keeps listing closed windows; on-screen
+    // `CGWindowListCopyWindowInfo` drops minimized and hidden-app windows too; the AX window list
+    // drops closed windows but also every window on a non-current Space. Telling them apart needs
+    // a Space lookup through private APIs; deferred until the owner approves that slice.
     case .idle:
       native_capture_stream_unchanged(id, arrival)
     case .blank, .suspended:
@@ -205,11 +225,47 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  /// Resizes the output to the window's pixel size once the size settles.
+  ///
+  /// SCK keeps the configured output size: a grown window is shrunk into it
+  /// (`contentScale` < 1) and a shrunk one leaves the buffer partly empty.
+  /// OBS reconfigures on every content size change
+  /// (`plugins/mac-capture/mac-sck-common.m`); a live drag changes the size
+  /// every frame, so this waits until it is stable for `settle`.
+  private func followWindowSize(_ stream: SCStream, content: CGRect, contentScale: CGFloat) {
+    guard let configuration else { return }
+    let width = max(1, Int((content.width / contentScale).rounded()))
+    let height = max(1, Int((content.height / contentScale).rounded()))
+    // NOTICE(capture-stream-resize-tolerance): content rects round to whole
+    // pixels; a 1 px difference is rounding, not a resize.
+    if abs(width - configuration.width) <= 1, abs(height - configuration.height) <= 1 {
+      resize?.work.cancel()
+      resize = nil
+      return
+    }
+    if let resize, resize.width == width, resize.height == height { return }
+    resize?.work.cancel()
+    let work = DispatchWorkItem { [weak self, weak stream] in
+      guard let self, let stream, !self.stopped else { return }
+      self.resize = nil
+      configuration.width = width
+      configuration.height = height
+      // A failed update leaves the old size; frames stay correct because
+      // they report `contentScale`, and the next size change retries.
+      stream.updateConfiguration(configuration) { _ in }
+    }
+    resize = (work, width, height)
+    // NOTICE(capture-stream-resize-settle): 150 ms is about nine frames at
+    // 60 fps: long enough to skip the intermediate sizes of a drag, short
+    // enough that a finished resize is at full resolution almost at once.
+    queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+  }
+
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     // NOTICE(capture-stream-stop-drain): SCK calls this delegate on its own
     // queue, which the drain in `stop()` does not cover. Hopping onto the
     // sample queue behind `stopped` keeps the "no sink calls after stop"
-    // contract when the window closes while the stream is being stopped.
+    // contract when SCK ends the stream while it is being stopped.
     markEnded()
     let reason = "ScreenCaptureKit stopped the stream: \(error)"
     queue.async { [weak self] in
