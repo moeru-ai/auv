@@ -9,6 +9,7 @@ import "auv/api/driver/v1/geometry.proto";
 import "auv/api/driver/v1/window.proto";
 import "auv/api/image/v1/image.proto";
 import "auv/api/image/v1/region.proto";
+import "google/protobuf/duration.proto";
 
 service CaptureService {
   // Returns the pixels of a stored capture, optionally cropped, bounded and
@@ -51,6 +52,89 @@ message CapturedFrame {
   // ThumbHash (https://evanw.github.io/thumbhash/) of the whole capture, about
   // 20 bytes, for a blurred preview before `GetCaptureImage` returns pixels.
   bytes thumbhash = 9;
+  // EXPERIMENTAL: where the pixels came from. Unspecified on captures that
+  // predate capture streams; read it as ONE_SHOT.
+  CaptureSource source = 10;
+  // Set when `source` is STREAM: the stream frame's timestamps.
+  FrameTime frame_time = 11;
+  // Set when `source` is STREAM.
+  CaptureStreamRef stream = 12;
+  // Set when a capture that could have used a capture stream was taken
+  // one-shot instead.
+  StreamFallback stream_fallback = 13;
+}
+
+// EXPERIMENTAL: the source of a capture's pixels (see "Capture on stream" in
+// docs/TERMS_AND_CONCEPTS.md).
+enum CaptureSource {
+  CAPTURE_SOURCE_UNSPECIFIED = 0;
+  // A single OS screenshot taken for this request.
+  CAPTURE_SOURCE_ONE_SHOT = 1;
+  // The newest fresh frame of the target's resident capture stream.
+  CAPTURE_SOURCE_STREAM = 2;
+}
+
+// EXPERIMENTAL: why a window or display capture did not answer from a
+// capture stream and was taken one-shot.
+message StreamFallback {
+  StreamFallbackCause cause = 1;
+  // Human-readable detail, for example the age of a stale frame or the
+  // reason a stream was lost.
+  string detail = 2;
+}
+
+// EXPERIMENTAL: the layer at which a capture fell back from its stream.
+enum StreamFallbackCause {
+  STREAM_FALLBACK_CAUSE_UNSPECIFIED = 0;
+  // No capture stream of this target and resolution is open.
+  STREAM_FALLBACK_CAUSE_NO_STREAM = 1;
+  // The capture target could not be resolved to match it against open
+  // streams.
+  STREAM_FALLBACK_CAUSE_TARGET_UNRESOLVED = 2;
+  // The stream is open but has not delivered a frame yet.
+  STREAM_FALLBACK_CAUSE_NO_FRAME = 3;
+  // The newest frame is older than the allowed frame age.
+  STREAM_FALLBACK_CAUSE_STALE_FRAME = 4;
+  // The stream is suspended (target minimized, hidden or blank).
+  STREAM_FALLBACK_CAUSE_SUSPENDED = 5;
+  // The OS stopped the stream.
+  STREAM_FALLBACK_CAUSE_LOST = 6;
+  // The stream frame could not be read into the capture store.
+  STREAM_FALLBACK_CAUSE_READ_FAILED = 7;
+}
+
+// EXPERIMENTAL: a resident capture stream owned by one Runner process. Calls
+// that reuse it must use Run-affine routing to reach the same Runner.
+message CaptureStreamRef {
+  string stream_id = 1;
+}
+
+// EXPERIMENTAL: the timestamps of one stream frame, in host monotonic
+// nanoseconds of the Device that captured it: macOS CLOCK_UPTIME_RAW, Linux
+// CLOCK_MONOTONIC, Windows QueryPerformanceCounter. Latency budgets and
+// ordering use `arrival_time_ns`; the source time can lie in the future on
+// some platforms.
+message FrameTime {
+  // The OS frame time on the same clock; absent when the OS gives none.
+  optional int64 source_time_ns = 1;
+  SourceTimeKind source_kind = 2;
+  // When the Runner received the frame from the OS.
+  int64 arrival_time_ns = 3;
+  // Stream-local, strictly increasing over delivered frames.
+  uint64 source_sequence = 4;
+  // TODO(capture-stream-repeated-frames): `repeated` (OS re-sent content
+  // with a new time) is deferred until a backend re-sends content.
+}
+
+// What `FrameTime.source_time_ns` means on this platform.
+enum SourceTimeKind {
+  SOURCE_TIME_KIND_UNSPECIFIED = 0;
+  // The vblank the frame targets (WGC, macOS display streams).
+  SOURCE_TIME_KIND_PRESENT_TARGET = 1;
+  // When the compositor composed the frame (macOS window streams).
+  SOURCE_TIME_KIND_COMPOSITE = 2;
+  // When the capture was taken (PipeWire buffer pts, wlroots screencopy).
+  SOURCE_TIME_KIND_CAPTURE = 3;
 }
 
 // Pixels with their screen placement, where pixels must travel: images a
@@ -108,6 +192,15 @@ message CaptureWindowRequest {
   // hierarchical client, which resolves once before entering this child API.
   WindowRef window = 2;
   CaptureResolution resolution = 3;
+  // EXPERIMENTAL: when a capture stream of this window and resolution is open
+  // in the Runner and its newest frame is at most this old, the capture is
+  // taken from the stream. Absence uses two frame intervals of the stream,
+  // at most 100 ms. Otherwise the capture is one-shot and
+  // `CapturedFrame.stream_fallback` says why.
+  google.protobuf.Duration max_stream_frame_age = 4;
+  // TODO(capture-stream-input-timing): "a frame newer than this host
+  // monotonic time" (for the frame after an input) belongs to the input
+  // timing slice.
 }
 
 message CaptureWindowResponse {
@@ -115,12 +208,17 @@ message CaptureWindowResponse {
   CapturedFrame capture = 2;
 }
 
+// A display capture answers from an open capture stream of the display when
+// one exists; otherwise it is one-shot. Region captures stay one-shot.
 message CaptureDisplayRequest {
   reserved 1;
   reserved "lease";
   // Absence selects the primary display.
   DisplaySelector selector = 2;
   CaptureResolution resolution = 3;
+  // EXPERIMENTAL: as `CaptureWindowRequest.max_stream_frame_age`, for a
+  // capture stream of the display.
+  google.protobuf.Duration max_stream_frame_age = 4;
 }
 
 message CaptureDisplayResponse {
