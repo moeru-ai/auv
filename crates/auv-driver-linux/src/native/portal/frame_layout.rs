@@ -3,6 +3,7 @@
 
 use auv_driver_common::error::DriverResult;
 use pipewire::spa;
+use spa::param::video::VideoFormat;
 
 use crate::error::backend;
 
@@ -14,7 +15,7 @@ pub(super) struct FrameLayout {
   width: usize,
   height: usize,
   bytes_per_pixel: usize,
-  format: spa::param::video::VideoFormat,
+  format: VideoFormat,
 }
 
 impl FrameLayout {
@@ -45,6 +46,9 @@ impl FrameLayout {
 
   fn checked_end(&self) -> DriverResult<usize> {
     let row_bytes = self.width.checked_mul(self.bytes_per_pixel).ok_or_else(|| backend("PipeWire frame row size overflowed"))?;
+    if self.stride < row_bytes {
+      return Err(backend("PipeWire frame stride is smaller than its pixel row"));
+    }
     self
       .offset
       .checked_add(self.stride.checked_mul(self.height - 1).ok_or_else(|| backend("PipeWire frame stride overflowed"))?)
@@ -75,13 +79,29 @@ impl FrameLayout {
       return Err(backend(format!("PipeWire frame buffer is too small: need {} bytes, have {}", self.end(), source.len())));
     }
     let mut rgba = vec![0; image_len];
-    for y in 0..self.height {
-      let source_row = self.offset + y * self.stride;
-      let dest_row = y * self.width * 4;
-      for x in 0..self.width {
-        let source_pixel = source_row + x * self.bytes_per_pixel;
-        let dest_pixel = dest_row + x * 4;
-        write_rgba_pixel(self.format, &source[source_pixel..source_pixel + self.bytes_per_pixel], &mut rgba[dest_pixel..dest_pixel + 4])?;
+    // Select a fixed channel permutation outside the pixel loop so LLVM can
+    // vectorize it. The source may omit padding after its final row.
+    let rows = source[self.offset..self.end()].chunks(self.stride);
+    for (row, dest) in rows.zip(rgba.chunks_exact_mut(self.width * 4)) {
+      let row = &row[..self.width * self.bytes_per_pixel];
+      let dest = dest.as_chunks_mut::<4>().0;
+      let format = self.format;
+      if format == VideoFormat::RGBA {
+        dest.copy_from_slice(row.as_chunks::<4>().0);
+      } else if format == VideoFormat::BGRA {
+        convert_row(row, dest, |[b, g, r, a]| [r, g, b, a]);
+      } else if format == VideoFormat::BGRx {
+        convert_row(row, dest, |[b, g, r, _]| [r, g, b, 255]);
+      } else if format == VideoFormat::RGBx {
+        convert_row(row, dest, |[r, g, b, _]| [r, g, b, 255]);
+      } else if format == VideoFormat::xRGB {
+        convert_row(row, dest, |[_, r, g, b]| [r, g, b, 255]);
+      } else if format == VideoFormat::RGB {
+        convert_row(row, dest, |[r, g, b]| [r, g, b, 255]);
+      } else if format == VideoFormat::BGR {
+        convert_row(row, dest, |[b, g, r]| [r, g, b, 255]);
+      } else {
+        return Err(backend(format!("unsupported PipeWire raw video format {format:?}")));
       }
     }
     image::RgbaImage::from_raw(
@@ -101,14 +121,14 @@ pub(super) fn mapped_frame(data: &mut spa::buffer::Data, format: spa::param::vid
   Ok((source, layout))
 }
 
-fn pipewire_bytes_per_pixel(format: spa::param::video::VideoFormat) -> DriverResult<usize> {
-  if format == spa::param::video::VideoFormat::RGB || format == spa::param::video::VideoFormat::BGR {
+fn pipewire_bytes_per_pixel(format: VideoFormat) -> DriverResult<usize> {
+  if format == VideoFormat::RGB || format == VideoFormat::BGR {
     Ok(3)
-  } else if format == spa::param::video::VideoFormat::RGBx
-    || format == spa::param::video::VideoFormat::RGBA
-    || format == spa::param::video::VideoFormat::BGRx
-    || format == spa::param::video::VideoFormat::BGRA
-    || format == spa::param::video::VideoFormat::xRGB
+  } else if format == VideoFormat::RGBx
+    || format == VideoFormat::RGBA
+    || format == VideoFormat::BGRx
+    || format == VideoFormat::BGRA
+    || format == VideoFormat::xRGB
   {
     Ok(4)
   } else {
@@ -116,25 +136,12 @@ fn pipewire_bytes_per_pixel(format: spa::param::video::VideoFormat) -> DriverRes
   }
 }
 
-fn write_rgba_pixel(format: spa::param::video::VideoFormat, source: &[u8], dest: &mut [u8]) -> DriverResult<()> {
-  if format == spa::param::video::VideoFormat::RGB {
-    dest.copy_from_slice(&[source[0], source[1], source[2], 255]);
-  } else if format == spa::param::video::VideoFormat::BGR {
-    dest.copy_from_slice(&[source[2], source[1], source[0], 255]);
-  } else if format == spa::param::video::VideoFormat::RGBx {
-    dest.copy_from_slice(&[source[0], source[1], source[2], 255]);
-  } else if format == spa::param::video::VideoFormat::RGBA {
-    dest.copy_from_slice(&[source[0], source[1], source[2], source[3]]);
-  } else if format == spa::param::video::VideoFormat::BGRx {
-    dest.copy_from_slice(&[source[2], source[1], source[0], 255]);
-  } else if format == spa::param::video::VideoFormat::BGRA {
-    dest.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
-  } else if format == spa::param::video::VideoFormat::xRGB {
-    dest.copy_from_slice(&[source[1], source[2], source[3], 255]);
-  } else {
-    return Err(backend(format!("unsupported PipeWire raw video format {format:?}")));
+/// Writes one row of `N`-byte source pixels as RGBA through a fixed channel
+/// permutation.
+fn convert_row<const N: usize>(row: &[u8], dest: &mut [[u8; 4]], rgba: impl Fn([u8; N]) -> [u8; 4]) {
+  for (&pixel, out) in row.as_chunks::<N>().0.iter().zip(dest) {
+    *out = rgba(pixel);
   }
-  Ok(())
 }
 
 #[cfg(test)]
