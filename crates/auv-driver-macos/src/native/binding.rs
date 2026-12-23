@@ -397,6 +397,43 @@ pub(crate) mod ffi {
   }
 
   #[swift_bridge(swift_repr = "struct")]
+  struct NativeVideoEncoderOpenRequest {
+    /// Rust-chosen id the native callbacks report chunks under.
+    encoder_id: u64,
+    width: u32,
+    height: u32,
+    target_bitrate_kbps: u32,
+    frame_rate: u32,
+    keyframe_interval_ms: u32,
+    /// `VideoEncoderConfig::keyframe_interval_frames`.
+    keyframe_interval_frames: u32,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeVideoEncoderOpenResponse {
+    /// `videotoolbox.<kVTCompressionPropertyKey_EncoderID>`.
+    encoder_name: String,
+    /// Whether the session runs on the hardware encoder.
+    hardware: bool,
+    error_message: Option<String>,
+    recovery_hint: Option<String>,
+  }
+
+  // One encoded sample, as the VideoToolbox output handler reports it. The
+  // bytes travel as raw pointers next to it.
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeEncodedSample {
+    encoder_id: u64,
+    /// Encoder-local submission number `encode_stream_frame` was called with.
+    submission: u64,
+    key: bool,
+    /// Host monotonic ns when the output handler ran.
+    encoded_ns: i64,
+    /// Byte width of the big-endian NAL length prefixes in the AVCC data.
+    nal_length_size: u32,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
   struct NativeVisualRowsRequest {
     image_path: String,
     crop_enabled: bool,
@@ -512,6 +549,9 @@ pub(crate) mod ffi {
     fn stop_capture_stream(stream_id: u64) -> NativeActionResponse;
     fn release_stream_frame(handle: u64);
     fn copy_stream_frame_rgba(handle: u64, destination: *mut u8, capacity: usize) -> bool;
+    fn open_video_encoder(request: NativeVideoEncoderOpenRequest) -> NativeVideoEncoderOpenResponse;
+    fn encode_stream_frame(encoder_id: u64, frame_handle: u64, pts_ns: i64, submission: u64, force_key: bool) -> NativeActionResponse;
+    fn finish_video_encoder(encoder_id: u64) -> NativeActionResponse;
     fn find_visual_rows(request: NativeVisualRowsRequest) -> NativeVisualRowsResponse;
     fn click_point(x: f64, y: f64, button_code: i32, click_count: i64, click_interval_ms: u64, modifier_flags: u64) -> NativeActionResponse;
     fn window_pointer_event(
@@ -595,6 +635,18 @@ pub(crate) mod ffi {
     fn native_capture_stream_frame(frame: NativeStreamFrame);
     fn native_capture_stream_unchanged(stream_id: u64, arrival_ns: i64);
     fn native_capture_stream_interrupted(stream_id: u64, lost: bool, reason: String);
+    // Video encoder callbacks, called on VideoToolbox's output thread. See
+    // `native::video_encoder`. `parameter_sets` is the SPS and PPS in Annex B
+    // form (empty for non-key samples); `avcc` is the sample's
+    // length-prefixed NAL units.
+    fn native_video_encoder_output(
+      sample: NativeEncodedSample,
+      parameter_sets: *const u8,
+      parameter_sets_len: usize,
+      avcc: *const u8,
+      avcc_len: usize,
+    );
+    fn native_video_encoder_failed(encoder_id: u64, submission: u64, reason: String);
   }
 }
 
@@ -606,12 +658,9 @@ pub(crate) mod ffi {
 /// swift-bridge 0.1.59 generates no bulk constructor for `RustVec`; remove this
 /// once it does.
 fn native_byte_vec_from_raw(bytes: *const u8, len: usize) -> Vec<u8> {
-  if bytes.is_null() || len == 0 {
-    return Vec::new();
-  }
   // SAFETY: Swift passes the base address and count of a live `[UInt8]`
   // buffer (`withUnsafeBufferPointer`) that outlives this call.
-  unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+  unsafe { borrowed_bytes(bytes, len) }.to_vec()
 }
 
 fn native_capture_stream_frame(frame: ffi::NativeStreamFrame) {
@@ -624,6 +673,38 @@ fn native_capture_stream_unchanged(stream_id: u64, arrival_ns: i64) {
 
 fn native_capture_stream_interrupted(stream_id: u64, lost: bool, reason: String) {
   super::capture_stream::deliver_interruption(stream_id, lost, reason);
+}
+
+fn native_video_encoder_output(
+  sample: ffi::NativeEncodedSample,
+  parameter_sets: *const u8,
+  parameter_sets_len: usize,
+  avcc: *const u8,
+  avcc_len: usize,
+) {
+  // SAFETY: Swift passes base addresses and counts of buffers it keeps alive
+  // for the whole synchronous call (a `[UInt8]` and the sample's contiguous
+  // `CMBlockBuffer` memory); Rust copies out of them before returning.
+  let (parameter_sets, avcc) = unsafe { (borrowed_bytes(parameter_sets, parameter_sets_len), borrowed_bytes(avcc, avcc_len)) };
+  super::video_encoder::deliver_sample(sample, parameter_sets, avcc);
+}
+
+/// `len` bytes at `bytes`, or an empty slice for a null or empty buffer.
+///
+/// # Safety
+///
+/// A non-null `bytes` must point to `len` readable bytes that stay valid and
+/// unmodified for `'a`.
+unsafe fn borrowed_bytes<'a>(bytes: *const u8, len: usize) -> &'a [u8] {
+  if bytes.is_null() || len == 0 {
+    return &[];
+  }
+  // SAFETY: upheld by the caller.
+  unsafe { std::slice::from_raw_parts(bytes, len) }
+}
+
+fn native_video_encoder_failed(encoder_id: u64, submission: u64, reason: String) {
+  super::video_encoder::deliver_failure(encoder_id, submission, reason);
 }
 
 #[cfg(test)]
