@@ -10,64 +10,15 @@
 //! It prints delivered fps, frame age (arrival minus source time) and frame
 //! intervals, the numbers recorded as evidence for the stream backend.
 #![cfg(target_os = "macos")]
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+mod support;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use auv_driver_common::Driver;
-use auv_driver_common::{CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption, Window, host_monotonic_ns};
-use auv_driver_macos::{MacosDriver, MacosDriverSession};
-
-struct Fixture {
-  child: Child,
-  stdin: ChildStdin,
-  lines: Receiver<String>,
-  /// The fixture's CGWindowID, from its `ready` line.
-  window_id: String,
-}
-
-impl Fixture {
-  fn spawn() -> Self {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture_stream_window.swift");
-    let mut child =
-      Command::new("swift").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("start the AppKit fixture window");
-    let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (send, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-      for line in BufReader::new(stdout).lines() {
-        if send.send(line.unwrap()).is_err() {
-          break;
-        }
-      }
-    });
-    Self {
-      child,
-      stdin,
-      lines,
-      window_id: String::new(),
-    }
-  }
-
-  /// The next stdout line, which must start with `prefix`; returns the rest.
-  fn expect(&self, prefix: &str, timeout: Duration) -> String {
-    let line = self.lines.recv_timeout(timeout).unwrap_or_else(|error| panic!("fixture did not print `{prefix}`: {error}"));
-    line.strip_prefix(prefix).unwrap_or_else(|| panic!("expected `{prefix}`, got `{line}`")).trim().to_string()
-  }
-
-  fn send(&mut self, command: &str) {
-    writeln!(self.stdin, "{command}").expect("write to the fixture");
-  }
-}
-
-impl Drop for Fixture {
-  fn drop(&mut self) {
-    let _ = self.child.kill();
-    let _ = self.child.wait();
-  }
-}
+use auv_driver_common::{CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption, host_monotonic_ns};
+use auv_driver_macos::MacosDriver;
+use support::{Fixture, fixture_window, summary};
 
 /// Frame facts the sink records; at most the newest `StreamFrame` is kept
 /// alive, as the Runner's newest-frame slot does.
@@ -140,32 +91,12 @@ impl FrameSink for RecordingSink {
   fn resumed(&self) {}
 }
 
-fn fixture_window(session: &MacosDriverSession, window_id: &str) -> Window {
-  let deadline = Instant::now() + Duration::from_secs(5);
-  loop {
-    if let Some(window) = session.window().list().unwrap().into_iter().find(|window| window.reference.id == window_id) {
-      return window;
-    }
-    assert!(Instant::now() < deadline, "fixture window {window_id} was not listed");
-    std::thread::sleep(Duration::from_millis(50));
-  }
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-  sorted[((sorted.len() - 1) as f64 * p).round() as usize]
-}
-
-fn summary(values: &mut [f64]) -> String {
-  values.sort_by(f64::total_cmp);
-  format!("p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms", percentile(values, 0.5), percentile(values, 0.95), values[values.len() - 1])
-}
-
 #[test]
 #[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
 fn window_stream_delivers_timestamped_frames_of_an_animated_window() {
   let mut fixture = Fixture::spawn();
   fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
-  let session = MacosDriver::default().open_local().unwrap();
+  let session = MacosDriver.open_local().unwrap();
   let window = fixture_window(&session, &fixture.window_id);
 
   let sink = Arc::new(RecordingSink::default());
@@ -288,7 +219,7 @@ fn resize_and_follow(fixture: &mut Fixture, sink: &RecordingSink, scale: f64, ch
 fn window_stream_follows_a_resized_window() {
   let mut fixture = Fixture::spawn();
   fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
-  let session = MacosDriver::default().open_local().unwrap();
+  let session = MacosDriver.open_local().unwrap();
   let window = fixture_window(&session, &fixture.window_id);
   let sink = Arc::new(RecordingSink::default());
   let mut stream = session.open_window_stream(&window, StreamConfig::default(), sink.clone()).expect("open the window stream");
