@@ -12,7 +12,8 @@ controlled desktop.
 
 - **REPL editor** (CodeMirror 6): `⌘↩` runs all or the selection, `⇧↩` runs the
   current line and moves down, `⌘⇧↩` runs and pauses at the first statement.
-  Top-level declarations persist across runs until **Reset**.
+  Top-level declarations persist across runs until **Reset**. Use **Reset mock
+  desktop** in the device picker to restore the mock scene.
 - **Debug bar** floating over the editor (drag it anywhere): run, step in,
   offline replay, continue (`F8`), step (`F10`), stop (`⇧F5`). Click the gutter
   to toggle breakpoints.
@@ -43,6 +44,12 @@ controlled desktop.
   changes on input, so everything works without a device. It is a mock Runner
   (`createMockTransport` from `@auv-js/sdk`): it answers the same Runner RPCs
   as a device, so scripts, the timeline and replay behave the same on it.
+- **Agent / Script tabs**: switch between the ACP Agent chat and the TypeScript
+  REPL in the center panel. Each tab keeps its own run history while sharing
+  the desktop view and selected Device. Sign in with Exterior and connect an
+  ACP agent (HTTP MCP 2026-07-28); the agent runs JavaScript via `execute`
+  against the selected Device or mock desktop, and SDK calls appear in the
+  timeline.
 
 ## Quick start
 
@@ -233,6 +240,46 @@ the pixels in when they load.
 Playground helper types (`Area`, `AreaEdges`, `Rect`, `Point`, …) can be used
 by name in cells, e.g. `function toolbar(win: Area): Area`.
 
+## Agent execution
+
+The Agent tab connects to an external ACP agent through Exterior and exposes
+one HTTP MCP tool, `execute({ code, timeoutMs? })`, along with the
+`auv-playground` MCP skill. The agent must advertise
+`agentCapabilities.mcpCapabilities.http` and negotiate MCP 2026-07-28.
+
+### Local setup
+
+Start an Exterior daemon with an ACP agent against your relay, then configure
+`apps/repl-playground/.env.development.local` (default relay is
+`http://127.0.0.1:8787`, default client identity is
+`https://auv.moeru.ai/playground/oauth-client.json` from
+`public/oauth-client.json`):
+
+```dotenv
+VITE_EXTERIOR_URL=<relay-url>
+VITE_EXTERIOR_CLIENT_ID=<registered-client-id>
+```
+
+Register `http://127.0.0.1:5180/playground/` as the OAuth callback for local
+development, restart Vite, and sign in from the Agent tab.
+
+### Sandbox contract
+
+Each `execute` call runs in a fresh QuickJS VM (Pi Code Mode worker) with `auv`
+(the `@auv-js/sdk` Runner client) and `sdk` (enums and geometry helpers).
+Runner RPCs are bridged to the host (`runtime/sandbox-bridge.ts`), which owns
+Device credentials, Run correlation, and timeline recording.
+
+- Use `store(key, value)` / `load(key)` for small JSON values scoped to the
+  current ACP session and selected Device (e.g. saving a window ID and
+  rebinding with `auv.windows.from(load('id'))`).
+- Live runs and device changes share a single Device lock: while one tab runs,
+  live execution in the other is rejected; Script can still replay locally.
+- Captures return references; request bounded pixels explicitly via
+  `auv.captures.image(capture, { maxSize })`.
+- Stop, timeout, disconnect, or changing session/Device aborts pending calls;
+  actions already delivered remain in effect.
+
 ## Architecture
 
 ```
@@ -257,6 +304,9 @@ store (zustand) ─▶ canvas, timeline, inspector, editor decorations
   host-resolved promise (birpc). Its `auv` client sends encoded RPCs to the
   page on their own port (`runtime/sdk-bridge.ts`); the page adds the device
   credential, forwards them to the backend's transport and records them.
+- Agent Code Mode runs in Exterior's Pi QuickJS worker; `runtime/sandbox-bridge.ts`
+  bridges SDK RPCs back to the host while keeping run history isolated inside
+  `store.ts`.
 - `runtime/rpc-resources.ts` turns recorded SDK messages into host-side
   resources (frames, text, receipts, windows, displays) by protobuf type.
 - `src/components` holds store-agnostic UI building blocks (icon buttons, tab
@@ -266,6 +316,9 @@ store (zustand) ─▶ canvas, timeline, inspector, editor decorations
   time strip) and `workbench` (activity and status bars).
 - Icons are UnoCSS `presetIcons` classes from Iconify Phosphor
   (`i-ph-*`, regular weight).
+- Component styles use UnoCSS utilities, the existing theme, and shared UI
+  components. Repeated styles use shortcuts in `uno.config.ts`. The Agent's
+  `markdown.css` styles generated Markdown descendants.
 
 ## Deliberate gaps
 
@@ -297,6 +350,9 @@ These are known and intentionally deferred; each is marked in code.
 - **Not a sandbox.** The exec worker shares the page origin, and the paired
   Device credentials are stored in `localStorage`. Run only your own scripts and
   keep the REPL on a local origin.
+- **Agent tab**: sessions are ephemeral (reloading drops the chat), there is no
+  directory picker or session list, and interactive ACP authentication
+  (`auth-required`) has no UI yet.
 - `const` at the top level becomes reassignable across cells (same as
   `node:repl`), and a line starting with `(` or `[` continues the previous
   statement unless it ends with `;`.
@@ -306,7 +362,7 @@ These are known and intentionally deferred; each is marked in code.
 ```sh
 pnpm -F @auv-js/repl-playground lint      # oxlint + eslint via moeru-lint
 pnpm -F @auv-js/repl-playground typecheck
-pnpm -F @auv-js/repl-playground test:run  # stepper, area, camera, replay, resource and store tests
+pnpm -F @auv-js/repl-playground test:run  # Node unit tests
 pnpm -F @auv-js/repl-playground build
 ```
 

@@ -232,7 +232,8 @@ function runLine(view: EditorView): boolean {
   if (!selection.empty)
     return runAll(view, 'run')
   const line = view.state.doc.lineAt(selection.head)
-  void session.run({ mode: 'run', source: line.text, startLine: line.number })
+  if (!session.run({ mode: 'run', source: line.text, startLine: line.number }))
+    return true
   const next = Math.min(line.number + 1, view.state.doc.lines)
   view.dispatch({ scrollIntoView: true, selection: { anchor: view.state.doc.line(next).from } })
   return true
@@ -409,6 +410,8 @@ export function CodeEditor() {
     })
 
     const sync = (state: PlaygroundState) => {
+      if (state.mode !== 'script')
+        return
       view.dispatch({
         effects: setRunView.of({
           breakpoints: state.breakpoints,
@@ -423,7 +426,9 @@ export function CodeEditor() {
     }
     sync(usePlayground.getState())
     const unsubscribe = usePlayground.subscribe((state, previous) => {
-      if (state.run !== previous.run || state.timings !== previous.timings || state.executedLines !== previous.executedLines || state.breakpoints !== previous.breakpoints || state.cursor !== previous.cursor)
+      if (state.mode !== 'script')
+        return
+      if (state.mode !== previous.mode || state.run !== previous.run || state.timings !== previous.timings || state.executedLines !== previous.executedLines || state.breakpoints !== previous.breakpoints || state.cursor !== previous.cursor)
         sync(state)
     })
 

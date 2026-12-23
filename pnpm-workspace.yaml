@@ -44,11 +44,14 @@ packages:
   - 'proto/sdk/js'
 
 catalog:
+  '@agentclientprotocol/sdk': ^1.8.0
   '@alint-js/agent-apeira': '^0.3.0'
   '@alint-js/cli': ^0.3.0
   '@alint-js/core': ^0.3.0
   '@alint-js/plugin': '^0.3.0'
   '@alint-js/tools-fs': '^0.3.0'
+  '@assistant-ui/react': ^0.15.26
+  '@assistant-ui/react-markdown': ^0.14.24
   '@base-ui/react': ^1.8.0
   '@bufbuild/buf': 1.72.0
   '@bufbuild/protobuf': 2.13.0
@@ -65,14 +68,20 @@ catalog:
   '@emnapi/core': ^1.11.2
   '@emnapi/runtime': ^1.11.2
   '@eslint-react/eslint-plugin': ^3.0.0
+  '@exodus/bytes': 1.15.1
   '@grpc/grpc-js': 1.14.4
   '@guiiai/logg': ^1.2.11
+  '@hafbit/react-acp': ^0.1.9
   '@hey-api/openapi-ts': ^0.99.0
   '@iconify-json/ph': ^1.2.2
   '@lezer/highlight': ^1.2.5
+  '@modelcontextprotocol/client': 2.4.0
+  '@modelcontextprotocol/server': 2.4.0
   '@moeru/eslint-config': ^0.1.0-beta.20
   '@moeru/eventa': ^1.0.2
   '@moeru/std': 0.1.0-beta.20
+  # NOTICE(exterior-preview): pin the SDK preview until its npm release.
+  '@exterioragentprotocol/sdk': https://pkg.pr.new/lulu0119/exterior/@exterioragentprotocol/sdk@9c8df58651e1032d67017fe0423a2114f7ef949f
   '@napi-rs/cli': ^3.8.6
   '@pnpm/find-workspace-dir': 1000.1.5
   '@types/node': ^26.0.1
@@ -92,10 +101,12 @@ catalog:
   electron-vite: ^5.0.0
   emnapi: ^1.11.3
   es-toolkit: ^1.50.0
+  esbuild: 0.28.1
   eslint: ^10.8.1
   eslint-plugin-oxlint: ^1.78.0
   eslint-plugin-react-refresh: ^0.5.7
   eslint-plugin-slop: 0.1.3
+  headers-polyfill: 5.0.1
   magic-string: ^1.4.2
   nano-staged: ^1.0.2
   oxlint: ^1.78.0
@@ -104,6 +115,7 @@ catalog:
   react: ^19.3.0
   react-dom: ^19.3.0
   react-markdown: ^10.1.0
+  remark-gfm: ^4.0.1
   react-resizable-panels: ^4.14.2
   simple-git-hooks: ^2.13.1
 
@@ -120,9 +132,13 @@ catalog:
   unocss: ^66.10.5
   unrun: ^0.3.1
   vite: ^8.1.0
+  zod: ^4.6.5
   zustand: ^5.0.15
 
 catalogs:
   vitest:
     '@vitest/coverage-v8': ^4.1.9
     vitest: ^4.1.9
+
+patchedDependencies:
+  '@hafbit/react-acp@0.1.9': patches/@hafbit__react-acp@0.1.9.patch
