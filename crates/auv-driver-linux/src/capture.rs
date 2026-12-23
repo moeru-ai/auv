@@ -86,6 +86,38 @@ pub fn capture_display(state: &Arc<Mutex<LinuxDriverSessionState>>, selector: Op
   }
 }
 
+/// Opens a resident capture stream of `display`: every new frame of the
+/// ScreenCast node of the portal monitor that contains the display's bounds is
+/// pushed to `sink`. The node is shared with one-shot display captures.
+#[cfg(target_os = "linux")]
+pub fn open_display_stream(
+  state: &Arc<Mutex<LinuxDriverSessionState>>,
+  display: &Display,
+  config: auv_driver_common::StreamConfig,
+  sink: Arc<dyn auv_driver_common::FrameSink>,
+) -> DriverResult<Box<dyn auv_driver_common::CaptureStream>> {
+  let size = display.frame.size;
+  let target_bounds = (size.width > 0.0 && size.height > 0.0).then_some(display.frame);
+  // TODO(linux-capture-session-lock): as for one-shot captures, the session
+  // mutex stays held while the portal remote opens and the node connects.
+  let mut state = state.lock().expect("linux driver session state poisoned");
+  if state.screencast_session.is_none() {
+    let restore_tokens = state.restore_tokens.clone();
+    state.screencast_session = Some(ScreenCastSession::open_monitor(restore_tokens.as_ref(), state.portal_app_id.as_ref())?);
+  }
+  state.screencast_session.as_mut().expect("screencast session was just initialized").open_monitor_stream(target_bounds, config, sink)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_display_stream(
+  _state: &std::sync::Arc<std::sync::Mutex<crate::driver::LinuxDriverSessionState>>,
+  _display: &auv_driver_common::display::Display,
+  _config: auv_driver_common::StreamConfig,
+  _sink: std::sync::Arc<dyn auv_driver_common::FrameSink>,
+) -> DriverResult<Box<dyn auv_driver_common::CaptureStream>> {
+  Err(auv_driver_common::error::DriverError::unsupported("display capture stream"))
+}
+
 #[cfg(target_os = "linux")]
 fn capture_display_from_captured(target: Option<display::DisplayTarget>, captured: CapturedImage) -> DriverResult<DisplayCapture> {
   // NOTICE: Unbound images and non-native Screenshot pixel layouts cannot prove

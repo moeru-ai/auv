@@ -29,8 +29,25 @@ fn shm_enum_format_serializes_to_the_pinned_pod() {
     "200100000f0000000300040003000000010000000000000004000000030000000200000000000000020000000000000004000000030000000100000000000000\
     010002000000000030000000130000000300000000000000040000000300000007000000070000000b000000080000000c000000090000000f00000010000000\
     030002000000000028000000130000000100000000000000080000000a0000008007000038040000010000000100000000200000002000000400020000000000\
-    28000000130000000100000000000000080000000b0000001e000000010000000000000001000000780000000100000005000200000000002800000013000000\
+    28000000130000000100000000000000080000000b00000000000000010000000000000001000000f00000000100000005000200000000002800000013000000\
     0100000000000000080000000b0000001e0000000100000001000000010000001e00000001000000"
+  );
+}
+
+#[test]
+fn shm_buffers_param_serializes_to_the_pinned_pod() {
+  assert_eq!(
+    hex(&shm_buffers_param()),
+    "780000000f000000040004000500000001000000000000001c000000130000000100000000000000040000000400000004000000020000001000000000000000\
+    02000000000000000400000004000000010000000000000006000000000000001800000013000000040000000000000004000000040000000600000006000000"
+  );
+}
+
+#[test]
+fn meta_param_serializes_to_the_pinned_pod() {
+  assert_eq!(
+    hex(&meta_param(spa::sys::SPA_META_Header, 32)),
+    "380000000f0000000500040006000000010000000000000004000000030000000100000000000000020000000000000004000000040000002000000000000000"
   );
 }
 
@@ -68,7 +85,7 @@ fn shm_enum_format_offers_every_format_the_layout_converts() {
 }
 
 #[test]
-fn shm_enum_format_caps_the_frame_rate_at_max_fps() {
+fn shm_enum_format_caps_a_variable_frame_rate_at_max_fps() {
   let object = object_of(&shm_enum_format(10));
 
   assert_eq!(
@@ -87,9 +104,9 @@ fn shm_enum_format_caps_the_frame_rate_at_max_fps() {
     &Value::Choice(ChoiceValue::Fraction(Choice(
       ChoiceFlags::empty(),
       ChoiceEnum::Range {
-        default: Fraction { num: 30, denom: 1 },
+        default: Fraction { num: 0, denom: 1 },
         min: Fraction { num: 0, denom: 1 },
-        max: Fraction { num: 120, denom: 1 },
+        max: Fraction { num: 240, denom: 1 },
       },
     )))
   );
@@ -103,4 +120,31 @@ fn a_zero_frame_rate_cap_is_raised_to_one() {
     Value::Choice(ChoiceValue::Fraction(Choice(_, ChoiceEnum::Range { max, .. }))) => assert_eq!(*max, Fraction { num: 1, denom: 1 }),
     other => panic!("unexpected maxFramerate {other:?}"),
   }
+}
+
+fn object_value(object: &Object, key: u32) -> &Value {
+  &object.properties.iter().find(|property| property.key == key).unwrap_or_else(|| panic!("property {key} is set")).value
+}
+
+#[test]
+fn shm_buffers_param_accepts_only_mapped_memory() {
+  let object = object_of(&shm_buffers_param());
+
+  assert_eq!(object.type_, SpaTypes::ObjectParamBuffers.as_raw());
+  match object_value(&object, spa::sys::SPA_PARAM_BUFFERS_dataType) {
+    Value::Choice(ChoiceValue::Int(Choice(_, ChoiceEnum::Flags { default, .. }))) => {
+      assert_eq!(*default, (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr));
+      assert_eq!(default & (1 << spa::sys::SPA_DATA_DmaBuf), 0, "no DMA-BUF without an importer");
+    }
+    other => panic!("unexpected dataType {other:?}"),
+  }
+}
+
+#[test]
+fn meta_param_requests_the_meta_type_and_size() {
+  let object = object_of(&meta_param(spa::sys::SPA_META_Header, 32));
+
+  assert_eq!(object.type_, SpaTypes::ObjectParamMeta.as_raw());
+  assert_eq!(object_value(&object, spa::sys::SPA_PARAM_META_type), &Value::Id(Id(spa::sys::SPA_META_Header)));
+  assert_eq!(object_value(&object, spa::sys::SPA_PARAM_META_size), &Value::Int(32));
 }

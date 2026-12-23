@@ -53,3 +53,72 @@ fn frame_layout_rejects_a_buffer_shorter_than_the_last_row() {
   let error = layout(VideoFormat::BGRx, 2, 2, 0, 8, 15).expect_err("last row needs 16 bytes");
   assert!(error.to_string().contains("need 16 bytes, have 15"), "{error}");
 }
+
+#[test]
+fn copy_region_keeps_only_the_frame_rows_without_offset_or_padding() {
+  // Two 1x2 BGRx rows with an 8-byte offset and 8-byte stride padding.
+  let mut buffer = vec![9_u8; 8];
+  buffer.extend_from_slice(&[1, 2, 3, 0, 9, 9, 9, 9]);
+  buffer.extend_from_slice(&[4, 5, 6, 0]);
+  let layout = layout(VideoFormat::BGRx, 1, 2, 8, 8, buffer.len()).expect("valid layout");
+
+  let (bytes, packed) = layout
+    .copy_region(
+      &buffer,
+      PixelRect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 2,
+      },
+    )
+    .expect("copy succeeds");
+
+  assert_eq!(bytes, [1, 2, 3, 0, 4, 5, 6, 0]);
+  let image = packed.convert(&bytes).expect("frame converts");
+  assert_eq!(image.get_pixel(0, 0).0, [3, 2, 1, 255]);
+  assert_eq!(image.get_pixel(0, 1).0, [6, 5, 4, 255]);
+}
+
+#[test]
+fn copy_region_of_a_video_crop_reads_only_the_cropped_pixels() {
+  // A 3x2 RGBx buffer; the producer marks the 1x1 pixel at (2, 1) as content.
+  let buffer = [
+    1, 1, 1, 0, 2, 2, 2, 0, 3, 3, 3, 0, //
+    4, 4, 4, 0, 5, 5, 5, 0, 6, 6, 6, 0,
+  ];
+  let layout = layout(VideoFormat::RGBx, 3, 2, 0, 12, buffer.len()).expect("valid layout");
+
+  let (bytes, packed) = layout
+    .copy_region(
+      &buffer,
+      PixelRect {
+        x: 2,
+        y: 1,
+        width: 1,
+        height: 1,
+      },
+    )
+    .expect("copy succeeds");
+
+  assert_eq!(packed.convert(&bytes).expect("converts").get_pixel(0, 0).0, [6, 6, 6, 255]);
+}
+
+#[test]
+fn copy_region_rejects_a_region_outside_the_frame() {
+  let layout = layout(VideoFormat::RGBx, 3, 2, 0, 12, 24).expect("valid layout");
+
+  let error = layout
+    .copy_region(
+      &[0; 24],
+      PixelRect {
+        x: 2,
+        y: 0,
+        width: 2,
+        height: 1,
+      },
+    )
+    .expect_err("the region ends past the frame");
+
+  assert!(error.to_string().contains("outside"), "{error}");
+}

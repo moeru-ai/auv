@@ -164,6 +164,59 @@ fn modified_background_click_is_rejected_before_portal_input() {
   }
 }
 
+struct IgnoredSink;
+
+impl auv_driver_common::FrameSink for IgnoredSink {
+  fn frame(&self, _: auv_driver_common::StreamFrame) {}
+  fn unchanged(&self, _: i64) {}
+  fn interrupted(&self, _: auv_driver_common::StreamInterruption) {}
+  fn resumed(&self) {}
+}
+
+// A portal window source cannot be bound to a WindowRef
+// (TODO(linux-window-source-target-binding)), so a window stream must fail
+// with a typed Unsupported before any portal request, never stream another
+// window or the whole monitor.
+#[test]
+fn window_streams_are_unsupported_on_linux() {
+  use auv_driver_common::CaptureStreamCapability as _;
+
+  let error =
+    match session().open_window_stream(&sample_window(), auv_driver_common::StreamConfig::default(), std::sync::Arc::new(IgnoredSink)) {
+      Ok(_) => panic!("a Linux window stream must not open"),
+      Err(error) => error,
+    };
+
+  assert!(matches!(error, auv_driver_common::DriverError::Unsupported { .. }), "{error:?}");
+  assert!(error.to_string().contains("stream its display"), "{error}");
+}
+
+// An explicitly selected wlr-screencopy backend must not be bypassed by the
+// portal stream (#509 keeps capture backends explicit).
+#[test]
+fn display_streams_respect_the_wlr_screencopy_capture_backend() {
+  use auv_driver_common::CaptureStreamCapability as _;
+
+  let session = LinuxDriver::new().with_capture_backend(crate::CaptureBackend::WaylandScreencopy).open_local().expect("session opens");
+  let display = auv_driver_common::display::Display {
+    id: "HEADLESS-1".to_string(),
+    name: None,
+    frame: Rect::new(0.0, 0.0, 1280.0, 720.0),
+    coordinate_space: CoordinateSpace::Screen,
+    scale_factor: 1.0,
+    is_primary: true,
+    is_builtin: None,
+  };
+
+  let error = match session.open_display_stream(&display, auv_driver_common::StreamConfig::default(), std::sync::Arc::new(IgnoredSink)) {
+    Ok(_) => panic!("a wlr-screencopy session must not open a portal stream"),
+    Err(error) => error,
+  };
+
+  assert!(matches!(error, auv_driver_common::DriverError::Unsupported { .. }), "{error:?}");
+  assert!(error.to_string().contains("portal capture backend"), "{error}");
+}
+
 #[test]
 fn window_management_is_unsupported_with_a_pull_request_invitation() {
   let driver = session();
