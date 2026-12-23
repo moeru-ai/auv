@@ -1,5 +1,4 @@
 //! Foreground input through named virtual devices; never reads physical inputs.
-use std::cell::RefCell;
 use std::thread;
 use std::time::Duration;
 
@@ -12,11 +11,24 @@ use evdev::{
   AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, PropType, RelativeAxisCode, UinputAbsSetup, uinput::VirtualDevice,
 };
 
+use super::click::{ClickInput, ClickPlan, ClickTiming};
 use super::keymap::Keymap;
 use crate::{
   capture::list_displays,
   error::{backend, invalid_input},
-  input::{combine_release, keysym, with_held_keys},
+  input::{combine_release, keysym},
+};
+
+const CLICK_TIMING: ClickTiming = ClickTiming {
+  pointer_settle: Duration::from_millis(20),
+  // NOTICE: hold the button above libinput's ~25 ms button debounce so the
+  // compositor does not drop a short press as a bounce.
+  button_hold: Duration::from_millis(34),
+  // NOTICE: Mutter can dispatch a pointer frame before pending keyboard
+  // modifiers, even on one evdev device. Live GTK probes reproduced this.
+  // Allow modifier propagation before the click or next pointer action;
+  // remove when a compositor input-state acknowledgement is available.
+  modifier_settle: Duration::from_millis(40),
 };
 
 #[derive(Debug)]
@@ -88,9 +100,7 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: auv_driver_common::MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    if click.count() == 0 {
-      return Err(invalid_input("repeated click count must be greater than zero"));
-    }
+    let plan = ClickPlan::new(click, CLICK_TIMING)?;
     let modifiers = if modifiers.is_empty() {
       Vec::new()
     } else {
@@ -103,35 +113,15 @@ impl InputSession {
       auv_driver_common::MouseButton::Right => KeyCode::BTN_RIGHT,
       auv_driver_common::MouseButton::Middle => KeyCode::BTN_MIDDLE,
     };
-    self.move_to(point)?;
-    thread::sleep(Duration::from_millis(20));
     // Keep keyboard and pointer events on the same kernel device stream.
-    let device = RefCell::new(&mut self.device);
-    with_held_keys(
+    plan.perform(
       &modifiers,
-      |key, pressed| {
-        let result = emit_key(&mut device.borrow_mut(), key, pressed);
-        // NOTICE: Mutter can dispatch a pointer frame before pending keyboard
-        // modifiers, even on one evdev device. Live GTK probes reproduced this.
-        // Allow modifier propagation before the click or next pointer action;
-        // remove when a compositor input-state acknowledgement is available.
-        thread::sleep(Duration::from_millis(40));
-        result
+      |input| match input {
+        ClickInput::Move => self.move_to(point),
+        ClickInput::Key { key, down } => emit_key(&mut self.device, key, down),
+        ClickInput::Button { down } => emit_key(&mut self.device, button, down),
       },
-      || {
-        for index in 0..click.count() {
-          let press = emit_key(&mut device.borrow_mut(), button, true);
-          if press.is_ok() {
-            thread::sleep(Duration::from_millis(34));
-          }
-          let release = emit_key(&mut device.borrow_mut(), button, false);
-          combine_release(press, release)?;
-          if index + 1 < click.count() {
-            thread::sleep(click.interval().unwrap_or_default());
-          }
-        }
-        Ok(())
-      },
+      thread::sleep,
     )
   }
 
@@ -236,6 +226,18 @@ fn motion_events(point: Point, bounds: Rect) -> DriverResult<[InputEvent; 2]> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn click_timing_keeps_the_settle_hold_and_modifier_waits() {
+    assert_eq!(
+      CLICK_TIMING,
+      ClickTiming {
+        pointer_settle: Duration::from_millis(20),
+        button_hold: Duration::from_millis(34),
+        modifier_settle: Duration::from_millis(40),
+      }
+    );
+  }
+
   #[test]
   fn absolute_events_map_logical_output_origin_and_reject_nonfinite_points() {
     let bounds = Rect::new(-800.0, 100.0, 800.0, 600.0);

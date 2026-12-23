@@ -2,7 +2,6 @@
 //!
 //! Used on compositors such as niri that do not implement the `RemoteDesktop` portal / EIS
 //! but expose the wlroots virtual pointer and keyboard protocols.
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
@@ -37,12 +36,20 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 use crate::error::{backend, invalid_input};
-use crate::input::{combine_release, with_held_keys};
+use crate::input::with_held_keys;
+use crate::native::click::{ClickInput, ClickPlan, ClickTiming};
 use crate::native::keymap::Keymap;
 
 const EXTENT: u32 = 65_535;
-const POINTER_SETTLE_DURATION: Duration = Duration::from_millis(20);
-const CLICK_PRESS_DURATION: Duration = Duration::from_millis(34);
+/// Same pointer settle and button hold as the portal backend.
+/// NOTICE: no modifier settle, as before this module shared the click plan.
+/// The Mutter modifier-ordering delay in `uinput.rs` has not been reproduced on
+/// wlroots virtual input; add one here only with a live reproduction.
+const CLICK_TIMING: ClickTiming = ClickTiming {
+  pointer_settle: Duration::from_millis(20),
+  button_hold: Duration::from_millis(34),
+  modifier_settle: Duration::ZERO,
+};
 const BUTTON_LEFT: u32 = 0x110;
 const BUTTON_RIGHT: u32 = 0x111;
 const BUTTON_MIDDLE: u32 = 0x112;
@@ -255,36 +262,20 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    let count = click.count();
-    if count == 0 {
-      return Err(invalid_input("repeated click count must be greater than zero"));
-    }
-    let interval = click.interval().unwrap_or(Duration::ZERO);
+    let plan = ClickPlan::new(click, CLICK_TIMING)?;
     let modifier_keys = if modifiers.is_empty() {
       Vec::new()
     } else {
       self.keymap.held_keys(modifiers)?
     };
-    self.move_to(point)?;
-    thread::sleep(POINTER_SETTLE_DURATION);
-    let session = RefCell::new(self);
-    with_held_keys(
+    plan.perform(
       &modifier_keys,
-      |key, down| session.borrow_mut().key_transition(key, down),
-      || {
-        for index in 0..count {
-          let press = session.borrow_mut().button(point, button, true);
-          if press.is_ok() {
-            thread::sleep(CLICK_PRESS_DURATION);
-          }
-          let release = session.borrow_mut().button(point, button, false);
-          combine_release(press, release)?;
-          if index + 1 < count && !interval.is_zero() {
-            thread::sleep(interval);
-          }
-        }
-        Ok(())
+      |input| match input {
+        ClickInput::Move => self.move_to(point),
+        ClickInput::Key { key, down } => self.key_transition(key, down),
+        ClickInput::Button { down } => self.button(point, button, down),
       },
+      thread::sleep,
     )
   }
 
@@ -494,6 +485,18 @@ mod tests {
     let expected = ((now.tv_sec as u64) * 1_000 + (now.tv_nsec as u64) / 1_000_000) as u32;
     let stamped = event_time_ms();
     assert!(stamped.wrapping_sub(expected) < 50, "stamped {stamped} ms, CLOCK_MONOTONIC {expected} ms");
+  }
+
+  #[test]
+  fn click_timing_keeps_the_settle_and_hold_without_modifier_waits() {
+    assert_eq!(
+      CLICK_TIMING,
+      ClickTiming {
+        pointer_settle: Duration::from_millis(20),
+        button_hold: Duration::from_millis(34),
+        modifier_settle: Duration::ZERO,
+      }
+    );
   }
 
   #[test]
