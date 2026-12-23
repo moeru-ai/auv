@@ -187,6 +187,40 @@ mod native {
       Ok(mut lock) => *lock = None,
       Err(e) => *e.into_inner() = None,
     }
+    forget_device_sessions();
+  }
+
+  /// Resets the shared device, as [`reset_d3d_context`] does, only if it reports itself removed
+  /// (`GetDeviceRemovedReason` is not S_OK). Returns whether it reset it.
+  ///
+  /// A device-lost error message alone does not prove that the shared device is lost: the caller
+  /// may still hold a device that another stream or capture already replaced. Resetting then drops
+  /// the fresh device that everything else just reopened on, and an encoder opened on it refuses
+  /// their frames as coming from another device. Callers that saw the same loss reset it once
+  /// between them, because a replacement reports S_OK.
+  pub(crate) fn reset_d3d_context_if_lost() -> bool {
+    // SAFETY: a plain query on a live device.
+    let reset = take_lost(&D3D_CONTEXT, |d3d| is_device_lost_reason(unsafe { d3d.device.GetDeviceRemovedReason() }));
+    if reset {
+      forget_device_sessions();
+    }
+    reset
+  }
+
+  /// Empties `slot` if the value in it is lost, and keeps a value that is not. The check runs
+  /// under the write lock, so a value put in after the loss is never emptied by a caller that saw
+  /// the old one.
+  pub(super) fn take_lost<T>(slot: &RwLock<Option<T>>, is_lost: impl FnOnce(&T) -> bool) -> bool {
+    let mut value = slot.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !value.as_ref().is_some_and(is_lost) {
+      return false;
+    }
+    *value = None;
+    true
+  }
+
+  /// Drops the cached sessions and health samples, which live on the device being reset.
+  fn forget_device_sessions() {
     match ACTIVE_SESSION.lock() {
       Ok(mut session) => *session = None,
       Err(e) => *e.into_inner() = None,
@@ -1022,6 +1056,15 @@ mod stream_policy;
 
 #[cfg(target_os = "windows")]
 pub use stream::FrameStream;
+// What a resident capture stream (`crate::capture_stream`) needs from the stream; the stream
+// itself depends only on its policy, so the two modules do not depend on each other.
+#[cfg(target_os = "windows")]
+pub(crate) use stream::NewestFrame;
+#[cfg(target_os = "windows")]
+pub(crate) use stream_policy::Wake;
+// Device-loss recovery for resident streams (`crate::capture_stream`).
+#[cfg(target_os = "windows")]
+pub(crate) use native::is_device_lost_error_msg;
 
 /// Captures a target window using Windows.Graphics.Capture.
 ///
@@ -1568,6 +1611,14 @@ pub fn reset_d3d_context() {
 #[cfg(not(target_os = "windows"))]
 pub fn reset_d3d_context() {}
 
+// Device-loss recovery for resident streams (`crate::capture_stream`): resets only a device that
+// reports itself removed.
+#[cfg(target_os = "windows")]
+pub(crate) use native::reset_d3d_context_if_lost;
+// The shared device itself, so live stream tests can tell whether it was replaced.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use native::get_or_init_d3d_context;
+
 #[cfg(all(test, target_os = "windows"))]
 pub fn health_cache_spawn_count() -> usize {
   native::with_health_state(|s| s.spawn_count)
@@ -1682,6 +1733,38 @@ mod tests {
     assert!(!native::is_d3d_context_initialized());
     let _ = prewarm_wgc().expect("prewarm after direct reset must succeed");
     assert!(native::is_d3d_context_initialized());
+  }
+
+  // ROOT CAUSE:
+  //
+  // If a stream saw a device-lost message, it reset the shared device whether or not that device
+  // was lost, and a minimized window's failed stream did so on every look, because the message
+  // alone was taken as proof.
+  //
+  // Before the fix, a healthy device that other streams and the encoder had just reopened on was
+  // dropped, every 100 ms.
+  // The fix resets only a device that reports itself removed, so one loss resets it once and a
+  // replacement survives every later caller that saw the same loss.
+  #[test]
+  fn only_a_removed_shared_device_is_reset_and_only_once_per_loss() {
+    struct Device {
+      removed: bool,
+    }
+    let slot = std::sync::RwLock::new(Some(Device { removed: false }));
+    assert!(!native::take_lost(&slot, |device| device.removed), "a healthy device was reset");
+    assert!(slot.read().unwrap().is_some());
+
+    slot.write().unwrap().as_mut().unwrap().removed = true;
+    assert!(native::take_lost(&slot, |device| device.removed), "a removed device was kept");
+    assert!(slot.read().unwrap().is_none());
+
+    // Another stream that saw the same loss finds the replacement, which is healthy.
+    *slot.write().unwrap() = Some(Device { removed: false });
+    assert!(!native::take_lost(&slot, |device| device.removed), "the replacement device was reset");
+    assert!(slot.read().unwrap().is_some());
+    // And with nothing cached yet there is nothing to reset.
+    let empty: std::sync::RwLock<Option<Device>> = std::sync::RwLock::new(None);
+    assert!(!native::take_lost(&empty, |_| true));
   }
 
   #[test]

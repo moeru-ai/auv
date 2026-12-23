@@ -9,6 +9,7 @@ mod application;
 mod background_input;
 mod background_session;
 pub mod capture;
+mod capture_stream;
 pub mod clipboard;
 #[cfg(target_os = "windows")]
 mod com;
