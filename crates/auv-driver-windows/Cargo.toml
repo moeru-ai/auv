@@ -79,6 +79,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Memory",
   "Win32_System_Performance",
   "Win32_System_Pipes",
+  "Win32_System_Power",
   "Win32_System_RemoteDesktop",
   "Win32_System_Shutdown",
   "Win32_System_StationsAndDesktops",
