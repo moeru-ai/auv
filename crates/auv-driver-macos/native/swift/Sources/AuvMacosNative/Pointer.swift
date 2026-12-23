@@ -214,7 +214,6 @@ private func stampCompatibilityMouseEvent(
   pid: Int64,
   windowNumber: Int64,
   windowLocation: CGPoint,
-  clickGroupId: Int64,
   clickState: Int64,
   phase: Int64,
   buttonNumber: Int64,
@@ -228,15 +227,21 @@ private func stampCompatibilityMouseEvent(
   setRawIntegerField(event, 7, 3)
   setRawIntegerField(event, 40, pid)
   setRawIntegerField(event, 51, windowNumber)
-  setRawIntegerField(event, 58, clickGroupId)
+  // NOTICE: Do not write raw field 58. On macOS 27 it replaces
+  // NSEvent.timestamp, so the primer and target would share one timestamp.
   setRawIntegerField(event, 91, windowNumber)
   setRawIntegerField(event, 92, windowNumber)
   setWindowLocation(event, windowLocation)
 }
 
 private func postCompatibilityMouseEvent(_ event: CGEvent, pid: Int64) {
-  slEventPostToPid?(pid_t(pid), event)
-  event.postToPid(pid_t(pid))
+  // NOTICE: Post each event through one route only. A second copy cancels
+  // NSButton tracking and makes web content receive one right click twice.
+  if let slEventPostToPid {
+    slEventPostToPid(pid_t(pid), event)
+  } else {
+    event.postToPid(pid_t(pid))
+  }
 }
 
 private func stampPidTargetedMouseEvent(
@@ -330,6 +335,16 @@ private func runPidTargetedWindowClick(
   return nativeActionOk()
 }
 
+private func pointOutsideAllDisplays() -> CGPoint {
+  var count: UInt32 = 0
+  var displays = [CGDirectDisplayID](repeating: 0, count: 32)
+  guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success else {
+    return CGPoint(x: -100, y: -100)
+  }
+  let bounds = displays.prefix(Int(count)).reduce(CGRect.zero) { $0.union(CGDisplayBounds($1)) }
+  return CGPoint(x: bounds.minX - 100, y: bounds.minY - 100)
+}
+
 private func runCompatibilityWindowClick(
   source: CGEventSource?,
   pid: Int64,
@@ -342,9 +357,10 @@ private func runCompatibilityWindowClick(
   setWindowLocation: CGEventSetWindowLocationFn,
   flags: CGEventFlags
 ) -> NativeActionResponse {
-  let clickGroupId = Int64(Date().timeIntervalSince1970 * 1_000_000) & 0x7fff_ffff
-  let offscreen = CGPoint(x: -1, y: -1)
-  let offscreenLocal = CGPoint(x: -1, y: -1)
+  // NOTICE: Window point (-1, -1) can hit AppKit's top-left resize area on
+  // macOS 27. Keep the primer outside that margin, and outside every display.
+  let offscreenLocal = CGPoint(x: -100, y: -100)
+  let offscreen = pointOutsideAllDisplays()
   let clickPairs = min(max(clickCount, 1), 2)
   let buttonNumber: Int64 = switch button {
   case .right: 1
@@ -370,7 +386,6 @@ private func runCompatibilityWindowClick(
     pid: pid,
     windowNumber: windowNumber,
     windowLocation: windowLocation,
-    clickGroupId: clickGroupId,
     clickState: 0,
     phase: 2,
     buttonNumber: buttonNumber,
@@ -404,7 +419,6 @@ private func runCompatibilityWindowClick(
     pid: pid,
     windowNumber: windowNumber,
     windowLocation: offscreenLocal,
-    clickGroupId: clickGroupId,
     clickState: 1,
     phase: 1,
     buttonNumber: buttonNumber,
@@ -416,7 +430,6 @@ private func runCompatibilityWindowClick(
     pid: pid,
     windowNumber: windowNumber,
     windowLocation: offscreenLocal,
-    clickGroupId: clickGroupId,
     clickState: 1,
     phase: 2,
     buttonNumber: buttonNumber,
@@ -454,7 +467,6 @@ private func runCompatibilityWindowClick(
       pid: pid,
       windowNumber: windowNumber,
       windowLocation: windowLocation,
-      clickGroupId: clickGroupId,
       clickState: clickState,
       phase: 3,
       buttonNumber: buttonNumber,
@@ -466,7 +478,6 @@ private func runCompatibilityWindowClick(
       pid: pid,
       windowNumber: windowNumber,
       windowLocation: windowLocation,
-      clickGroupId: clickGroupId,
       clickState: clickState,
       phase: 3,
       buttonNumber: buttonNumber,
