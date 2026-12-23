@@ -1838,7 +1838,8 @@ fn stored_capture_carries_a_thumbhash_preview_of_the_whole_image() {
   // ThumbHash stores the aspect ratio coarsely (it decodes 1.6 as 1.75).
   assert!((aspect - 1.6).abs() < 0.2, "aspect {aspect}");
 
-  assert!(capture_thumbhash(&image::RgbaImage::new(0, 0)).is_empty());
+  let empty = stored_capture_to_proto(&CaptureStore::new(CaptureStoreOptions::default()), gradient_capture(0, 0));
+  assert!(empty.thumbhash.is_empty());
 }
 
 #[test]
@@ -1887,7 +1888,7 @@ fn capture_image_webp_is_lossless() {
 #[test]
 fn unknown_capture_reference_is_not_found_with_a_recapture_hint() {
   let captures = test_capture_store();
-  let stored = captures.insert(gradient_capture(2, 2));
+  let stored = captures.insert(gradient_capture(2, 2)).id;
   assert!(stored_capture(&captures, proto::CaptureRef { capture_id: stored }).is_ok());
 
   let missing = stored_capture(
@@ -2072,7 +2073,7 @@ fn screen_regions_map_into_the_image_and_clip_to_it() {
 async fn fetched_images_are_cached_on_the_capture_except_raw_pixels() {
   use auv_api_proto::auv::api::image::v1 as image_proto;
   let captures = test_capture_store();
-  let id = captures.insert(gradient_capture(10, 4));
+  let id = captures.insert(gradient_capture(10, 4)).id;
   let service = LocalCaptureService {
     captures: captures.clone(),
   };
