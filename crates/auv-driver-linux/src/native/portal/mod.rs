@@ -1,4 +1,5 @@
 mod clipboard;
+mod format;
 mod frame_layout;
 mod input;
 mod persistence;
