@@ -2011,6 +2011,12 @@ fn stored_capture(captures: &CaptureStore, reference: proto::CaptureRef) -> Resu
   })
 }
 
+// NOTICE(capture-jpeg-quality): quality 85 keeps UI text legible. On
+// macOS captures (2026-10-07) it was 0.2–0.8x the PNG size for UI and
+// ~0.16x for photo-heavy screens; lossless WebP matched it on UI. A
+// request field can follow if callers need another quality.
+const CAPTURE_JPEG_QUALITY: u8 = 85;
+
 /// Crops, bounds and encodes a stored capture's pixels for `GetCaptureImage`.
 fn capture_image_to_proto(
   capture: &auv_driver::Capture,
@@ -2020,19 +2026,27 @@ fn capture_image_to_proto(
 ) -> Result<proto::GetCaptureImageResponse, Status> {
   use auv_api_proto::auv::api::image::v1 as image_proto;
   use image::ImageEncoder as _;
+  use std::borrow::Cow;
   let (width, height) = capture.image.dimensions();
   // Region edges round outward so a crop never loses a partly covered pixel.
   let left = ((region.x * f64::from(width)).floor() as u32).min(width.saturating_sub(1));
   let top = ((region.y * f64::from(height)).floor() as u32).min(height.saturating_sub(1));
   let right = (((region.x + region.width) * f64::from(width)).ceil() as u32).clamp(left + 1, width);
   let bottom = (((region.y + region.height) * f64::from(height)).ceil() as u32).clamp(top + 1, height);
-  let mut pixels = image::imageops::crop_imm(&capture.image, left, top, right - left, bottom - top).to_image();
+  // A full frame can feed the encoders directly. ImageBuffer permits unused
+  // trailing bytes, so only borrow storage that exactly spans the pixels.
+  let full = (left, top, right, bottom) == (0, 0, width, height);
+  let mut pixels = if full && capture.image.as_raw().len() == width as usize * height as usize * 4 {
+    Cow::Borrowed(&capture.image)
+  } else {
+    Cow::Owned(image::imageops::crop_imm(&capture.image, left, top, right - left, bottom - top).to_image())
+  };
   if let Some(max) = max_size.filter(|max| max.width > 0 && max.height > 0) {
     let scale = (f64::from(max.width) / f64::from(pixels.width())).min(f64::from(max.height) / f64::from(pixels.height()));
     if scale < 1.0 {
       let fitted_width = ((f64::from(pixels.width()) * scale).round() as u32).max(1);
       let fitted_height = ((f64::from(pixels.height()) * scale).round() as u32).max(1);
-      pixels = image::imageops::resize(&pixels, fitted_width, fitted_height, image::imageops::FilterType::Triangle);
+      pixels = Cow::Owned(image::imageops::resize(pixels.as_ref(), fitted_width, fitted_height, image::imageops::FilterType::Triangle));
     }
   }
   let (width, height) = pixels.dimensions();
@@ -2046,7 +2060,7 @@ fn capture_image_to_proto(
   };
   match encoding {
     image_proto::ImageEncoding::Unspecified | image_proto::ImageEncoding::Rgba => {
-      Ok(encoded(image_proto::ImageEncoding::Rgba, pixels.into_raw()))
+      Ok(encoded(image_proto::ImageEncoding::Rgba, pixels.into_owned().into_raw()))
     }
     image_proto::ImageEncoding::Png => {
       let mut data = Vec::new();
@@ -2063,14 +2077,10 @@ fn capture_image_to_proto(
       Ok(encoded(image_proto::ImageEncoding::Webp, data))
     }
     image_proto::ImageEncoding::Jpeg => {
-      // NOTICE(capture-jpeg-quality): quality 85 keeps UI text legible. On
-      // macOS captures (2026-10-07) it was 0.2–0.8x the PNG size for UI and
-      // ~0.16x for photo-heavy screens; lossless WebP matched it on UI. A
-      // request field can follow if callers need another quality.
-      let rgb = image::DynamicImage::ImageRgba8(pixels).to_rgb8();
+      // encode_image discards alpha per block, avoiding a frame-sized RGB copy.
       let mut data = Vec::new();
-      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
-        .write_image(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, CAPTURE_JPEG_QUALITY)
+        .encode_image(pixels.as_ref())
         .map_err(|error| Status::internal(format!("JPEG encoding failed: {error}")))?;
       Ok(encoded(image_proto::ImageEncoding::Jpeg, data))
     }
