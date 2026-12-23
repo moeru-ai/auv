@@ -36,6 +36,20 @@ pub struct VideoEncoderConfig {
   pub keyframe_interval_ms: u32,
 }
 
+impl VideoEncoderConfig {
+  /// The key frame interval in frames at the expected frame rate: the GOP
+  /// length an encoder that counts frames is configured with.
+  ///
+  /// Rounds down, so the distance between key frames never exceeds
+  /// `keyframe_interval_ms`, and is at least 1: some encoders read a GOP of 0
+  /// as "their default", which can be infinite. A `frame_rate` of 0 counts as
+  /// 1.
+  pub fn keyframe_interval_frames(&self) -> u32 {
+    let frames = u64::from(self.frame_rate.max(1)) * u64::from(self.keyframe_interval_ms) / 1000;
+    frames.clamp(1, u64::from(u32::MAX)) as u32
+  }
+}
+
 /// One encoded access unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedChunk {
