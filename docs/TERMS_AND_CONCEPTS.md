@@ -1712,6 +1712,30 @@ read once. It is not a supported capability yet; backends land per platform
   vblank a frame is meant for.
 - The Runner that opens a stream owns it: registry, leases, linger, and
   fan-out to consumers. That ownership is not part of the driver contract.
+  `CaptureStreamService` (OpenCaptureStream, CloseCaptureStream,
+  SubscribeFrames) is its wire surface.
+- **Stream registry**: at most one stream per target identity and capture
+  resolution, shared by commands and subscriptions in one Runner; the
+  provisional cap is eight streams. An OS open runs outside the registry
+  lock: concurrent acquirers of the target wait on one *opening* entry, and
+  captures meanwhile fall back to one-shot.
+- **Stream lease**: a consumer's hold on a stream. Explicit leases
+  (`OpenCaptureStream`) expire after an idle timeout (60 s by default);
+  streaming calls hold implicit leases for their lifetime. After the last
+  lease is released, a 10 s linger permits reuse.
+- **Latest-value slot**: the stream's newest frame, freshness and state.
+  Slow consumers skip replaced frames instead of blocking the producer;
+  frame subscriptions report the skip count, state changes and, on request,
+  a `CaptureRef`.
+- **Capture on stream**: window and display captures first consult a
+  matching open stream. A fresh frame (two frame intervals, at most 100 ms,
+  or the caller's `max_stream_frame_age`) is copied into the capture store
+  and returned as a `CapturedFrame` with `source = STREAM`, its frame time
+  and stream identity. Otherwise the capture is one-shot and
+  `stream_fallback` names the cause (no stream, target unresolved, no frame
+  yet, stale frame, suspended, lost, read failed).
+  `TODO(capture-stream-pinned-frames)`: the copy happens at capture time;
+  this is not a zero-copy claim.
 - An **encoded stream** (*provisional*) is the output of a native platform
   encoder opened through `VideoEncoderCapability`: H.264 access units
   (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An
