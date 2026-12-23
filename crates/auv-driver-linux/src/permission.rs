@@ -113,8 +113,8 @@ pub fn probe_portals() -> LinuxPortalProbe {
 
 #[cfg(any(target_os = "linux", test))]
 fn classify_remote_desktop(version: u32, available_device_types: u32) -> PortalInterfaceProbe {
-  // 静态 portal 定义会让前端无条件暴露 version=2，但 niri 等未实现 Mutter
-  // RemoteDesktop 的合成器返回 AvailableDeviceTypes=0，需同时检查键鼠位掩码。
+  // Static portal definitions expose version=2 unconditionally, but compositors
+  // without Mutter RemoteDesktop (e.g. niri) report AvailableDeviceTypes=0; check the device bitmask.
   if available_device_types & 3 != 3 {
     PortalInterfaceProbe {
       available: PermissionStatus::Missing,

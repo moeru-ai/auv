@@ -131,7 +131,7 @@ impl PermissionApi<'_> {
         crate::InputBackend::WaylandVirtual => {
           return Err(DriverError::unsupported("Linux Wayland virtual input"));
         }
-        // uinput 不走 RemoteDesktop portal，避免在无该接口的合成器上卡死授权流程。
+        // uinput bypasses the RemoteDesktop portal to avoid hanging on compositors without it.
         crate::InputBackend::Uinput => {}
       }
     }

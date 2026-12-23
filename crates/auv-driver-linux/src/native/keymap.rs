@@ -33,7 +33,7 @@ impl Keymap {
     Self::from_xkb_text(&Self::load_xkb_text()?)
   }
 
-  /// 从合成器的 `wl_keyboard` 读取原始 XKB keymap 文本。
+  /// Reads raw XKB keymap text from the compositor's `wl_keyboard`.
   pub(crate) fn load_xkb_text() -> DriverResult<String> {
     let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland keyboard: {error}")))?;
     let (globals, mut queue) = registry_queue_init::<KeyboardState>(&connection).map_err(|error| backend(error.to_string()))?;

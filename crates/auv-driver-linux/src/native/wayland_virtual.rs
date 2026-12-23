@@ -1,6 +1,7 @@
-//! 基于 `zwlr_virtual_pointer_v1` 与 `zwp_virtual_keyboard_v1` 的 Wayland 前台输入后端。
+//! Wayland foreground input backend based on `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`.
 //!
-//! 用于 niri 等未实现 `RemoteDesktop` portal / EIS 但提供 wlr 虚拟键鼠协议的合成器。
+//! Used on compositors such as niri that do not implement the `RemoteDesktop` portal / EIS
+//! but expose the wlroots virtual pointer and keyboard protocols.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -45,7 +46,7 @@ const CLICK_PRESS_DURATION: Duration = Duration::from_millis(34);
 const BUTTON_LEFT: u32 = 0x110;
 const BUTTON_RIGHT: u32 = 0x111;
 const BUTTON_MIDDLE: u32 = 0x112;
-/// `wl_pointer::axis_discrete` 的标准每格像素步长（与 libinput/wlroots 约定一致）。
+/// Standard pixel step per discrete `wl_pointer::axis_discrete` wheel notch (matching libinput/wlroots).
 const AXIS_VALUE_PER_NOTCH: f64 = 15.0;
 
 #[derive(Default)]
@@ -90,7 +91,7 @@ struct PointerTarget {
 }
 
 pub(crate) struct InputSession {
-  // 必须保持 Connection 存活，否则合成器会在断连时销毁所有虚拟键鼠对象。
+  // Keep the Connection alive; otherwise the compositor destroys all virtual input objects on disconnect.
   connection: Connection,
   queue: EventQueue<State>,
   state: State,
@@ -104,8 +105,8 @@ pub(crate) struct InputSession {
   started_at: Instant,
 }
 
-// `wayland_client::Connection` 和代理对象本身是 Send；`xkb::State` 仅在
-// `InputSession` 被 `Mutex<InputSession>` 独占访问时使用，不会跨线程并发共享。
+// `wayland_client::Connection` and proxies are Send; `xkb::State` is only accessed
+// under exclusive `Mutex<InputSession>` ownership and never shared across threads.
 unsafe impl Send for InputSession {}
 
 impl std::fmt::Debug for InputSession {
@@ -187,7 +188,7 @@ impl InputSession {
     let keymap = Keymap::from_xkb_text(&xkb_text)?;
 
     let keyboard = keyboard_manager.create_virtual_keyboard(&seat, &qh, ());
-    // 合成器侧 xkbcommon 要求 keymap 以 NUL 结尾且 size 包含该字节。
+    // Compositor-side xkbcommon expects a NUL-terminated keymap with the NUL included in `size`.
     let mut bytes = xkb_text.into_bytes();
     bytes.push(0);
     let keymap_fd = write_memfd(c"auv-vk", &bytes)?;
@@ -239,7 +240,7 @@ impl InputSession {
       self.held_buttons.push((code, index));
       index
     } else if let Some(pos) = self.held_buttons.iter().position(|(held, _)| *held == code) {
-      // 跨屏拖拽时 release 必须发回按下时的输出指针，避免原输出卡住按下状态。
+      // For cross-monitor drags, release on the output pointer that received the press to avoid stuck buttons.
       self.held_buttons.remove(pos).1
     } else {
       return Ok(());
@@ -323,7 +324,7 @@ impl InputSession {
     }
     let time = self.time_ms();
     self.keyboard.key(time, u32::from(key.0), if down { 1 } else { 0 });
-    // XKB 的 evdev keycode 偏移固定为 +8；不主动同步 modifiers 合成器不会识别组合键。
+    // XKB evdev keycodes are offset by +8; modifiers must be synced explicitly or chords are ignored.
     let changed = self.xkb_state.update_key(
       xkb::Keycode::new(u32::from(key.0) + 8),
       if down {
@@ -407,12 +408,12 @@ fn update_held_key(held: &mut HashSet<KeyCode>, key: KeyCode, down: bool) -> boo
 }
 
 fn write_memfd(name: &std::ffi::CStr, bytes: &[u8]) -> DriverResult<OwnedFd> {
-  // SAFETY: `name` 是有效的 NUL 结尾 C 字符串；返回值小于 0 时立即报错。
+  // SAFETY: `name` is a valid NUL-terminated C string; negative return values fail immediately.
   let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
   if raw < 0 {
     return Err(backend(format!("create keymap memfd: {}", std::io::Error::last_os_error())));
   }
-  // SAFETY: `raw` 是刚创建且归当前作用域独占的文件描述符。
+  // SAFETY: `raw` is a freshly created fd uniquely owned by this scope.
   let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
   file.write_all(bytes).map_err(|error| backend(format!("write keymap memfd: {error}")))?;
   Ok(OwnedFd::from(file))

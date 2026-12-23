@@ -1,7 +1,7 @@
-//! 基于 `zwlr_screencopy_manager_v1` 的免授权多屏截图后端。
+//! Unprompted multi-monitor capture backend based on `zwlr_screencopy_manager_v1`.
 //!
-//! 在 niri、Sway、Hyprland 等支持该协议的 Wayland 合成器上，无需弹出
-//! ScreenCast 授权窗口即可按需抓取任意输出并还原旋转/翻转方向。
+//! On Wayland compositors such as niri, Sway, and Hyprland that expose this protocol,
+//! any output can be captured on demand with orientation restored without a ScreenCast dialog.
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -71,21 +71,21 @@ impl ShmBuffer {
       return Err(backend(format!("wlr-screencopy stride {stride} is narrower than row width {}", u64::from(width) * 4)));
     }
     let length = usize::try_from(u64::from(stride) * u64::from(height)).map_err(|_| backend("wlr-screencopy buffer size overflows"))?;
-    // SAFETY: 传入有效的 NUL 结尾 C 字符串与标准 CLOEXEC 标志。
+    // SAFETY: `name` is a valid NUL-terminated C string with standard CLOEXEC flags.
     let raw_fd = unsafe { libc::memfd_create(c"auv-wlr-screencopy".as_ptr(), libc::MFD_CLOEXEC) };
     if raw_fd < 0 {
       return Err(backend(format!("create screencopy memfd: {}", std::io::Error::last_os_error())));
     }
-    // SAFETY: `raw_fd` 是刚创建且归当前作用域独占的描述符。
+    // SAFETY: `raw_fd` is a freshly created fd uniquely owned by this scope.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: `fd` 有效且 `length` 为正。
+    // SAFETY: `fd` is valid and `length` is positive.
     if unsafe { libc::ftruncate(fd.as_raw_fd(), length as libc::off_t) } < 0 {
       return Err(backend(format!("resize screencopy memfd: {}", std::io::Error::last_os_error())));
     }
     let pool_len = i32::try_from(length).map_err(|_| backend("wlr-screencopy buffer exceeds i32 pool size"))?;
     let pool = shm.create_pool(fd.as_fd(), pool_len, qh, ());
     let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
-    // SAFETY: 映射范围与刚调整好大小的独占 memfd 一致，并在 Drop 中解除映射。
+    // SAFETY: mapping covers the exact resized exclusive memfd and is unmapped in Drop.
     let map = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
     if map == libc::MAP_FAILED {
       buffer.destroy();
@@ -106,17 +106,17 @@ impl ShmBuffer {
   }
 
   fn bytes(&self) -> &[u8] {
-    // SAFETY: 仅在合成器发送 Ready 后读取，且映射生命周期与 `self` 绑定。
+    // SAFETY: only read after the compositor sends Ready; mapping lifetime is bound to `self`.
     unsafe { std::slice::from_raw_parts(self.map, self.length) }
   }
 }
 
 impl Drop for ShmBuffer {
   fn drop(&mut self) {
-    // wayland-client 丢弃代理对象不会发送 destroy，需先销毁 buffer 再销毁 pool。
+    // Dropping wayland-client proxies does not send destroy; destroy the buffer before the pool.
     self.buffer.destroy();
     self.pool.destroy();
-    // SAFETY: `self.map` 由 `allocate` 映射，长度固定为 `self.length`。
+    // SAFETY: `self.map` was mapped by `allocate` with fixed length `self.length`.
     unsafe {
       libc::munmap(self.map.cast(), self.length);
     }
@@ -242,7 +242,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
             }
           }
           Ok(other) => {
-            // v3 合成器可能先报非 32 位格式再报兼容格式；仅记录而不立即覆盖已有可用格式。
+            // v3 compositors may emit non-32-bit formats before compatible ones; don't overwrite an accepted format.
             if state.wanted.is_none() {
               state.error = Some(format!("unsupported wlr-screencopy shm format {other:?}"));
             }
@@ -256,7 +256,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
       }
       zwlr_screencopy_frame_v1::Event::BufferDone => {
         if state.wait_buffer_done && state.buffer.is_none() {
-          // 找到可用格式后清掉之前因跳过不兼容格式留下的错误。
+          // Clear any earlier unsupported-format error once a usable format is found.
           if state.wanted.is_some() {
             state.error = None;
           }
@@ -273,7 +273,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
   }
 }
 
-/// 快速校验当前合成器是否具备 `zwlr_screencopy_manager_v1`、`wl_shm` 与可用输出。
+/// Quickly checks whether the compositor exposes `zwlr_screencopy_manager_v1`, `wl_shm`, and outputs.
 pub fn probe_available() -> DriverResult<()> {
   let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland compositor: {error}")))?;
   let (globals, _queue) =
@@ -291,7 +291,7 @@ pub fn probe_available() -> DriverResult<()> {
   Ok(())
 }
 
-/// 通过 `zwlr_screencopy_v1` 截取指定输出，不弹出授权对话框。
+/// Captures the target output via `zwlr_screencopy_v1` without prompting for consent.
 pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> DriverResult<image::RgbaImage> {
   let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland compositor: {error}")))?;
   let (globals, mut queue) =
@@ -303,7 +303,7 @@ pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> 
   let output_manager: ZxdgOutputManagerV1 =
     globals.bind(&qh, 1..=3, ()).map_err(|error| backend(format!("bind zxdg_output_manager_v1: {error}")))?;
 
-  // v3 在列出全部格式后才发 BufferDone；v1/v2 直接在 Buffer 事件里发 copy。
+  // v3 sends BufferDone after listing all formats; v1/v2 copy directly from the Buffer event.
   let mut state = State::new(manager.version() >= 3);
   state.shm = Some(shm);
   for (index, global) in globals.contents().clone_list().into_iter().filter(|global| global.interface == "wl_output").enumerate() {
@@ -329,7 +329,7 @@ pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> 
     state.outputs.iter().map(|output| (output.name.as_deref(), output.logical_rect())).collect();
   let selected = select_output_index(&candidates, display_id, target_bounds)?;
   let transform = state.outputs[selected].transform;
-  // overlay_cursor = 0 隐藏光标，与 ScreenCast 会话的 CursorMode::Hidden 保持一致。
+  // overlay_cursor = 0 hides the cursor, matching ScreenCast's CursorMode::Hidden.
   let frame = manager.capture_output(0, &state.outputs[selected].wl_output, &qh, ());
   state.frame = Some(frame);
   connection.flush().map_err(|error| backend(format!("flush wlr-screencopy request: {error}")))?;
@@ -337,7 +337,7 @@ pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> 
   let deadline = Instant::now() + FRAME_TIMEOUT;
   while !state.ready && !state.failed && state.error.is_none() {
     queue.dispatch_pending(&mut state).map_err(|error| backend(format!("dispatch wlr-screencopy events: {error}")))?;
-    // BufferDone 回调里提交的 frame.copy 需立即 flush，否则合成器永远收不到拷贝请求。
+    // Flush immediately so frame.copy queued inside BufferDone reaches the compositor.
     connection.flush().map_err(|error| backend(format!("flush wlr-screencopy request: {error}")))?;
     if state.ready || state.failed || state.error.is_some() {
       break;
@@ -355,7 +355,7 @@ pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> 
       events: libc::POLLIN,
       revents: 0,
     };
-    // SAFETY: `pollfd` 指向单个有效的栈变量。
+    // SAFETY: `pollfd` points to a single valid stack variable.
     let polled = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
     if polled < 0 {
       drop(guard);
@@ -498,7 +498,7 @@ mod tests {
       for x in 0..width {
         let index = (y * width + x + 1) as u8;
         let offset = y as usize * stride + x as usize * 4;
-        // 像素字节按 [0, 1, 2, 3] = [index, index+10, index+20, index+30]
+        // Pixel bytes are [0, 1, 2, 3] = [index, index+10, index+20, index+30].
         raw[offset..offset + 4].copy_from_slice(&[index, index + 10, index + 20, index + 30]);
       }
     }
@@ -527,7 +527,7 @@ mod tests {
     let (raw, stride) = padded_pixels(3, 2, 0);
     let normal_inverted = decode_shm_to_rgba(&raw, wl_shm::Format::Abgr8888, 3, 2, stride, true, Transform::Normal).unwrap();
     assert_eq!(normal_inverted.dimensions(), (3, 2));
-    // 原 (0, 1) 是像素 4，翻转后应在 (0, 0)。
+    // Pixel 4 starts at (0, 1) and lands at (0, 0) after vertical flip.
     assert_eq!(normal_inverted.get_pixel(0, 0).0[0], 4);
     assert_eq!(normal_inverted.get_pixel(0, 1).0[0], 1);
 

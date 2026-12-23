@@ -65,10 +65,10 @@ fn portal_probe_keeps_screen_recording_unknown_when_wlr_screencopy_is_available(
 fn remote_desktop_requires_both_keyboard_and_pointer_device_bits() {
   // ROOT CAUSE:
   //
-  // xdg-desktop-portal 会为静态声明了 RemoteDesktop 的后端暴露 version=2，
-  // 即使底层合成器（如 niri）未实现该接口且 AvailableDeviceTypes 返回 0。
+  // xdg-desktop-portal exposes version=2 for backends that statically declare
+  // RemoteDesktop even when the compositor (e.g. niri) reports AvailableDeviceTypes=0.
   //
-  // Before the fix, 探测只看 version 导致误报 RemoteDesktop 可用。
+  // Before the fix, probing checked only version and falsely reported RemoteDesktop as available.
   // The fix requires both keyboard (1) and pointer (2) bits to be advertised.
   assert_eq!(classify_remote_desktop(2, 0).available, PermissionStatus::Missing);
   assert_eq!(classify_remote_desktop(2, 1).available, PermissionStatus::Missing);
