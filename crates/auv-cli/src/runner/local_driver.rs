@@ -2077,6 +2077,22 @@ fn capture_image_to_proto(
       Ok(encoded(image_proto::ImageEncoding::Webp, data))
     }
     image_proto::ImageEncoding::Jpeg => {
+      #[cfg(feature = "turbojpeg")]
+      {
+        // Borrow the packed RGBA directly. Keep 4:4:4 for colored text and
+        // copy only the compressed bytes into the protobuf-owned buffer.
+        let input = turbojpeg::Image {
+          pixels: pixels.as_raw().as_slice(),
+          width: width as usize,
+          height: height as usize,
+          pitch: width as usize * 4,
+          format: turbojpeg::PixelFormat::RGBA,
+        };
+        match turbojpeg::compress(input, i32::from(CAPTURE_JPEG_QUALITY), turbojpeg::Subsamp::None) {
+          Ok(jpeg) => return Ok(encoded(image_proto::ImageEncoding::Jpeg, jpeg.to_vec())),
+          Err(error) => tracing::warn!(%error, "TurboJPEG failed, retrying with the Rust JPEG encoder"),
+        }
+      }
       // encode_image discards alpha per block, avoiding a frame-sized RGB copy.
       let mut data = Vec::new();
       image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, CAPTURE_JPEG_QUALITY)
