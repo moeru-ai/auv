@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use auv_driver_common::geometry::Rect;
-use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
 
 use crate::descriptor::{MacosDriverDescriptor, macos_driver_descriptor};
 
@@ -67,6 +67,10 @@ impl Driver for MacosDriver {
     Ok(MacosDriverSession::new())
   }
 }
+
+// TODO(capture-stream-platforms): resident streams land per platform; until then
+// every target reports Unsupported through the trait defaults.
+impl CaptureStreamCapability for MacosDriverSession {}
 
 impl DriverSession for MacosDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
