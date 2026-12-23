@@ -23,6 +23,18 @@ use crate::{
 pub(crate) struct InputSession {
   device: VirtualDevice,
   click_timing: ClickTiming,
+  /// The layout the device's key set was built from. Every keyboard and
+  /// modifier action resolves keysyms through it instead of reading the
+  /// compositor keymap again (a Wayland connection and two roundtrips).
+  ///
+  /// TODO(linux-keymap-layout-change): a layout change after the session
+  /// opens is not observed; the device may also lack keys the new layout
+  /// needs. Detecting it needs a resident `wl_keyboard` listener, and a
+  /// keyboardless seat has none to listen on. A new layout takes effect when
+  /// the input session reopens: a new driver session, or after a backend
+  /// delivery failure drops the cached one. Trigger: a caller that switches
+  /// layouts while one driver session stays open.
+  keymap: Keymap,
   keys: AttributeSet<KeyCode>,
   wheel_remainder: (f64, f64),
   /// Cumulative high-resolution units, used to emit legacy notches when the
@@ -62,6 +74,7 @@ impl InputSession {
     Ok(Self {
       device,
       click_timing: timing.into(),
+      keymap,
       keys,
       wheel_remainder: (0.0, 0.0),
       hi_res_total: (0, 0),
@@ -78,6 +91,10 @@ impl InputSession {
   }
 
   pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
+    // TODO(uinput-output-layout-cache): every move still reads the output
+    // layout over a new Wayland connection. Caching it needs `wl_output` /
+    // `xdg_output` change tracking, because a stale layout would silently
+    // mis-target clicks. Trigger: a uinput probe that shows the per-move cost.
     let displays = list_displays()?.displays;
     // TODO: per-output absolute-device mapping differs across compositors.
     // Multi-output delivery awaits an explicit mapping contract and live tests.
@@ -93,9 +110,8 @@ impl InputSession {
     let modifiers = if modifiers.is_empty() {
       Vec::new()
     } else {
-      let layout = Keymap::load()?;
-      self.validate_keys(&layout, modifiers)?;
-      modifiers.iter().map(|symbol| layout.stroke(*symbol).map(|stroke| stroke.key)).collect::<DriverResult<Vec<_>>>()?
+      self.validate_keys(&self.keymap, modifiers)?;
+      modifiers.iter().map(|symbol| self.keymap.stroke(*symbol).map(|stroke| stroke.key)).collect::<DriverResult<Vec<_>>>()?
     };
     let button = match button {
       auv_driver_common::MouseButton::Left => KeyCode::BTN_LEFT,
@@ -112,6 +128,11 @@ impl InputSession {
       },
       thread::sleep,
     )
+  }
+
+  /// The session keymap; see the field for why it is not reloaded.
+  pub fn keymap(&self) -> &Keymap {
+    &self.keymap
   }
 
   pub fn validate_keys(&self, layout: &Keymap, keys: &[i32]) -> DriverResult<()> {
