@@ -1,18 +1,6 @@
 use super::*;
 
 #[test]
-fn click_timing_keeps_the_settle_and_hold_without_modifier_waits() {
-  assert_eq!(
-    CLICK_TIMING,
-    ClickTiming {
-      pointer_settle: Duration::from_millis(20),
-      button_hold: Duration::from_millis(34),
-      modifier_settle: Duration::ZERO,
-    }
-  );
-}
-
-#[test]
 fn click_modifiers_release_after_success_and_delivery_failure() {
   for fail_click in [false, true] {
     let events = std::cell::RefCell::new(Vec::new());

@@ -10,15 +10,12 @@ use std::time::Duration;
 use auv_driver_common::error::DriverResult;
 use auv_driver_common::input::Click;
 
+use crate::InputTiming;
 use crate::error::invalid_input;
 use crate::input::{combine_release, with_held_keys};
 
-/// Waits a backend inserts around one click. Each backend owns its values and
-/// the rationale for them.
-///
-/// TODO(input-timing): these values are fixed per backend. Making them
-/// configurable needs an owner-approved frontend surface (CLI/Runner options
-/// and a run-record field); until then this type stays private to the crate.
+/// Waits a backend inserts around one click: the click part of the public
+/// [`InputTiming`], whose per-backend defaults carry the rationale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClickTiming {
   /// After the pointer moves, before the first modifier or button press.
@@ -27,6 +24,16 @@ pub(crate) struct ClickTiming {
   pub button_hold: Duration,
   /// After every modifier press and release, whether or not it succeeded.
   pub modifier_settle: Duration,
+}
+
+impl From<InputTiming> for ClickTiming {
+  fn from(timing: InputTiming) -> Self {
+    Self {
+      pointer_settle: timing.pointer_settle,
+      button_hold: timing.button_hold,
+      modifier_settle: timing.modifier_settle,
+    }
+  }
 }
 
 /// One input event of a click, delivered by the backend.
@@ -123,18 +130,19 @@ mod tests {
   use super::*;
   use crate::error::backend;
 
-  // Each backend's tests pin its `CLICK_TIMING` to one of these values.
-  const UINPUT: ClickTiming = ClickTiming {
-    pointer_settle: Duration::from_millis(20),
-    button_hold: Duration::from_millis(34),
-    modifier_settle: Duration::from_millis(40),
-  };
-  /// Portal (EIS) and Wayland virtual input.
-  const NO_MODIFIER_SETTLE: ClickTiming = ClickTiming {
-    pointer_settle: Duration::from_millis(20),
-    button_hold: Duration::from_millis(34),
-    modifier_settle: Duration::ZERO,
-  };
+  use crate::InputBackend;
+
+  // The default schedules below are the regression guard for each backend's
+  // `InputTiming::for_backend` values; `driver_test.rs` pins the numbers.
+  fn uinput() -> ClickTiming {
+    InputTiming::for_backend(InputBackend::Uinput).into()
+  }
+  /// Portal (EIS) and Wayland virtual input share one default.
+  fn no_modifier_settle() -> ClickTiming {
+    let portal = InputTiming::for_backend(InputBackend::Portal);
+    assert_eq!(portal, InputTiming::for_backend(InputBackend::WaylandVirtual));
+    portal.into()
+  }
 
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   enum Step {
@@ -174,7 +182,7 @@ mod tests {
 
   #[test]
   fn single_click_moves_settles_and_holds_the_button() {
-    for timing in [UINPUT, NO_MODIFIER_SETTLE] {
+    for timing in [uinput(), no_modifier_settle()] {
       let (result, steps) = record(Click::Single, timing, &[], &[]);
       result.unwrap();
       assert_eq!(steps, [MOVE, Wait(20), button(true), Wait(34), button(false)]);
@@ -186,7 +194,7 @@ mod tests {
     let click = Click::Double {
       interval: Click::DEFAULT_INTERVAL,
     };
-    let (result, steps) = record(click, UINPUT, &['c', 's'], &[]);
+    let (result, steps) = record(click, uinput(), &['c', 's'], &[]);
     result.unwrap();
     assert_eq!(
       steps,
@@ -218,7 +226,7 @@ mod tests {
       count: 2,
       interval: Duration::ZERO,
     };
-    let (result, steps) = record(click, NO_MODIFIER_SETTLE, &['c'], &[]);
+    let (result, steps) = record(click, no_modifier_settle(), &['c'], &[]);
     result.unwrap();
     assert_eq!(
       steps,
@@ -239,7 +247,7 @@ mod tests {
 
   #[test]
   fn failed_move_sends_nothing_else() {
-    let (result, steps) = record(Click::Single, UINPUT, &['c'], &[MOVE]);
+    let (result, steps) = record(Click::Single, uinput(), &['c'], &[MOVE]);
     assert!(result.is_err());
     assert_eq!(steps, [MOVE]);
   }
@@ -249,7 +257,7 @@ mod tests {
     let click = Click::Double {
       interval: Click::DEFAULT_INTERVAL,
     };
-    let (result, steps) = record(click, NO_MODIFIER_SETTLE, &['c'], &[button(true)]);
+    let (result, steps) = record(click, no_modifier_settle(), &['c'], &[button(true)]);
     assert!(result.is_err());
     assert_eq!(
       steps,
@@ -266,7 +274,7 @@ mod tests {
 
   #[test]
   fn failed_modifier_press_skips_clicks_and_releases_attempted_modifiers() {
-    let (result, steps) = record(Click::Single, UINPUT, &['c', 's', 'a'], &[key('s', true)]);
+    let (result, steps) = record(Click::Single, uinput(), &['c', 's', 'a'], &[key('s', true)]);
     assert!(result.is_err());
     assert_eq!(
       steps,
@@ -285,6 +293,52 @@ mod tests {
     );
   }
 
+  #[test]
+  fn zero_timing_keeps_only_the_click_interval() {
+    let click = Click::Double {
+      interval: Click::DEFAULT_INTERVAL,
+    };
+    let (result, steps) = record(click, InputTiming::ZERO.into(), &['c'], &[]);
+    result.unwrap();
+    assert_eq!(
+      steps,
+      [
+        MOVE,
+        key('c', true),
+        button(true),
+        button(false),
+        Wait(75),
+        button(true),
+        button(false),
+        key('c', false)
+      ]
+    );
+  }
+
+  #[test]
+  fn configured_timing_replaces_every_backend_wait() {
+    let mut timing = InputTiming::for_backend(InputBackend::Uinput);
+    timing.pointer_settle = Duration::from_millis(1);
+    timing.button_hold = Duration::from_millis(2);
+    timing.modifier_settle = Duration::from_millis(3);
+    let (result, steps) = record(Click::Single, timing.into(), &['c'], &[]);
+    result.unwrap();
+    assert_eq!(
+      steps,
+      [
+        MOVE,
+        Wait(1),
+        key('c', true),
+        Wait(3),
+        button(true),
+        Wait(2),
+        button(false),
+        key('c', false),
+        Wait(3)
+      ]
+    );
+  }
+
   // https://github.com/moeru-ai/auv/actions/runs/30574130256/job/90978006386
   #[test]
   fn ci_90978006386_click_plan_supports_repeated_clicks() {
@@ -299,7 +353,7 @@ mod tests {
       count: 3,
       interval: Duration::from_millis(60),
     };
-    let (result, steps) = record(click, NO_MODIFIER_SETTLE, &[], &[]);
+    let (result, steps) = record(click, no_modifier_settle(), &[], &[]);
     result.unwrap();
     assert_eq!(steps.iter().filter(|step| **step == button(true)).count(), 3);
     assert_eq!(steps.iter().filter(|step| **step == Wait(60)).count(), 2);
@@ -308,7 +362,7 @@ mod tests {
       interval: Duration::from_millis(60),
     };
     assert!(matches!(
-      ClickPlan::new(zero, NO_MODIFIER_SETTLE),
+      ClickPlan::new(zero, no_modifier_settle()),
       Err(auv_driver_common::error::DriverError::InvalidInput { message })
         if message == "repeated click count must be greater than zero"
     ));

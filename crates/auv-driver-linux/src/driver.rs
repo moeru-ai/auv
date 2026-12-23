@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use auv_driver_common::display::Display;
 use auv_driver_common::window::Window;
@@ -20,6 +21,102 @@ pub enum InputBackend {
   Uinput,
 }
 
+/// Waits the Linux input backends insert around a click and after opening an
+/// input device. Every backend runs the same click schedule (move, settle,
+/// modifiers, press, hold, release); the defaults differ per backend, see
+/// [`InputTiming::for_backend`].
+///
+/// These are application-model and device-discovery waits, not delivery
+/// requirements: event-driven toolkits receive move, press and release in
+/// order without them. Correctness bounds such as clipboard and paste quiet
+/// windows are deliberately not part of this type.
+///
+/// TODO(input-timing-per-request): timing is fixed per driver. A per-action
+/// override on `ClickOptions` needs an owner-approved proto/SDK slice; the
+/// trigger is a caller (FlashCUA) that needs different timing per action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InputTiming {
+  /// After the pointer moves, before the first modifier or button press.
+  pub pointer_settle: Duration,
+  /// Between a successful button press and its release.
+  pub button_hold: Duration,
+  /// After every modifier press and release of a modifier click.
+  pub modifier_settle: Duration,
+  /// After creating the uinput device, before its first event. Other backends
+  /// ignore it: their sessions are ready when they open.
+  pub device_ready: Duration,
+}
+
+impl InputTiming {
+  /// No waits. Useful for event-driven targets and latency measurement.
+  ///
+  /// NOTICE: on uinput a zero `button_hold` may fall under libinput's ~25 ms
+  /// button debounce, and a zero `device_ready` may send the first events
+  /// before the compositor has discovered the device.
+  pub const ZERO: Self = Self {
+    pointer_settle: Duration::ZERO,
+    button_hold: Duration::ZERO,
+    modifier_settle: Duration::ZERO,
+    device_ready: Duration::ZERO,
+  };
+
+  /// The timing each backend used before timing became configurable.
+  pub const fn for_backend(backend: InputBackend) -> Self {
+    match backend {
+      InputBackend::Portal => Self {
+        // NOTICE(portal-pointer-settle): games may update hover hit-testing only once
+        // per rendered frame. Let an absolute EIS motion survive one 60 Hz frame
+        // before pressing so the click is dispatched to the newly hovered control.
+        pointer_settle: Duration::from_millis(20),
+        // NOTICE(portal-game-click-pulse): some games sample mouse state once per
+        // rendered frame. Hold the EIS button across two 60 Hz frames so a delivered
+        // click is observable even when press begins just after a frame boundary.
+        button_hold: Duration::from_millis(34),
+        // NOTICE: no modifier settle, as before this backend shared the click plan.
+        // The Mutter modifier-ordering delay of uinput was not reproduced on
+        // EIS; add one here only with a live reproduction.
+        modifier_settle: Duration::ZERO,
+        device_ready: Duration::ZERO,
+      },
+      // Same pointer settle and button hold as the portal backend.
+      // NOTICE: no modifier settle, as before this backend shared the click plan.
+      // The Mutter modifier-ordering delay of uinput has not been reproduced on
+      // wlroots virtual input; add one here only with a live reproduction.
+      InputBackend::WaylandVirtual => Self {
+        pointer_settle: Duration::from_millis(20),
+        button_hold: Duration::from_millis(34),
+        modifier_settle: Duration::ZERO,
+        device_ready: Duration::ZERO,
+      },
+      InputBackend::Uinput => Self {
+        pointer_settle: Duration::from_millis(20),
+        // NOTICE: hold the button above libinput's ~25 ms button debounce so the
+        // compositor does not drop a short press as a bounce.
+        button_hold: Duration::from_millis(34),
+        // NOTICE: Mutter can dispatch a pointer frame before pending keyboard
+        // modifiers, even on one evdev device. Live GTK probes reproduced this.
+        // Allow modifier propagation before the click or next pointer action;
+        // remove when a compositor input-state acknowledgement is available.
+        modifier_settle: Duration::from_millis(40),
+        // NOTICE: uinput creation precedes udev/libinput discovery. There is no
+        // compositor-neutral device-ready acknowledgement. Allow discovery before
+        // the first event, as described in docs.kernel.org/input/uinput.html.
+        // Remove this delay when a compositor acknowledgement is available.
+        device_ready: Duration::from_millis(250),
+      },
+    }
+  }
+}
+
+/// The timing of the default backend ([`InputBackend::Portal`]). A driver that
+/// is not given a timing uses [`InputTiming::for_backend`] of its backend.
+impl Default for InputTiming {
+  fn default() -> Self {
+    Self::for_backend(InputBackend::default())
+  }
+}
+
 /// Select the screen capture mechanism explicitly; delivery failures never switch backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureBackend {
@@ -32,6 +129,8 @@ pub enum CaptureBackend {
 pub struct LinuxDriver {
   input_backend: InputBackend,
   capture_backend: CaptureBackend,
+  /// `None` keeps the selected backend's own defaults.
+  input_timing: Option<InputTiming>,
   portal_state_root: Option<PathBuf>,
   #[cfg(target_os = "linux")]
   portal_app_id: Option<ashpd::AppID>,
@@ -47,6 +146,14 @@ impl LinuxDriver {
   /// Selects the foreground input mechanism for newly opened sessions.
   pub fn with_input_backend(mut self, backend: InputBackend) -> Self {
     self.input_backend = backend;
+    self
+  }
+
+  /// Replaces the input waits of newly opened sessions. Without this call a
+  /// session uses [`InputTiming::for_backend`] of its input backend, whatever
+  /// order the builder methods run in.
+  pub fn with_input_timing(mut self, timing: InputTiming) -> Self {
+    self.input_timing = Some(timing);
     self
   }
 
@@ -94,6 +201,7 @@ pub(crate) struct LinuxDriverSessionState {
   pub(crate) clipboard_session: Option<ClipboardSession>,
   pub(crate) input_session: Option<Arc<Mutex<crate::input::InputSession>>>,
   pub(crate) input_backend: InputBackend,
+  pub(crate) input_timing: InputTiming,
   pub(crate) capture_backend: CaptureBackend,
   pub(crate) screencast_session: Option<ScreenCastSession>,
   pub(crate) restore_tokens: Option<RestoreTokenStore>,
@@ -120,6 +228,7 @@ impl Driver for LinuxDriver {
     Ok(LinuxDriverSession {
       state: Arc::new(Mutex::new(LinuxDriverSessionState {
         input_backend: self.input_backend,
+        input_timing: self.input_timing.unwrap_or(InputTiming::for_backend(self.input_backend)),
         capture_backend: self.capture_backend,
         restore_tokens: self.portal_state_root.clone().map(RestoreTokenStore::new),
         portal_app_id: self.portal_app_id.clone(),
