@@ -10,8 +10,8 @@
 //! builds the native stream without delivering anything, and
 //! [`PreparedWindowStream::start`] registers the sink before activating it.
 //!
-//! TODO(capture-stream-encoding): VideoToolbox encoding takes the retained
-//! `CVPixelBuffer` without a CPU copy; it lands with the encoder slice.
+//! The VideoToolbox encoder (`native::video_encoder`) takes the retained
+//! `CVPixelBuffer` by handle ([`retained_handle`]), without a CPU copy.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -176,11 +176,23 @@ fn context(stream_id: u64) -> Option<Arc<StreamContext>> {
   streams().get(&stream_id).cloned()
 }
 
-/// Runs a sink callback on the SCK sample queue. A panic must not unwind
-/// into Swift (that aborts the process), so it is caught and the callback
+/// Runs a sink callback on a native queue (the SCK sample queue, the
+/// VideoToolbox output thread). A panic must not unwind into Swift (that
+/// aborts the process), so it is caught, reported on stderr and the callback
 /// is dropped.
-fn call_sink(callback: impl FnOnce()) {
-  let _ = catch_unwind(AssertUnwindSafe(callback));
+pub(super) fn call_sink(callback: impl FnOnce()) {
+  let Err(payload) = catch_unwind(AssertUnwindSafe(callback)) else {
+    return;
+  };
+  let message = payload
+    .downcast_ref::<&str>()
+    .copied()
+    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+    .unwrap_or("non-string panic payload");
+  // NOTICE: this crate has no logging dependency; stderr matches the Linux
+  // stream backend (`native/portal/stream.rs`). The default panic hook has
+  // already printed the panic and its location unless a host replaced it.
+  eprintln!("auv-driver-macos: a capture stream sink callback panicked and was dropped: {message}");
 }
 
 pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
@@ -268,6 +280,13 @@ pub(super) fn deliver_interruption(stream_id: u64, lost: bool, reason: String) {
     };
     call_sink(|| context.sink.interrupted(interruption));
   }
+}
+
+/// The Swift `RetainedFrames` handle behind `frame`, or `None` when the frame
+/// did not come from a stream of this module. The handle stays valid while
+/// `frame` (or a clone) is alive.
+pub(super) fn retained_handle(frame: &StreamFrame) -> Option<u64> {
+  frame.pixels.as_any().downcast_ref::<RetainedFrame>().map(|retained| retained.handle)
 }
 
 /// A `CVPixelBuffer` Swift retains for Rust; released on drop.
