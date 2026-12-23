@@ -1,0 +1,340 @@
+import Accelerate
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+// Resident ScreenCaptureKit window streams behind
+// `auv_driver_common::CaptureStream`.
+//
+// Each stream pushes frame metadata into Rust (`native_capture_stream_*`) from
+// its SCK sample queue. Pixels stay in the IOSurface-backed `CVPixelBuffer`
+// SCK handed out: the buffer is retained behind an integer handle until Rust
+// releases it, and CPU RGBA is produced only by `copy_stream_frame_rgba`.
+//
+// Lifecycle: `prepare_window_stream` resolves the window and builds the
+// SCStream without starting it, Rust installs its callback context, then
+// `start_capture_stream` activates capture. A static window may produce only
+// one complete frame, so the context must exist before activation.
+
+private func nowUptimeNs() -> Int64 {
+  Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+}
+
+private func streamError(_ code: Int, _ message: String) -> NSError {
+  NSError(domain: "AuvMacosNative.CaptureStream", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+/// One retained frame: the pixel buffer and the content rect inside it, in
+/// pixels.
+struct RetainedFrame {
+  let buffer: CVPixelBuffer
+  let content: CGRect
+}
+
+/// Frames Rust still holds, by handle.
+final class RetainedFrames {
+  static let shared = RetainedFrames()
+  private let lock = NSLock()
+  private var frames: [UInt64: RetainedFrame] = [:]
+  private var next: UInt64 = 0
+
+  func retain(_ frame: RetainedFrame) -> UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    next += 1
+    frames[next] = frame
+    return next
+  }
+
+  func get(_ handle: UInt64) -> RetainedFrame? {
+    lock.lock()
+    defer { lock.unlock() }
+    return frames[handle]
+  }
+
+  func release(_ handle: UInt64) {
+    lock.lock()
+    defer { lock.unlock() }
+    frames.removeValue(forKey: handle)
+  }
+}
+
+@available(macOS 14.0, *)
+private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
+  private static let queueKey = DispatchSpecificKey<UInt64>()
+
+  let id: UInt64
+  private let queue: DispatchQueue
+  private var stream: SCStream?
+  /// Sample-queue state.
+  private var sequence: UInt64 = 0
+  private var stopped = false
+
+  init(id: UInt64) {
+    self.id = id
+    queue = DispatchQueue(label: "auv.capture-stream.\(id)", qos: .userInteractive)
+    queue.setSpecific(key: Self.queueKey, value: id)
+  }
+
+  func prepare(filter: SCContentFilter, configuration: SCStreamConfiguration) -> Error? {
+    let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+    do {
+      try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+    } catch {
+      return error
+    }
+    self.stream = stream
+    return nil
+  }
+
+  func start() -> Error? {
+    guard let stream else {
+      return streamError(2, "SCStream was not prepared")
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    var startError: Error?
+    stream.startCapture { error in
+      startError = error
+      semaphore.signal()
+    }
+    if semaphore.wait(timeout: .now() + .seconds(10)) == .timedOut {
+      return streamError(1, "SCStream start timed out after 10s")
+    }
+    return startError
+  }
+
+  func stop() -> Error? {
+    guard let stream else { return nil }
+    self.stream = nil
+    // A sink that stops its own stream from a callback would wait on the
+    // queue it runs on. `FrameSink` forbids this; stop without draining
+    // instead of deadlocking.
+    if DispatchQueue.getSpecific(key: Self.queueKey) == id {
+      stopped = true
+      stream.stopCapture { _ in }
+      return streamError(4, "capture stream \(id) was stopped from its own frame callback; stopped without draining")
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    var stopError: Error?
+    stream.stopCapture { error in
+      stopError = error
+      semaphore.signal()
+    }
+    let waited = semaphore.wait(timeout: .now() + .seconds(5))
+    // NOTICE(capture-stream-stop-drain): `stopCapture` completes before the
+    // sample queue has necessarily run its last callback. Draining the queue
+    // here keeps the "no sink calls after stop" contract of `CaptureStream`;
+    // `stopped` drops any sample SCK still enqueues afterwards.
+    queue.sync { stopped = true }
+    if waited == .timedOut {
+      return streamError(3, "SCStream stop did not complete within 5s")
+    }
+    return stopError
+  }
+
+  func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    let arrival = nowUptimeNs()
+    guard type == .screen, !stopped else { return }
+    var status = SCFrameStatus.complete
+    var contentRect = CGRect.zero
+    var scaleFactor: CGFloat = 0
+    var contentScale: CGFloat = 1
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+      let info = attachments.first
+    {
+      if let raw = info[.status] as? Int, let value = SCFrameStatus(rawValue: raw) { status = value }
+      if let rectDictionary = info[.contentRect] as? NSDictionary {
+        contentRect = CGRect(dictionaryRepresentation: rectDictionary as CFDictionary) ?? .zero
+      }
+      scaleFactor = (info[.scaleFactor] as? CGFloat) ?? 0
+      if let value = info[.contentScale] as? CGFloat, value > 0 { contentScale = value }
+    }
+    switch status {
+    case .complete:
+      guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+      let content = contentPixelRect(buffer: buffer, contentRect: contentRect, scaleFactor: scaleFactor)
+      let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+      // PTS is on the host time clock (`mach_absolute_time`); in ns it is the
+      // CLOCK_UPTIME_RAW domain the arrival time uses.
+      let source = pts.isValid ? CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundHalfAwayFromZero).value : -1
+      sequence += 1
+      let handle = RetainedFrames.shared.retain(RetainedFrame(buffer: buffer, content: content))
+      native_capture_stream_frame(NativeStreamFrame(
+        stream_id: id, frame_handle: handle, arrival_ns: arrival, source_ns: source, sequence: sequence,
+        width: UInt32(content.width), height: UInt32(content.height), content_scale: Double(contentScale)))
+    case .idle:
+      native_capture_stream_unchanged(id, arrival)
+    case .blank, .suspended:
+      native_capture_stream_interrupted(id, false, "ScreenCaptureKit reported the window \(status == .blank ? "blank" : "suspended")".intoRustString())
+    case .stopped:
+      native_capture_stream_interrupted(id, true, "ScreenCaptureKit stopped the stream".intoRustString())
+    case .started:
+      break
+    @unknown default:
+      break
+    }
+  }
+
+  func stream(_ stream: SCStream, didStopWithError error: Error) {
+    native_capture_stream_interrupted(id, true, "ScreenCaptureKit stopped the stream: \(error)".intoRustString())
+  }
+}
+
+/// The window content inside the output buffer, in pixels. Measured on macOS
+/// 26: `SCStreamFrameInfo.contentRect` is in output points (pixels /
+/// `scaleFactor`) anchored at the buffer's top-left; a window larger than the
+/// configured size is scaled into it (`contentScale` < 1) instead of filling
+/// it.
+private func contentPixelRect(buffer: CVPixelBuffer, contentRect: CGRect, scaleFactor: CGFloat) -> CGRect {
+  let width = CGFloat(CVPixelBufferGetWidth(buffer))
+  let height = CGFloat(CVPixelBufferGetHeight(buffer))
+  let full = CGRect(x: 0, y: 0, width: width, height: height)
+  guard contentRect.width > 0, scaleFactor > 0 else { return full }
+  let rect = CGRect(
+    x: contentRect.minX * scaleFactor, y: contentRect.minY * scaleFactor,
+    width: contentRect.width * scaleFactor, height: contentRect.height * scaleFactor
+  ).integral.intersection(full)
+  return rect.isEmpty ? full : rect
+}
+
+/// Open streams by Rust stream id. Values are `WindowStream`s, typed as
+/// `AnyObject` because the class is only available on macOS 14+.
+private final class WindowStreams {
+  static let shared = WindowStreams()
+  private let lock = NSLock()
+  private var streams: [UInt64: AnyObject] = [:]
+
+  func insert(_ id: UInt64, _ stream: AnyObject) {
+    lock.lock()
+    defer { lock.unlock() }
+    streams[id] = stream
+  }
+
+  func get(_ id: UInt64) -> AnyObject? {
+    lock.lock()
+    defer { lock.unlock() }
+    return streams[id]
+  }
+
+  func remove(_ id: UInt64) -> AnyObject? {
+    lock.lock()
+    defer { lock.unlock() }
+    return streams.removeValue(forKey: id)
+  }
+}
+
+private func streamOpenError(_ message: String, _ recovery: String) -> NativeStreamOpenResponse {
+  NativeStreamOpenResponse(
+    pixel_width: 0, pixel_height: 0, window_x: 0, window_y: 0, window_width: 0, window_height: 0,
+    error_message: message.intoRustString(), recovery_hint: recovery.intoRustString())
+}
+
+/// Resolves the window and builds its SCStream without starting it.
+func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse {
+  guard #available(macOS 14.0, *) else {
+    return streamOpenError("capture streams require macOS 14.0 or newer", "use a supported macOS version")
+  }
+  guard request.window_id >= 0, request.window_id <= Int64(UInt32.max) else {
+    return streamOpenError("window id \(request.window_id) is not a CGWindowID", "resolve the window again and retry")
+  }
+  // NOTICE(capture-stream-open-cost): the `SCShareableContent` lookup is most
+  // of a one-shot window capture's cost. A stream pays it once at open
+  // instead of on every capture.
+  let target: WindowCaptureTarget
+  switch resolveWindowCaptureTarget(windowID: UInt32(request.window_id), logical: request.logical, deadline: .now() + .seconds(10)) {
+  case .success(let resolved):
+    target = resolved
+  case .failure(.lookupTimedOut):
+    return streamOpenError("ScreenCaptureKit content lookup timed out after 10s", "verify Screen Recording permission and retry")
+  case .failure(.lookupFailed(let error)):
+    return streamOpenError("ScreenCaptureKit content lookup failed: \(error)", "verify Screen Recording permission and retry")
+  case .failure(.windowNotFound(let missing)):
+    return streamOpenError("window \(missing) not found", "resolve the window again and retry")
+  }
+
+  let configuration = target.configuration
+  configuration.capturesAudio = false
+  // NOTICE(capture-stream-frame-interval): 0.9 of the frame interval, as OBS
+  // (`plugins/mac-capture/mac-sck-video-capture.m`) and Sunshine
+  // (`src/platform/macos/sc_capture.mm`) set it. An interval of exactly
+  // 1/fps beats against WindowServer's delivery clock and drops frames that
+  // arrive marginally early, so a 60 fps window delivered well below 60.
+  let fps = Int32(min(max(request.max_fps, 1), 1000))
+  configuration.minimumFrameInterval = CMTimeMultiplyByFloat64(CMTime(value: 1, timescale: fps), multiplier: 0.9)
+  // NOTICE(capture-stream-queue-depth): WindowServer only renders into a
+  // surface of this pool that nobody holds, and every retained frame pins
+  // one. Rust passes the depth so it can account for the frames it holds;
+  // see `WINDOW_STREAM_QUEUE_DEPTH` in `native/capture_stream.rs`.
+  configuration.queueDepth = Int(min(max(request.queue_depth, 3), 8))
+  // Owner decision (streams only): include sheets, popovers and menus of the
+  // window, as OBS does on macOS 14.2+ and as WGC `IncludeSecondaryWindows`
+  // does on Windows. One-shot window captures keep their output; see
+  // TODO(window-capture-child-windows) in `Capture.swift`.
+  if #available(macOS 14.2, *) {
+    configuration.includeChildWindows = true
+  }
+
+  let stream = WindowStream(id: request.stream_id)
+  if let error = stream.prepare(filter: target.filter, configuration: configuration) {
+    return streamOpenError("ScreenCaptureKit stream preparation failed: \(error)", "verify the window is capturable and retry")
+  }
+  WindowStreams.shared.insert(request.stream_id, stream)
+  let frame = target.window.frame
+  return NativeStreamOpenResponse(
+    pixel_width: Int64(configuration.width), pixel_height: Int64(configuration.height),
+    window_x: Double(frame.minX), window_y: Double(frame.minY),
+    window_width: Double(frame.width), window_height: Double(frame.height),
+    error_message: nil, recovery_hint: nil)
+}
+
+/// Activates a prepared stream. Rust installs its callback context before
+/// calling this.
+func start_capture_stream(stream_id: UInt64) -> NativeActionResponse {
+  guard #available(macOS 14.0, *), let stream = WindowStreams.shared.get(stream_id) as? WindowStream else {
+    return nativeActionError("capture stream was not prepared", "prepare a window stream before starting it")
+  }
+  if let error = stream.start() {
+    return nativeActionError("ScreenCaptureKit stream start failed: \(error)", "verify the window is capturable and retry")
+  }
+  return nativeActionOk()
+}
+
+/// Stops a prepared or started stream and drains its sample queue. Unknown
+/// ids are already stopped.
+func stop_capture_stream(stream_id: UInt64) -> NativeActionResponse {
+  guard #available(macOS 14.0, *), let stream = WindowStreams.shared.remove(stream_id) as? WindowStream else {
+    return nativeActionOk()
+  }
+  if let error = stream.stop() {
+    return nativeActionError("ScreenCaptureKit stream stop failed: \(error)", "the stream is released; reopen it if needed")
+  }
+  return nativeActionOk()
+}
+
+func release_stream_frame(handle: UInt64) {
+  RetainedFrames.shared.release(handle)
+}
+
+/// Copies the content of a retained frame into `destination` as RGBA rows.
+/// `capacity` must be at least content width * height * 4.
+func copy_stream_frame_rgba(handle: UInt64, destination: UnsafeMutablePointer<UInt8>, capacity: UInt) -> Bool {
+  guard let frame = RetainedFrames.shared.get(handle) else { return false }
+  let width = Int(frame.content.width)
+  let height = Int(frame.content.height)
+  guard width > 0, height > 0, Int(capacity) >= width * height * 4 else { return false }
+  let buffer = frame.buffer
+  guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return false }
+  guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
+  defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+  guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
+  let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+  let origin = base.advanced(by: Int(frame.content.minY) * rowBytes + Int(frame.content.minX) * 4)
+  var source = vImage_Buffer(data: origin, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
+  var target = vImage_Buffer(data: destination, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
+  // BGRA -> RGBA. Both sides keep SCK's premultiplied alpha, as the one-shot
+  // path's `premultipliedLast` context does.
+  let map: [UInt8] = [2, 1, 0, 3]
+  return vImagePermuteChannels_ARGB8888(&source, &target, map, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+}

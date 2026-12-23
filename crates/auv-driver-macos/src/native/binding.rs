@@ -354,6 +354,49 @@ pub(crate) mod ffi {
   }
 
   #[swift_bridge(swift_repr = "struct")]
+  struct NativeStreamOpenRequest {
+    /// Rust-chosen id the native callbacks report frames under.
+    stream_id: u64,
+    window_id: i64,
+    /// One pixel per point instead of the backing scale.
+    logical: bool,
+    max_fps: u32,
+    /// `SCStreamConfiguration.queueDepth`; Swift clamps it to 3...8.
+    queue_depth: u32,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeStreamOpenResponse {
+    pixel_width: i64,
+    pixel_height: i64,
+    // Window frame in points when the stream opened (`SCWindow.frame`).
+    window_x: f64,
+    window_y: f64,
+    window_width: f64,
+    window_height: f64,
+    error_message: Option<String>,
+    recovery_hint: Option<String>,
+  }
+
+  // One complete stream frame, as the SCK sample callback reports it.
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeStreamFrame {
+    stream_id: u64,
+    /// `RetainedFrames` handle of the pixel buffer; Rust releases it.
+    frame_handle: u64,
+    arrival_ns: i64,
+    /// Presentation time in host ns, or negative when SCK gave none.
+    source_ns: i64,
+    sequence: u64,
+    /// Content size in buffer pixels.
+    width: u32,
+    height: u32,
+    /// `SCStreamFrameInfo.contentScale`: below 1 when SCK shrank a window
+    /// larger than the configured size into the buffer.
+    content_scale: f64,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
   struct NativeVisualRowsRequest {
     image_path: String,
     crop_enabled: bool,
@@ -464,6 +507,11 @@ pub(crate) mod ffi {
     fn capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse;
     fn window_ax_size(pid: i64, window_number: i64) -> NativeWindowAxSizeResponse;
     fn capture_display_without_self(display_id: u32) -> NativeImageCaptureResponse;
+    fn prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
+    fn start_capture_stream(stream_id: u64) -> NativeActionResponse;
+    fn stop_capture_stream(stream_id: u64) -> NativeActionResponse;
+    fn release_stream_frame(handle: u64);
+    fn copy_stream_frame_rgba(handle: u64, destination: *mut u8, capacity: usize) -> bool;
     fn find_visual_rows(request: NativeVisualRowsRequest) -> NativeVisualRowsResponse;
     fn click_point(x: f64, y: f64, button_code: i32, click_count: i64, click_interval_ms: u64, modifier_flags: u64) -> NativeActionResponse;
     fn window_pointer_event(
@@ -542,6 +590,11 @@ pub(crate) mod ffi {
   extern "Rust" {
     // Copies `len` bytes at `bytes` into a Rust `Vec<u8>` in one call.
     fn native_byte_vec_from_raw(bytes: *const u8, len: usize) -> Vec<u8>;
+    // Capture stream callbacks, called on the stream's SCK sample queue. See
+    // `native::capture_stream`.
+    fn native_capture_stream_frame(frame: NativeStreamFrame);
+    fn native_capture_stream_unchanged(stream_id: u64, arrival_ns: i64);
+    fn native_capture_stream_interrupted(stream_id: u64, lost: bool, reason: String);
   }
 }
 
@@ -559,6 +612,18 @@ fn native_byte_vec_from_raw(bytes: *const u8, len: usize) -> Vec<u8> {
   // SAFETY: Swift passes the base address and count of a live `[UInt8]`
   // buffer (`withUnsafeBufferPointer`) that outlives this call.
   unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+}
+
+fn native_capture_stream_frame(frame: ffi::NativeStreamFrame) {
+  super::capture_stream::deliver_frame(frame);
+}
+
+fn native_capture_stream_unchanged(stream_id: u64, arrival_ns: i64) {
+  super::capture_stream::deliver_unchanged(stream_id, arrival_ns);
+}
+
+fn native_capture_stream_interrupted(stream_id: u64, lost: bool, reason: String) {
+  super::capture_stream::deliver_interruption(stream_id, lost, reason);
 }
 
 #[cfg(test)]
