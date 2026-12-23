@@ -51,10 +51,23 @@ impl Keymap {
       KeymapSource::SeatKeyboard => {
         let keyboard = seat.get_keyboard(&qh, ());
         queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland keymap: {error}")))?;
+        if state.keymap.is_none() {
+          // NOTICE: while another client's zwp_virtual_keyboard is open,
+          // headless Sway 1.10 advertises the keyboard capability but sends
+          // no wl_keyboard.keymap within one roundtrip (seen on neko-gpu-1,
+          // 2026-12-24, with a daemon Runner holding a virtual keyboard).
+          // Give it one more roundtrip, then compile the same default map
+          // Sway itself uses for seats it configures from XKB_DEFAULT_*.
+          // Remove once such a compositor is shown to always send the map.
+          queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland keymap: {error}")))?;
+        }
         if keyboard.version() >= 3 {
           keyboard.release();
         }
-        state.keymap.ok_or_else(|| backend("compositor did not provide an XKB keymap"))?
+        match state.keymap.take() {
+          Some(text) => text,
+          None => default_xkb_text(),
+        }
       }
       KeymapSource::Default => default_xkb_text(),
     };
