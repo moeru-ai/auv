@@ -1,0 +1,99 @@
+//! Hardware video encoding of capture stream frames.
+//!
+//! A platform encoder takes [`StreamFrame`]s in their OS surface (no CPU
+//! copy) and hands back encoded access units on its own thread. The Runner
+//! owns encoders and fans their output out to viewers and recordings. Native
+//! platform encoders only: AUV does not link FFmpeg. Bitstream and container
+//! helpers live in `auv-video`. Every name here is provisional.
+
+use std::sync::Arc;
+
+use crate::capture_stream::{FrameTime, StreamFrame};
+use crate::geometry::PixelSize;
+use crate::{DriverError, DriverResult};
+
+/// Codec of an encoded stream.
+///
+/// TODO(capture-stream-video-codecs): HEVC (macOS above 4K, where H.264
+/// refuses 6016x3384) and AV1 are deferred until a consumer needs them; the
+/// viewer and the recorder both take H.264.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+  #[default]
+  H264,
+}
+
+/// What an encoder is opened with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VideoEncoderConfig {
+  pub codec: VideoCodec,
+  /// Coded size. Frames of another size are scaled by the encoder.
+  pub size: PixelSize,
+  pub target_bitrate_kbps: u32,
+  /// Expected frame rate, for rate control.
+  pub frame_rate: u32,
+  /// Longest distance between key frames, in milliseconds.
+  pub keyframe_interval_ms: u32,
+}
+
+/// One encoded access unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedChunk {
+  /// An IDR: decodable on its own, with the parameter sets in `data`.
+  pub key: bool,
+  /// One H.264 access unit in Annex B form (start codes). Key chunks start
+  /// with their SPS and PPS.
+  pub data: Vec<u8>,
+  /// Times of the source frame.
+  pub time: FrameTime,
+  /// Host monotonic ns when the encoder handed the chunk back.
+  pub encoded_time_ns: i64,
+}
+
+/// Where an encoder delivers. Called on a platform encoder thread; an
+/// implementation must return quickly and must not call back into the
+/// encoder.
+pub trait EncodedSink: Send + Sync {
+  fn chunk(&self, chunk: EncodedChunk);
+
+  /// The encoder failed a frame; later frames may still succeed.
+  fn failed(&self, reason: String);
+}
+
+/// What a platform encoder is, as reported to viewers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderInfo {
+  /// Platform encoder identity, e.g.
+  /// `videotoolbox.com.apple.videotoolbox.videoencoder.ave.avc`.
+  pub name: String,
+  pub hardware: bool,
+}
+
+/// An open platform encoder. Dropping it stops the encoder.
+pub trait VideoEncoder: Send {
+  fn info(&self) -> EncoderInfo;
+
+  /// Submits one frame. Returns once the platform accepted it; the chunk
+  /// arrives later at the sink. `force_key` asks for an IDR at this frame.
+  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()>;
+
+  /// Emits every submitted frame and stops the encoder.
+  fn finish(&mut self) -> DriverResult<()>;
+}
+
+/// A driver session that can open a platform video encoder for its own
+/// capture stream frames.
+///
+/// An encoder only accepts frames from streams of the same driver: it reads
+/// the OS surface behind [`StreamFrame::pixels`]. The default reports
+/// [`DriverError::Unsupported`].
+pub trait VideoEncoderCapability {
+  fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
+    let _ = (config, sink);
+    Err(DriverError::unsupported("video encoder"))
+  }
+}
+
+#[cfg(test)]
+#[path = "video_encoder_test.rs"]
+mod tests;

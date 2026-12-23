@@ -1712,6 +1712,11 @@ read once. It is not a supported capability yet; backends land per platform
   vblank a frame is meant for.
 - The Runner that opens a stream owns it: registry, leases, linger, and
   fan-out to consumers. That ownership is not part of the driver contract.
+- An **encoded stream** (*provisional*) is the output of a native platform
+  encoder opened through `VideoEncoderCapability`: H.264 access units
+  (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An
+  encoder accepts only frames of its own driver's streams, because it reads
+  the OS surface without a CPU copy. AUV does not link FFmpeg.
 - The Background Session **frame stream** (see above) is a session-private
   read of one window; a capture stream is shared across commands, Runs and
   consumers.

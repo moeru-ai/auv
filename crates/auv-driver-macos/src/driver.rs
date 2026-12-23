@@ -72,6 +72,10 @@ impl Driver for MacosDriver {
 // every target reports Unsupported through the trait defaults.
 impl CaptureStreamCapability for MacosDriverSession {}
 
+// TODO(capture-stream-platforms): native encoders land with each platform's
+// stream slice.
+impl auv_driver_common::VideoEncoderCapability for MacosDriverSession {}
+
 impl DriverSession for MacosDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
     self.macos_descriptor().as_driver_descriptor()

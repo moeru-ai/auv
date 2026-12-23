@@ -128,6 +128,10 @@ impl Driver for LinuxDriver {
 // every target reports Unsupported through the trait defaults.
 impl CaptureStreamCapability for LinuxDriverSession {}
 
+// TODO(capture-stream-platforms): native encoders land with each platform's
+// stream slice.
+impl auv_driver_common::VideoEncoderCapability for LinuxDriverSession {}
+
 impl DriverSession for LinuxDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
     self.linux_descriptor().as_driver_descriptor()
