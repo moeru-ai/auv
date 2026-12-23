@@ -1,6 +1,8 @@
 //! First-party Runner process entrypoints hosted by the `auv` executable.
 
 mod capture_store;
+mod capture_stream;
+mod capture_stream_service;
 mod local_driver;
 mod recent_frames;
 mod recording;
