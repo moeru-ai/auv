@@ -656,9 +656,12 @@ impl BackgroundSession {
       }
       let read = self.targets[index].frames.as_mut().expect("frames were just opened").read();
       match read {
+        // TODO(windows-frame-times): the frame times are not carried into `FrameRead` yet; no
+        // background-session consumer reads them. Add them when a session result records latency.
         Ok(FrameUpdate::Fresh {
           image,
           frame_number,
+          ..
         }) => {
           self.stats.frames_fresh += 1;
           let target = &self.targets[index];

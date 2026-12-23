@@ -46,6 +46,13 @@ pub enum FrameUpdate {
   Fresh {
     image: image::RgbaImage,
     frame_number: u64,
+    /// The frame's `SystemRelativeTime` (the vblank the compositor targeted), in host
+    /// QueryPerformanceCounter nanoseconds. `None` when WGC did not report it.
+    source_time_ns: Option<i64>,
+    /// When the frame reached AUV's `FrameArrived` handler, on the same clock. The difference to
+    /// `source_time_ns` is the delivery latency; it can be negative when the target vblank is
+    /// still ahead.
+    arrival_time_ns: i64,
   },
   /// No frame has arrived since the previous read: the window looks as it did then. Nothing was
   /// copied.
@@ -1008,6 +1015,10 @@ mod native {
 #[cfg(target_os = "windows")]
 #[path = "wgc_stream.rs"]
 mod stream;
+
+// The stream's frame clock and texture recycling rule, unit tested on every OS.
+#[path = "wgc_stream_policy.rs"]
+mod stream_policy;
 
 #[cfg(target_os = "windows")]
 pub use stream::FrameStream;

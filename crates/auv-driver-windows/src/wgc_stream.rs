@@ -17,9 +17,14 @@
 //! A stream is bound to the window's capture region as it was when the stream opened. When that
 //! region changes size, the stream stops with [`StreamError::Resized`] and its owner opens a new
 //! one, because recreating the frame pool in place keeps the old origin (see `Shared::store`).
+//!
+//! Each frame is copied out of the WGC pool into a texture of the stream's own [`TexturePool`],
+//! so a read copies that texture to the CPU without holding up the next arriving frame, and the
+//! texture is reused once no reader holds it. Every stored frame carries its WGC
+//! `SystemRelativeTime` and its arrival time, both in host QueryPerformanceCounter nanoseconds.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use auv_driver_common::error::DriverResult;
@@ -34,10 +39,12 @@ use windows::Win32::Graphics::Direct3D11::{
   D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::core::{HRESULT, Interface};
 
 use super::native::{D3dContext, get_or_init_d3d_context, item_for_window};
+use super::stream_policy::{IdleTextures, qpc_to_ns, system_relative_time_ns};
 use super::{FrameUpdate, StreamError};
 use crate::error::{backend, invalid_input};
 
@@ -45,8 +52,173 @@ use crate::error::{backend, invalid_input};
 /// frame that arrives while the previous one is still being copied.
 const BUFFERS: i32 = 3;
 
-struct Shared {
+/// Idle textures a stream keeps for reuse. The newest-frame slot and one read in flight hold at
+/// most two textures at once, so a third idle one would never be taken.
+const POOL_IDLE: usize = 2;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Now on the host QueryPerformanceCounter, in nanoseconds: the clock WGC `SystemRelativeTime`
+/// is reported on (see [`system_relative_time_ns`]).
+fn qpc_now_ns() -> i64 {
+  static FREQUENCY: OnceLock<i64> = OnceLock::new();
+  let frequency = *FREQUENCY.get_or_init(|| {
+    let mut frequency = 0i64;
+    // SAFETY: a valid out pointer. The call cannot fail on Windows XP and later; a failure leaves
+    // 0, which `qpc_to_ns` maps to 0.
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    frequency
+  });
+  let mut counter = 0i64;
+  // SAFETY: a valid out pointer; the call cannot fail on Windows XP and later.
+  let _ = unsafe { QueryPerformanceCounter(&mut counter) };
+  qpc_to_ns(counter, frequency)
+}
+
+/// Textures a stream copies frames into, recycled when the last reference to a frame drops. WGC
+/// reuses its own frame-pool buffers as soon as the callback releases a frame, so a frame read
+/// after the callback must be copied out of them.
+struct TexturePool {
   d3d: Arc<D3dContext>,
+  /// One lock for the size and the idle list, so an old-size return cannot race a resize.
+  idle: Mutex<IdleTextures<ID3D11Texture2D>>,
+  /// Staging texture for CPU reads, and the size it was made for. Held while mapped.
+  staging: Mutex<Option<((u32, u32), ID3D11Texture2D)>>,
+}
+
+// SAFETY: the D3D11 device and the textures made from it are free-threaded. The immediate context
+// is not, and every use of it goes through `D3dContext::context`'s mutex. The rest is mutexes.
+unsafe impl Send for TexturePool {}
+unsafe impl Sync for TexturePool {}
+
+/// One frame copied out of the WGC pool. Returns its texture to the pool when dropped.
+struct PooledTexture {
+  texture: Option<ID3D11Texture2D>,
+  size: (u32, u32),
+  pool: Weak<TexturePool>,
+}
+
+// SAFETY: as for `TexturePool`; the texture is only read through the context mutex.
+unsafe impl Send for PooledTexture {}
+unsafe impl Sync for PooledTexture {}
+
+impl Drop for PooledTexture {
+  fn drop(&mut self) {
+    if let (Some(texture), Some(pool)) = (self.texture.take(), self.pool.upgrade()) {
+      lock(&pool.idle).give_back(self.size, texture);
+    }
+  }
+}
+
+impl PooledTexture {
+  fn texture(&self) -> &ID3D11Texture2D {
+    self.texture.as_ref().expect("a pooled texture holds its texture until dropped")
+  }
+}
+
+impl TexturePool {
+  fn new(d3d: Arc<D3dContext>) -> Arc<Self> {
+    Arc::new(Self {
+      d3d,
+      idle: Mutex::new(IdleTextures::new(POOL_IDLE)),
+      staging: Mutex::new(None),
+    })
+  }
+
+  fn texture(&self, width: u32, height: u32, usage: D3D11_USAGE, cpu_access: u32) -> Result<ID3D11Texture2D, String> {
+    let description = D3D11_TEXTURE2D_DESC {
+      Width: width,
+      Height: height,
+      MipLevels: 1,
+      ArraySize: 1,
+      Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+      SampleDesc: DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+      },
+      Usage: usage,
+      // TODO(windows-stream-encoder): a stream encoder's video processor needs render-target and
+      // shader-resource bind flags on default-usage frames; add them with that encoder.
+      BindFlags: 0,
+      CPUAccessFlags: cpu_access,
+      MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: a valid description and a writable out parameter; the device is free-threaded.
+    unsafe { self.d3d.device.CreateTexture2D(&description, None, Some(&mut texture)) }
+      .map_err(|error| format!("CreateTexture2D failed: {error}"))?;
+    texture.ok_or_else(|| "CreateTexture2D returned no texture".to_string())
+  }
+
+  /// Copies `source` into a texture of this pool.
+  fn copy(self: &Arc<Self>, source: &ID3D11Texture2D, size: (u32, u32)) -> Result<PooledTexture, String> {
+    let reused = lock(&self.idle).take(size);
+    let texture = match reused {
+      Some(texture) => texture,
+      None => self.texture(size.0, size.1, D3D11_USAGE_DEFAULT, 0)?,
+    };
+    let context = lock(&self.d3d.context);
+    // SAFETY: both textures are live, the same size and format; the context mutex is held.
+    unsafe { context.CopyResource(&texture, source) };
+    drop(context);
+    Ok(PooledTexture {
+      texture: Some(texture),
+      size,
+      pool: Arc::downgrade(self),
+    })
+  }
+
+  /// Reads `frame` back to CPU RGBA.
+  fn read_rgba(&self, frame: &PooledTexture) -> Result<RgbaImage, String> {
+    let (width, height) = frame.size;
+    let mut staging = lock(&self.staging);
+    if staging.as_ref().is_none_or(|(size, _)| *size != frame.size) {
+      *staging = Some((frame.size, self.texture(width, height, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)?));
+    }
+    let (_, staging) = staging.as_ref().expect("staging texture was just ensured");
+    let context = lock(&self.d3d.context);
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: both textures are live and the same size; the context mutex is held, so no other
+    // thread uses the immediate context while the staging texture is mapped, and the staging
+    // mutex keeps other readers off this staging texture.
+    unsafe {
+      context.CopyResource(staging, frame.texture());
+      let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+      context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|error| format!("Map failed: {error}"))?;
+      if mapped.pData.is_null() {
+        context.Unmap(staging, 0);
+        return Err("a mapped staging texture had no data".into());
+      }
+      let pitch = mapped.RowPitch as usize;
+      let row_bytes = width as usize * 4;
+      for (row, target) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+        let source = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), row_bytes);
+        for (pixel, out) in source.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0) {
+          // BGRA to RGBA: swap the first and third bytes.
+          let value = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+          let swapped = (value & 0xFF00_FF00) | ((value << 16) & 0x00FF_0000) | ((value >> 16) & 0x0000_00FF);
+          out.copy_from_slice(&swapped.to_le_bytes());
+        }
+      }
+      context.Unmap(staging, 0);
+    }
+    drop(context);
+    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| "the frame did not fit its image buffer".to_string())
+  }
+}
+
+/// The newest stored frame and its times.
+#[derive(Clone)]
+struct StoredFrame {
+  texture: Arc<PooledTexture>,
+  source_time_ns: Option<i64>,
+  arrival_time_ns: i64,
+}
+
+struct Shared {
+  pool: Arc<TexturePool>,
   /// Frames stored so far; each replaced the newest. Bumped under `inner`.
   frames: AtomicU64,
   closed: AtomicBool,
@@ -60,9 +232,7 @@ struct Shared {
 struct Inner {
   /// Content size the pool is currently sized for.
   size: SizeInt32,
-  newest: Option<ID3D11Texture2D>,
-  newest_size: (u32, u32),
-  staging: Option<ID3D11Texture2D>,
+  newest: Option<StoredFrame>,
   /// Frame number the previous read returned.
   delivered: u64,
 }
@@ -84,10 +254,6 @@ pub struct FrameStream {
 unsafe impl Send for FrameStream {}
 unsafe impl Sync for FrameStream {}
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-  mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 impl Shared {
   fn fail(&self, message: String) {
     let mut failure = lock(&self.failure);
@@ -100,6 +266,8 @@ impl Shared {
 
   /// Runs on a capture thread-pool thread each time the compositor delivers a frame.
   fn on_frame_arrived(&self, pool: &Direct3D11CaptureFramePool) {
+    // Taken before draining, so the arrival time does not include this handler's own work.
+    let arrival_time_ns = qpc_now_ns();
     // Take everything queued and keep the newest: an older frame is already out of date, and
     // dropping it returns its buffer to the pool.
     let mut newest: Option<Direct3D11CaptureFrame> = None;
@@ -115,37 +283,16 @@ impl Shared {
       }
     }
     if let Some(frame) = newest
-      && let Err(message) = self.store(&frame)
+      && let Err(message) = self.store(&frame, arrival_time_ns)
     {
       self.fail(message);
     }
   }
 
-  fn texture(&self, width: u32, height: u32, usage: D3D11_USAGE, cpu_access: u32) -> Result<ID3D11Texture2D, String> {
-    let description = D3D11_TEXTURE2D_DESC {
-      Width: width,
-      Height: height,
-      MipLevels: 1,
-      ArraySize: 1,
-      Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-      SampleDesc: DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
-      },
-      Usage: usage,
-      BindFlags: 0,
-      CPUAccessFlags: cpu_access,
-      MiscFlags: 0,
-    };
-    let mut texture = None;
-    // SAFETY: a valid description and a writable out parameter; the device is free-threaded.
-    unsafe { self.d3d.device.CreateTexture2D(&description, None, Some(&mut texture)) }
-      .map_err(|error| format!("CreateTexture2D failed: {error}"))?;
-    texture.ok_or_else(|| "CreateTexture2D returned no texture".to_string())
-  }
-
-  fn store(&self, frame: &Direct3D11CaptureFrame) -> Result<(), String> {
+  fn store(&self, frame: &Direct3D11CaptureFrame, arrival_time_ns: i64) -> Result<(), String> {
     let content = frame.ContentSize().map_err(|error| format!("ContentSize failed: {error}"))?;
+    // A missing time does not fail the stream: the pixels are still the newest frame.
+    let source_time_ns = frame.SystemRelativeTime().ok().map(|time| system_relative_time_ns(time.Duration));
     let surface = frame.Surface().map_err(|error| format!("frame Surface failed: {error}"))?;
     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|error| format!("surface is not a DXGI interface: {error}"))?;
     // SAFETY: the surface wraps a D3D11 texture, which is what this interface yields.
@@ -174,17 +321,14 @@ impl Shared {
       return Ok(());
     }
     let mut inner = inner;
-    let size = (description.Width, description.Height);
-    if inner.newest.is_none() || inner.newest_size != size {
-      inner.newest = Some(self.texture(size.0, size.1, D3D11_USAGE_DEFAULT, 0)?);
-      inner.newest_size = size;
-      inner.staging = None;
-    }
-    let newest = inner.newest.as_ref().expect("newest texture was just ensured");
-    let context = lock(&self.d3d.context);
-    // SAFETY: both textures are live, the same size and format; the context mutex is held.
-    unsafe { context.CopyResource(newest, &source) };
-    drop(context);
+    let texture = self.pool.copy(&source, (description.Width, description.Height))?;
+    // Replacing the previous newest frame returns its texture to the pool unless a read still
+    // holds it.
+    inner.newest = Some(StoredFrame {
+      texture: Arc::new(texture),
+      source_time_ns,
+      arrival_time_ns,
+    });
     self.frames.fetch_add(1, Ordering::Release);
     drop(inner);
     self.first_frame.notify_all();
@@ -211,7 +355,7 @@ impl FrameStream {
       Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, BUFFERS, size)
         .map_err(|error| backend(format!("failed to create the frame pool: {error}")))?;
     let shared = Arc::new(Shared {
-      d3d,
+      pool: TexturePool::new(d3d),
       frames: AtomicU64::new(0),
       closed: AtomicBool::new(false),
       resized: AtomicBool::new(false),
@@ -219,8 +363,6 @@ impl FrameStream {
       inner: Mutex::new(Inner {
         size,
         newest: None,
-        newest_size: (0, 0),
-        staging: None,
         delivered: 0,
       }),
       first_frame: Condvar::new(),
@@ -250,6 +392,9 @@ impl FrameStream {
       frame_pool.CreateCaptureSession(item).map_err(|error| backend(format!("failed to create the capture session: {error}")))?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
+    // TODO(windows-resident-stream): `MinUpdateInterval` stays at the OS default (about 60 fps).
+    // Lifting or capping it needs a frame-rate limit from the stream's caller; the resident WGC
+    // window stream slice owns that setting.
     session.StartCapture().map_err(|error| backend(format!("failed to start the capture session: {error}")))?;
     Ok(Self {
       shared,
@@ -301,46 +446,19 @@ impl FrameStream {
       });
     }
 
-    let (width, height) = inner.newest_size;
-    if inner.staging.is_none() {
-      let staging = self.shared.texture(width, height, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32).map_err(StreamError::Failed)?;
-      inner.staging = Some(staging);
-    }
     let newest = inner.newest.clone().ok_or(StreamError::NoFrame)?;
-    let staging = inner.staging.clone().expect("staging texture was just ensured");
-    let context = lock(&self.shared.d3d.context);
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    // SAFETY: both textures are live and the same size; the context mutex is held, so no other
-    // thread uses the immediate context while the staging texture is mapped.
-    unsafe {
-      context.CopyResource(&staging, &newest);
-      let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-      context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|error| StreamError::Failed(format!("Map failed: {error}")))?;
-      if mapped.pData.is_null() {
-        context.Unmap(&staging, 0);
-        return Err(StreamError::Failed("a mapped staging texture had no data".into()));
-      }
-      let pitch = mapped.RowPitch as usize;
-      let row_bytes = width as usize * 4;
-      for (row, target) in rgba.chunks_exact_mut(row_bytes).enumerate() {
-        let source = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), row_bytes);
-        for (pixel, out) in source.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0) {
-          // BGRA to RGBA: swap the first and third bytes.
-          let value = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-          let swapped = (value & 0xFF00_FF00) | ((value << 16) & 0x00FF_0000) | ((value >> 16) & 0x0000_00FF);
-          out.copy_from_slice(&swapped.to_le_bytes());
-        }
-      }
-      context.Unmap(&staging, 0);
-    }
-    drop(context);
-    inner.delivered = number;
+    // The read holds its own reference to the frame, so arriving frames are stored meanwhile.
     drop(inner);
-    let image =
-      RgbaImage::from_raw(width, height, rgba).ok_or_else(|| StreamError::Failed("the frame did not fit its image buffer".into()))?;
+    let image = self.shared.pool.read_rgba(&newest.texture).map_err(StreamError::Failed)?;
+    // Only a successful read counts as delivered, so a failed one is retried by the next read.
+    let mut inner = lock(&self.shared.inner);
+    inner.delivered = inner.delivered.max(number);
+    drop(inner);
     Ok(FrameUpdate::Fresh {
       image,
       frame_number: number,
+      source_time_ns: newest.source_time_ns,
+      arrival_time_ns: newest.arrival_time_ns,
     })
   }
 }

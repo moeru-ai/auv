@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{
   CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GCLP_HBRBACKGROUND, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
   SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowPos, ShowWindow, UnregisterClassW,
@@ -193,6 +194,7 @@ fn wait_for_painted_color(control: &FrameStream, expected: [u8; 3]) -> u64 {
       Ok(FrameUpdate::Fresh {
         image,
         frame_number,
+        ..
       }) => {
         last = Some(center_rgb(&image));
         if last == Some(expected) {
@@ -248,6 +250,62 @@ fn one_shot_wgc_reads_latest_completed_paint_after_idle() {
   assert_eq!(center_rgb(&captured.image), [255, 255, 0], "one-shot WGC returned an older queued paint");
   let unchanged = session.window().capture_wgc(&window).expect("unchanged capture failed");
   assert_eq!(center_rgb(&unchanged.image), [255, 255, 0]);
+}
+
+/// Now on the QueryPerformanceCounter in nanoseconds, computed independently of the driver.
+fn qpc_now_ns() -> i64 {
+  let (mut counter, mut frequency) = (0i64, 0i64);
+  // SAFETY: valid out pointers; neither call can fail on Windows XP and later.
+  unsafe {
+    QueryPerformanceFrequency(&mut frequency).expect("QueryPerformanceFrequency failed");
+    QueryPerformanceCounter(&mut counter).expect("QueryPerformanceCounter failed");
+  }
+  (i128::from(counter) * 1_000_000_000 / i128::from(frequency)) as i64
+}
+
+/// Reads frames until one is fresh and returns its times.
+fn next_fresh_times(stream: &FrameStream) -> (Option<i64>, i64) {
+  let deadline = Instant::now() + Duration::from_secs(3);
+  loop {
+    pump_messages(Duration::from_millis(10));
+    match stream.read(Duration::from_millis(100)) {
+      Ok(FrameUpdate::Fresh {
+        source_time_ns,
+        arrival_time_ns,
+        ..
+      }) => return (source_time_ns, arrival_time_ns),
+      Ok(FrameUpdate::Unchanged { .. }) => {}
+      Err(error) => panic!("stream read failed: {error:?}"),
+    }
+    assert!(Instant::now() < deadline, "no fresh frame within 3 s");
+  }
+}
+
+// Frame times must land on the host QPC clock: `SystemRelativeTime` is 100 ns units of the QPC,
+// and a conversion that treated it as raw ticks or wall-clock time would put it seconds or years
+// away from the arrival stamp.
+#[test]
+fn frame_stream_stamps_frames_on_the_qpc_clock() {
+  let _lock = WGC_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+  let (mut fixture, _window) = create_test_window("AUV WGC Frame Time Test", w!("AuvWgcFrameTimeTest"), 240, 220, 400, 300, 0x00FF_0000);
+  let before = qpc_now_ns();
+  let stream = FrameStream::open(fixture.hwnd).expect("failed to open the frame stream");
+  let (first_source, first_arrival) = next_fresh_times(&stream);
+  fixture.repaint(0x0000_00FF);
+  let (second_source, second_arrival) = next_fresh_times(&stream);
+  let after = qpc_now_ns();
+  println!("frame times: first source {first_source:?} arrival {first_arrival}; second source {second_source:?} arrival {second_arrival}");
+
+  assert!(before <= first_arrival && first_arrival < second_arrival && second_arrival <= after, "arrival stamps are off the QPC clock");
+  for (source, arrival) in [
+    (first_source, first_arrival),
+    (second_source, second_arrival),
+  ] {
+    let source = source.expect("WGC reported no SystemRelativeTime");
+    // A frame targets a vblank at most a few frames from its arrival.
+    assert!((arrival - source).abs() < 1_000_000_000, "source time {source} is not near arrival {arrival}");
+  }
+  assert!(second_source > first_source, "a repainted frame must target a later vblank");
 }
 
 // CONTRACT AND TIMING BOUNDARY:
