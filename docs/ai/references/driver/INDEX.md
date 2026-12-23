@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **90**
+Count: **91**
+
+- [`2026-12-24-linux-pipewire-stream-switches.md`](2026-12-24-linux-pipewire-stream-switches.md): The three environment switches of the Linux PipeWire display stream: `AUV_PIPEWIRE_DMABUF=0` (SHM only), `AUV_EGL_RENDER_NODE` (GPU choice) and `AUV_PIPEWIRE_LOG=1` (negotiation log).
 
 - [`2026-12-24-windows-capture-stream.md`](2026-12-24-windows-capture-stream.md): Resident WGC window streams behind `CaptureStreamCapability`: one stream thread per stream, latest-frame-wins slot, `max_fps` pacing, in-place `Recreate` only for resident streams, session settings, the Media Foundation H.264 stream encoder with its 1080p/4K encode evidence, and the live checks still to run.
 
