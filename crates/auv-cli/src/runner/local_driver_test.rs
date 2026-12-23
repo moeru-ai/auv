@@ -1842,6 +1842,37 @@ fn stored_capture_carries_a_thumbhash_preview_of_the_whole_image() {
 }
 
 #[test]
+fn capture_image_jpeg_matches_rgb_encoding_for_odd_dimensions_and_varying_alpha() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+  use image::ImageEncoder as _;
+
+  let mut capture = gradient_capture(31, 13);
+  for (index, byte) in capture.image.as_mut().iter_mut().enumerate() {
+    *byte = (index * 37) as u8;
+  }
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let jpeg = capture_image_to_proto(&capture, full, None, ImageEncoding::Jpeg).unwrap().image.unwrap();
+
+  // The old RGB conversion discarded alpha without compositing against a background.
+  let rgb = image::DynamicImage::ImageRgba8(capture.image).to_rgb8();
+  let mut expected = Vec::new();
+  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, CAPTURE_JPEG_QUALITY)
+    .write_image(rgb.as_raw(), 31, 13, image::ExtendedColorType::Rgb8)
+    .unwrap();
+  assert_eq!(jpeg.data, expected);
+}
+
+#[test]
+fn capture_image_full_rgba_excludes_unused_backing_bytes() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+  let mut capture = gradient_capture(1, 1);
+  capture.image = image::RgbaImage::from_raw(1, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let rgba = capture_image_to_proto(&capture, full, None, ImageEncoding::Rgba).unwrap().image.unwrap();
+  assert_eq!(rgba.data, [1, 2, 3, 4]);
+}
+
+#[test]
 fn capture_image_webp_is_lossless() {
   use auv_api_proto::auv::api::image::v1 as image_proto;
   let capture = gradient_capture(10, 4);
