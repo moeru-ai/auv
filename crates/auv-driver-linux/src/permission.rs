@@ -16,6 +16,8 @@ pub struct LinuxPortalProbe {
   pub screencast: PortalInterfaceProbe,
   pub remote_desktop: PortalInterfaceProbe,
   pub screenshot: PortalInterfaceProbe,
+  #[serde(default)]
+  pub wayland_virtual_input: PortalInterfaceProbe,
 }
 
 impl LinuxPortalProbe {
@@ -28,7 +30,9 @@ impl LinuxPortalProbe {
       },
       screen_capture_kit: PermissionStatus::Unknown,
       accessibility: PermissionStatus::Unknown,
-      automation_to_system_events: if self.remote_desktop.available == PermissionStatus::Missing {
+      automation_to_system_events: if self.remote_desktop.available == PermissionStatus::Missing
+        && self.wayland_virtual_input.available != PermissionStatus::Granted
+      {
         PermissionStatus::Missing
       } else {
         PermissionStatus::Unknown
@@ -49,9 +53,24 @@ pub fn probe_portals() -> LinuxPortalProbe {
 
   #[cfg(target_os = "linux")]
   let (portal_bus, screencast, remote_desktop, screenshot) = probe_portal_bus();
+  #[cfg(target_os = "linux")]
+  let wayland_virtual_input = if wayland_session == PermissionStatus::Granted {
+    probe_wayland_virtual_input()
+  } else {
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: Some("not running in a Wayland session".to_string()),
+    }
+  };
   #[cfg(not(target_os = "linux"))]
-  let (portal_bus, screencast, remote_desktop, screenshot) = (
+  let (portal_bus, screencast, remote_desktop, screenshot, wayland_virtual_input) = (
     PermissionStatus::Missing,
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: Some("not running on Linux".to_string()),
+    },
     PortalInterfaceProbe {
       available: PermissionStatus::Missing,
       version: None,
@@ -77,6 +96,26 @@ pub fn probe_portals() -> LinuxPortalProbe {
     screencast,
     remote_desktop,
     screenshot,
+    wayland_virtual_input,
+  }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_remote_desktop(version: u32, available_device_types: u32) -> PortalInterfaceProbe {
+  // 静态 portal 定义会让前端无条件暴露 version=2，但 niri 等未实现 Mutter
+  // RemoteDesktop 的合成器返回 AvailableDeviceTypes=0，需同时检查键鼠位掩码。
+  if available_device_types & 3 != 3 {
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: Some(version),
+      details: Some("RemoteDesktop portal does not provide keyboard and pointer devices".into()),
+    }
+  } else {
+    PortalInterfaceProbe {
+      available: PermissionStatus::Granted,
+      version: Some(version),
+      details: Some("interface available; user authorization has not been tested".into()),
+    }
   }
 }
 
@@ -93,10 +132,33 @@ fn probe_portal_bus() -> (PermissionStatus, PortalInterfaceProbe, PortalInterfac
         let proxy = Screencast::with_connection(connection.clone()).await?;
         Ok(proxy.get_property::<u32>("version").await?)
       });
-      let remote_desktop = probe_interface(async {
-        let proxy = RemoteDesktop::with_connection(connection.clone()).await?;
-        Ok(proxy.get_property::<u32>("version").await?)
-      });
+      let remote_desktop = match crate::native::portal::run("probe RemoteDesktop interface", async {
+        Ok(
+          (async {
+            let proxy = RemoteDesktop::with_connection(connection.clone()).await?;
+            let version = proxy.get_property::<u32>("version").await?;
+            let devices = proxy.get_property::<u32>("AvailableDeviceTypes").await?;
+            ashpd::Result::Ok((version, devices))
+          })
+          .await,
+        )
+      }) {
+        Ok(Ok((version, devices))) => classify_remote_desktop(version, devices),
+        Ok(Err(error)) => PortalInterfaceProbe {
+          available: if matches!(error, ashpd::Error::PortalNotFound(_)) {
+            PermissionStatus::Missing
+          } else {
+            PermissionStatus::Unknown
+          },
+          version: None,
+          details: Some(error.to_string()),
+        },
+        Err(error) => PortalInterfaceProbe {
+          available: PermissionStatus::Unknown,
+          version: None,
+          details: Some(error.to_string()),
+        },
+      };
       let screenshot = probe_interface(async {
         let proxy = ScreenshotProxy::with_connection(connection).await?;
         Ok(proxy.get_property::<u32>("version").await?)
@@ -110,6 +172,81 @@ fn probe_portal_bus() -> (PermissionStatus, PortalInterfaceProbe, PortalInterfac
         details: Some(error.to_string()),
       };
       (PermissionStatus::Unknown, missing.clone(), missing.clone(), missing)
+    }
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland_virtual_input() -> PortalInterfaceProbe {
+  use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::wl_registry,
+  };
+
+  struct State;
+  impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+      _: &mut Self,
+      _: &wl_registry::WlRegistry,
+      _: wl_registry::Event,
+      _: &GlobalListContents,
+      _: &Connection,
+      _: &QueueHandle<Self>,
+    ) {
+    }
+  }
+
+  let connection = match Connection::connect_to_env() {
+    Ok(connection) => connection,
+    Err(error) => {
+      return PortalInterfaceProbe {
+        available: PermissionStatus::Missing,
+        version: None,
+        details: Some(format!("failed to connect to Wayland compositor: {error}")),
+      };
+    }
+  };
+  let (globals, _queue) = match registry_queue_init::<State>(&connection) {
+    Ok(result) => result,
+    Err(error) => {
+      return PortalInterfaceProbe {
+        available: PermissionStatus::Missing,
+        version: None,
+        details: Some(format!("failed to initialize Wayland registry: {error}")),
+      };
+    }
+  };
+  let list = globals.contents().clone_list();
+  let has_seat = list.iter().any(|global| global.interface == "wl_seat");
+  let pointer_version =
+    list.iter().filter(|global| global.interface == "zwlr_virtual_pointer_manager_v1").map(|global| global.version).max();
+  let has_keyboard = list.iter().any(|global| global.interface == "zwp_virtual_keyboard_manager_v1");
+
+  if has_seat
+    && let Some(version) = pointer_version
+    && has_keyboard
+  {
+    PortalInterfaceProbe {
+      available: PermissionStatus::Granted,
+      version: Some(version),
+      details: Some("zwlr_virtual_pointer_manager_v1 and zwp_virtual_keyboard_manager_v1 available".into()),
+    }
+  } else {
+    let mut missing = Vec::new();
+    if !has_seat {
+      missing.push("wl_seat");
+    }
+    if pointer_version.is_none() {
+      missing.push("zwlr_virtual_pointer_manager_v1");
+    }
+    if !has_keyboard {
+      missing.push("zwp_virtual_keyboard_manager_v1");
+    }
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: Some(format!("missing Wayland globals: {}", missing.join(", "))),
     }
   }
 }
