@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { createAuv, discoverRunner } from '../apis'
+import { CaptureSource, createAuv, discoverRunner, StreamFallbackCause, StreamState } from '../apis'
 import { ScrollUntilStopReason } from '../gen/auv/api/driver/v1/input_pb'
 import { WindowService } from '../gen/auv/api/driver/v1/window_service_pb'
 import { connectTransport } from '../transport/connection'
 import { AuvRpcError } from '../transport/errors'
 import { serveMockDaemon } from './daemon'
+import { CaptureStreamService, DisplayService } from './index'
 import { createMockTransport } from './transport'
 
 const window = { applicationId: 'dev.auv.mock.music', frame: { height: 580, width: 480, x: 920, y: 120 }, ref: { windowId: 'w-music' }, title: 'Music' }
@@ -32,6 +33,37 @@ describe('mock Runner transport', () => {
     expect(listed?.id).toBe('w-music')
     const resolved = await runner.windows.resolve({ application: { case: 'applicationId', value: 'dev.auv.mock.music' } })
     expect(resolved.window.title).toBe('Music')
+    await connection.close()
+  })
+
+  it('serves a display stream lease and reports a one-shot fallback with public enums', async () => {
+    const { auv, connection } = await mockRunner(({ service }) => {
+      service(CaptureStreamService, {
+        closeCaptureStream: () => ({}),
+        openCaptureStream: request => ({
+          lease: { leaseId: 'lease-1' },
+          status: { state: StreamState.OPENING, stream: { streamId: 'display-1' } },
+          stream: { streamId: request.target?.target.case === 'display' ? 'display-1' : 'other' },
+        }),
+      })
+      service(DisplayService, {
+        captureDisplay: () => ({
+          capture: {
+            ref: { captureId: 'capture-1' },
+            source: CaptureSource.ONE_SHOT,
+            streamFallback: { cause: StreamFallbackCause.NO_FRAME, detail: 'no frame yet' },
+          },
+        }),
+      })
+    })
+    const runner = auv.runner({ runnerClass: 'auv.core.local' })
+
+    const opened = await runner.captureStreams.open({ target: { target: { case: 'display', value: {} } } })
+    const { capture } = await runner.displays.capture()
+    await runner.captureStreams.close({ lease: opened.lease })
+
+    expect(opened).toMatchObject({ lease: { leaseId: 'lease-1' }, status: { state: StreamState.OPENING }, stream: { streamId: 'display-1' } })
+    expect(capture).toMatchObject({ source: CaptureSource.ONE_SHOT, streamFallback: { cause: StreamFallbackCause.NO_FRAME } })
     await connection.close()
   })
 

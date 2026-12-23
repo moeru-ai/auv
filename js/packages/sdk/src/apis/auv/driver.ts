@@ -164,7 +164,7 @@ export interface RunnerClient {
     subscribeVideo: (request: Init<typeof CaptureStreamService.method.subscribeVideo.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeVideoResponse>>
   }
   readonly displays: {
-    capture: (selector?: Init<typeof DisplaySelectorSchema>, options?: CaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplay.output>>
+    capture: (selector?: Init<typeof DisplaySelectorSchema>, options?: StreamCaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplay.output>>
     captureRegion: (region: Init<typeof ScreenRectSchema>, selector?: Init<typeof DisplaySelectorSchema>, options?: CaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplayRegion.output>>
     findText: (selector: Init<typeof DisplaySelectorSchema> | undefined, query: string, options?: FindDisplayTextOptions) => Promise<Shape<typeof DisplayService.method.findDisplayText.output>>
     list: (options?: OperationOptions) => Promise<readonly Display[]>
@@ -292,8 +292,24 @@ export interface ScrollWithStep {
   velocityY?: number
 }
 
+/**
+ * EXPERIMENTAL (*provisional* name): options of a window or display capture,
+ * which answers from an open capture stream of its target and resolution
+ * (see `captureStreams.open`). `maxStreamFrameAge` (milliseconds or a
+ * Duration) is the oldest stream frame the capture accepts; absence lets the
+ * Runner use two frame intervals of the stream, at most 100 ms. An older
+ * frame makes the capture one-shot, and `CapturedFrame.streamFallback` says
+ * why. It is not a fence for "the frame after this input".
+ *
+ * Region captures are always one-shot, so `displays.captureRegion` keeps
+ * `CaptureOptions`.
+ */
+export interface StreamCaptureOptions extends CaptureOptions {
+  maxStreamFrameAge?: Init<typeof DurationSchema>
+}
+
 export interface WindowClient {
-  capture: (options?: CaptureOptions) => Promise<Shape<typeof WindowService.method.captureWindow.output>>
+  capture: (options?: StreamCaptureOptions) => Promise<Shape<typeof WindowService.method.captureWindow.output>>
   /** Clicks in this window; see `PointTarget` for what `target` accepts. */
   click: (target: PointTarget, clickOptions?: Init<typeof ClickOptionsSchema>, options?: OperationOptions) => Promise<Shape<typeof InputService.method.clickPoint.output>>
   findText: (query: string, options?: FindWindowTextOptions) => Promise<Shape<typeof WindowService.method.findWindowText.output>>
@@ -558,7 +574,7 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       return mutationResult(await unary(WindowService.method.setWindowFrame, { ...frame, window: { windowId: id } }, options), 'SetWindowFrame')
     }
     return {
-      capture: ({ resolution, ...options } = {}) => unary(WindowService.method.captureWindow, { resolution, window: { windowId: id } }, options),
+      capture: ({ maxStreamFrameAge, resolution, ...options } = {}) => unary(WindowService.method.captureWindow, { maxStreamFrameAge, resolution, window: { windowId: id } }, options),
       click: (target, clickOptions, options) => unary(InputService.method.clickPoint, {
         options: clickOptions,
         position: positionOf(target, local),
@@ -697,7 +713,7 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       subscribeVideo: (request, options) => serverStream(CaptureStreamService.method.subscribeVideo, request, options),
     },
     displays: {
-      capture: (selector, { resolution, ...options } = {}) => unary(DisplayService.method.captureDisplay, { resolution, selector }, options),
+      capture: (selector, { maxStreamFrameAge, resolution, ...options } = {}) => unary(DisplayService.method.captureDisplay, { maxStreamFrameAge, resolution, selector }, options),
       captureRegion: (region, selector, { resolution, ...options } = {}) => unary(DisplayService.method.captureDisplayRegion, { region, resolution, selector }, options),
       findText: (selector, query, options = {}) => {
         const { signal, ...request } = options
