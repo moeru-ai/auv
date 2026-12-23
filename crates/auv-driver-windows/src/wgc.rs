@@ -259,6 +259,16 @@ mod native {
     Ok(arc)
   }
 
+  /// A device of its own, made exactly as the process device is, for encoder tests.
+  ///
+  /// It skips the input-desktop attach of [`get_or_init_d3d_context`]: a D3D11 device and Media
+  /// Foundation need no desktop, so the encoder tests also run from an SSH session (session 0).
+  #[cfg(test)]
+  pub(crate) fn create_test_d3d_context() -> DriverResult<Arc<D3dContext>> {
+    keep_mta_alive()?;
+    create_d3d_context().map(Arc::new)
+  }
+
   fn create_d3d_context() -> DriverResult<D3dContext> {
     unsafe {
       let mut d3d11_device: Option<ID3D11Device> = None;
@@ -267,9 +277,8 @@ mod native {
 
       // Video support lets a Media Foundation hardware encoder convert frames with the D3D11
       // video processor on this same device, so stream frames need no cross-device copy. A driver
-      // without it still captures, so retry without the flag.
-      // TODO(windows-stream-encoder): no encoder consumes the video device yet; the Media
-      // Foundation H.264 stream encoder slice is the consumer.
+      // without it still captures, so retry without the flag; the stream encoder then refuses to
+      // open (`video_encoder.rs`).
       let mut create = |flags| {
         D3D11CreateDevice(
           None,
@@ -1031,6 +1040,14 @@ pub(crate) use stream_policy::Wake;
 // Device-loss recovery for resident streams (`crate::capture_stream`).
 #[cfg(target_os = "windows")]
 pub(crate) use native::is_device_lost_error_msg;
+
+// Media Foundation H.264 encoding of resident stream frames, on the device the streams copy
+// frames into. Its frame timeline and in-flight bookkeeping are unit tested on every OS.
+#[path = "video_encoder.rs"]
+mod video_encoder;
+
+#[cfg(target_os = "windows")]
+pub(crate) use video_encoder::open as open_video_encoder;
 
 /// Captures a target window using Windows.Graphics.Capture.
 ///

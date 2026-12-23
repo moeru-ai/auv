@@ -51,6 +51,50 @@ for the update interval and secondary windows.
   content). It also drops frames whose surface still has the pre-`Recreate` size.
   Both follow the ScreenCapture.NET guards.
 
+## Stream encoder (Media Foundation H.264)
+
+Status: implemented and verified on synthetic stream frames. Evidence level:
+live encode on luoling-windows-11 (RTX 2060, `NVIDIA H.264 Encoder MFT`) from
+an SSH session, with the output checked by `ffprobe`/`ffmpeg`. No WGC-captured
+frame has been encoded yet (no interactive session); the test frames go
+through the same stream texture pool, bind flags and `frame_texture` accessor.
+
+- `WindowsDriverSession` implements `VideoEncoderCapability::open_video_encoder`.
+  The encoder (`src/video_encoder.rs`, `pub(crate)`) opens on the process D3D11
+  device the streams capture into and only accepts frames from that device.
+- BGRA to NV12 runs on the D3D11 video processor (it also scales to the coded
+  size), BT.709 limited range, signalled in the VUI. The NV12 texture goes to
+  the MFT as a DXGI surface buffer through `IMFDXGIDeviceManager`. No CPU copy,
+  and no shared texture or keyed mutex, because everything runs on one device.
+- The MFT is the first hardware H.264 encoder on the device's adapter
+  (`MFTEnum2` + `MFT_ENUM_ADAPTER_LUID`). `EncoderInfo.hardware` comes from the
+  MFT's registered flags. No software fallback yet
+  (`TODO(mf-encoder-software-fallback)`).
+- Settings: `CODECAPI_AVLowLatencyMode`, no B-frames, GOP from
+  `VideoEncoderConfig::keyframe_interval_frames`, peak-constrained VBR with 2x
+  headroom. Key chunks carry SPS/PPS (`auv_video::h264::prepend_parameter_sets`
+  with `MF_MT_MPEG_SEQUENCE_HEADER`).
+- Lifecycle: `MFStartup` once per process (never shut down, NOTICE). One event
+  thread per encoder joins the MTA itself. `finish` drains, shuts the MFT and its
+  activation object down, and joins the thread, except when it runs on the event
+  thread (a sink dropping the encoder), where it only shuts down.
+- At most 8 frames in flight, each holding one NV12 target. Output comes back in
+  submission order (no B-frames), so an output releases its frame and every
+  earlier frame the encoder dropped (reported through `EncodedSink::failed`).
+
+Measured with `cargo test -p auv-driver-windows --lib video_encoder -- --ignored --test-threads=1 --nocapture`
+(debug build, 60 fps synthetic source, 2026-12-24):
+
+| Coded size | Frames | Frame-to-chunk p50 / p95 / max | `encode()` p50 / p95 | ffprobe |
+| --- | --- | --- | --- | --- |
+| 1920x1080 | 180 | 3.17 / 7.19 / 7.26 ms | 0.33 / 0.44 ms | High, level 4.2, `has_b_frames=0`, tv range, bt709, 180 frames, IDR at 0, 45 (forced), 165 |
+| 3840x2160 | 120 | 9.82 / 10.08 / 14.55 ms | 0.33 / 0.41 ms | High, level 5.2, `has_b_frames=0`, 120 frames |
+
+Frame-to-chunk is `EncodedChunk.encoded_time_ns - FrameTime.arrival_time_ns`,
+with the arrival stamped just before `encode`. A decoded 1080p frame keeps the
+synthetic colors (red `255,0,0`, blue `1,0,255`, white `255,255,255`), so the
+NV12 matrix and range round-trip.
+
 ## Live checks still to run (interactive session 1)
 
 ```text

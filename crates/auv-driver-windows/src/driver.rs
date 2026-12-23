@@ -58,9 +58,18 @@ impl CaptureStreamCapability for WindowsDriverSession {
   }
 }
 
-// TODO(capture-stream-platforms): native encoders land with each platform's
-// stream slice.
-impl auv_driver_common::VideoEncoderCapability for WindowsDriverSession {}
+/// Windows encodes resident stream frames with a hardware Media Foundation H.264 encoder on the
+/// device the streams capture into, without a CPU copy.
+impl auv_driver_common::VideoEncoderCapability for WindowsDriverSession {
+  #[cfg(target_os = "windows")]
+  fn open_video_encoder(
+    &self,
+    config: auv_driver_common::VideoEncoderConfig,
+    sink: std::sync::Arc<dyn auv_driver_common::EncodedSink>,
+  ) -> DriverResult<Box<dyn auv_driver_common::VideoEncoder>> {
+    Ok(Box::new(crate::wgc::open_video_encoder(config, sink)?))
+  }
+}
 
 impl DriverSession for WindowsDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
