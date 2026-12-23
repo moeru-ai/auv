@@ -178,6 +178,8 @@ struct Entry {
 }
 
 struct Blob {
+  /// ThumbHash of the pixels; kept hot even when the pixels are packed.
+  thumbhash: Vec<u8>,
   pixels: Pixels,
   /// Entries referring to this blob.
   holders: usize,
@@ -218,6 +220,13 @@ fn recognition_bytes(recognition: &auv_driver::TextRecognition) -> usize {
   recognition.text.len() + recognition.regions.iter().map(|region| region.text.len() + 64).sum::<usize>()
 }
 
+/// A capture just added to the store: its new reference ID and the ThumbHash
+/// preview of the whole image (empty for an empty image).
+pub(super) struct StoredCapture {
+  pub(super) id: String,
+  pub(super) thumbhash: Vec<u8>,
+}
+
 impl CaptureStore {
   pub(super) fn new(options: CaptureStoreOptions) -> Self {
     Self {
@@ -226,16 +235,23 @@ impl CaptureStore {
     }
   }
 
-  /// Stores a capture and returns its reference ID. A capture identical to a
-  /// stored one shares its pixels. Memory is then given back until the store
-  /// fits its budget; a single capture larger than the whole budget is kept
-  /// until the next insert.
-  pub(super) fn insert(&self, capture: auv_driver::Capture) -> String {
+  /// Stores a capture and returns its new reference with its ThumbHash. A
+  /// capture identical to a stored one shares its pixels and preview. Memory
+  /// is then given back until the store fits its budget; a single capture
+  /// larger than the whole budget is kept until the next insert.
+  pub(super) fn insert(&self, capture: auv_driver::Capture) -> StoredCapture {
     self.insert_at(capture, Instant::now())
   }
 
-  fn insert_at(&self, capture: auv_driver::Capture, now: Instant) -> String {
+  fn insert_at(&self, capture: auv_driver::Capture, now: Instant) -> StoredCapture {
     let key = content_key(&capture);
+    // NOTICE: the lock is taken twice on purpose. Downsampling a desktop
+    // image takes milliseconds, so a miss computes the preview between the
+    // lookup and the insert instead of blocking other store users. If another
+    // insert of the same content lands in between, both previews are equal
+    // and the existing blob keeps its own.
+    let cached = self.inner.lock().expect("capture store lock").blobs.get(&key).map(|blob| blob.thumbhash.clone());
+    let thumbhash = cached.unwrap_or_else(|| capture_thumbhash(&capture.image));
     let mut inner = self.inner.lock().expect("capture store lock");
     inner.expire(now, self.options.idle);
     match inner.blobs.get_mut(&key) {
@@ -250,6 +266,7 @@ impl CaptureStore {
         inner.blobs.insert(
           key,
           Blob {
+            thumbhash: thumbhash.clone(),
             pixels,
             holders: 1,
             last_used: now,
@@ -271,7 +288,7 @@ impl CaptureStore {
       },
     );
     inner.fit(self.options.budget_bytes, Some(key));
-    id
+    StoredCapture { id, thumbhash }
   }
 
   /// Returns a stored capture and marks it used, or `None` once it was
@@ -368,6 +385,64 @@ impl CaptureStore {
   }
 }
 
+/// A ThumbHash of the whole image, or empty for an empty image. ThumbHash
+/// accepts at most 100x100 pixels; an area-averaging downscale keeps the
+/// colors of a large capture.
+fn capture_thumbhash(image: &image::RgbaImage) -> Vec<u8> {
+  let (width, height) = image.dimensions();
+  if width == 0 || height == 0 {
+    return Vec::new();
+  }
+  let scale = (100.0 / f64::from(width.max(height))).min(1.0);
+  let fitted_width = ((f64::from(width) * scale).round() as u32).max(1);
+  let fitted_height = ((f64::from(height) * scale).round() as u32).max(1);
+  let small = preview_rgba(image, fitted_width, fitted_height);
+  thumbhash::rgba_to_thumb_hash(fitted_width as usize, fitted_height as usize, small.as_raw())
+}
+
+/// Downscale packed RGBA with the same block edges and rounding as
+/// `image::imageops::thumbnail`. This path only shrinks, so every block has
+/// at least one pixel. Walking slices avoids per-pixel coordinate checks.
+fn preview_rgba(image: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
+  let blocks = |source: u32, target: u32| {
+    let ratio = source as f32 / target as f32;
+    (0..target).map(move |i| {
+      let start = i as f32 * ratio;
+      let first = (start.ceil() as usize).min(source as usize - 1);
+      let end = ((start + ratio).ceil() as usize).min(source as usize);
+      first..end
+    })
+  };
+  let columns: Vec<_> = blocks(image.width(), width).collect();
+  // NOTICE: one row of a block column is summed in u32 because narrow sums
+  // vectorize better. That holds 16.8M pixels of 255 per row, far wider than
+  // any capture (a 16K display row is 15,360 pixels).
+  debug_assert!(columns.iter().all(|column| column.len() <= (u32::MAX / 255) as usize));
+  let stride = image.width() as usize;
+  let pixels = image.as_raw().as_chunks::<4>().0;
+  let mut small = Vec::with_capacity((width * height * 4) as usize);
+  for rows in blocks(image.height(), height) {
+    let band = &pixels[rows.start * stride..rows.end * stride];
+    for column in &columns {
+      let mut sum = [0u64; 4];
+      for row in band.chunks_exact(stride) {
+        let mut part = [0u32; 4];
+        for pixel in &row[column.clone()] {
+          for c in 0..4 {
+            part[c] += u32::from(pixel[c]);
+          }
+        }
+        for c in 0..4 {
+          sum[c] += u64::from(part[c]);
+        }
+      }
+      let count = (rows.len() * column.len()) as u64;
+      small.extend_from_slice(&sum.map(|v| ((v + count / 2) / count) as u8));
+    }
+  }
+  image::RgbaImage::from_raw(width, height, small).expect("one RGBA pixel per preview block")
+}
+
 /// A content hash over pixels and every metadata field, so equal keys mean
 /// interchangeable captures.
 fn content_key(capture: &auv_driver::Capture) -> BlobKey {
@@ -449,9 +524,16 @@ impl Inner {
     if encoded.is_err() || qoi.len() >= capture.image.as_raw().len() {
       return false;
     }
+    // Copy only the metadata: cloning the capture first would copy the whole
+    // frame just to drop it. Naming every field makes a new `Capture` field a
+    // compile error here instead of a silently lost value.
     let meta = auv_driver::Capture {
       image: image::RgbaImage::new(0, 0),
-      ..auv_driver::Capture::clone(capture)
+      origin: capture.origin.clone(),
+      bounds: capture.bounds,
+      scale_factor: capture.scale_factor,
+      backend: capture.backend.clone(),
+      fallback_reason: capture.fallback_reason.clone(),
     };
     let saved = capture.image.as_raw().len() - qoi.len();
     blob.pixels = Pixels::Cold { meta, qoi };

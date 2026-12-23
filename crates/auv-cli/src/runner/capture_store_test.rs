@@ -56,12 +56,12 @@ fn normalized(x: f64, y: f64, width: f64, height: f64) -> auv_api_proto::auv::ap
 fn evicts_the_least_recently_used_capture_when_packing_cannot_fit_the_budget() {
   let store = store(100, Duration::from_secs(60));
   let start = Instant::now();
-  let first = store.insert_at(noise(10, 1), start);
-  let second = store.insert_at(noise(10, 2), start + Duration::from_secs(1));
+  let first = store.insert_at(noise(10, 1), start).id;
+  let second = store.insert_at(noise(10, 2), start + Duration::from_secs(1)).id;
   // Reading `first` makes `second` the least recently used.
   assert!(store.get_at(&first, start + Duration::from_secs(2)).is_some());
 
-  let third = store.insert_at(noise(10, 3), start + Duration::from_secs(3));
+  let third = store.insert_at(noise(10, 3), start + Duration::from_secs(3)).id;
 
   assert!(store.get_at(&first, start + Duration::from_secs(4)).is_some());
   assert!(store.get_at(&second, start + Duration::from_secs(4)).is_none());
@@ -73,8 +73,8 @@ fn evicts_the_least_recently_used_capture_when_packing_cannot_fit_the_budget() {
 fn expires_captures_idle_longer_than_the_expiry() {
   let store = store(1_000, Duration::from_secs(60));
   let start = Instant::now();
-  let stale = store.insert_at(noise(10, 1), start);
-  let fresh = store.insert_at(noise(10, 2), start + Duration::from_secs(50));
+  let stale = store.insert_at(noise(10, 1), start).id;
+  let fresh = store.insert_at(noise(10, 2), start + Duration::from_secs(50)).id;
 
   assert!(store.get_at(&stale, start + Duration::from_secs(61)).is_none());
   assert!(store.get_at(&fresh, start + Duration::from_secs(61)).is_some());
@@ -85,10 +85,10 @@ fn expires_captures_idle_longer_than_the_expiry() {
 fn keeps_a_single_capture_larger_than_the_budget_until_the_next_insert() {
   let store = store(16, Duration::from_secs(60));
   let start = Instant::now();
-  let large = store.insert_at(noise(10, 1), start);
+  let large = store.insert_at(noise(10, 1), start).id;
   assert!(store.get_at(&large, start).is_some());
 
-  let next = store.insert_at(noise(2, 2), start + Duration::from_secs(1));
+  let next = store.insert_at(noise(2, 2), start + Duration::from_secs(1)).id;
 
   assert!(store.get_at(&large, start + Duration::from_secs(1)).is_none());
   assert!(store.get_at(&next, start + Duration::from_secs(1)).is_some());
@@ -106,8 +106,8 @@ fn identical_captures_share_their_pixels() {
   // Polling an unchanged window stores the same pixels again and again.
   let store = store(1_000, Duration::from_secs(60));
   let start = Instant::now();
-  let first = store.insert_at(noise(10, 7), start);
-  let second = store.insert_at(noise(10, 7), start);
+  let first = store.insert_at(noise(10, 7), start).id;
+  let second = store.insert_at(noise(10, 7), start).id;
   assert_ne!(first, second, "each capture keeps its own reference");
   assert_eq!(store.total_bytes(), 40, "the pixels are stored once");
 
@@ -126,7 +126,10 @@ fn identical_captures_share_their_pixels() {
 fn idle_pixels_are_packed_and_unpacked_unchanged() {
   let store = store(10_000_000, Duration::from_secs(600));
   let start = Instant::now();
-  let id = store.insert_at(flat(200, 100), start);
+  let mut expected = flat(200, 100);
+  expected.scale_factor = 2.0;
+  expected.fallback_reason = Some("test fallback".into());
+  let id = store.insert_at(expected.clone(), start).id;
   assert_eq!(store.total_bytes(), 80_000);
 
   store.sweep_at(start + Duration::from_secs(10));
@@ -137,8 +140,7 @@ fn idle_pixels_are_packed_and_unpacked_unchanged() {
   assert!(store.total_bytes() < 1_000, "a flat capture packs to a few bytes: {}", store.total_bytes());
 
   let unpacked = store.get_at(&id, start + Duration::from_secs(32)).expect("held");
-  assert_eq!(unpacked.image, flat(200, 100).image);
-  assert_eq!(unpacked.bounds, flat(200, 100).bounds);
+  assert_eq!(unpacked.as_ref(), &expected);
   assert!(!store.is_packed(&id));
   assert_eq!(store.total_bytes(), 80_000);
 }
@@ -151,7 +153,7 @@ fn over_budget_captures_are_packed_before_any_is_evicted() {
     .map(|index| {
       let mut capture = flat(100, 100);
       capture.backend = format!("distinct-{index}");
-      store.insert_at(capture, start + Duration::from_secs(index))
+      store.insert_at(capture, start + Duration::from_secs(index)).id
     })
     .collect();
 
@@ -165,7 +167,7 @@ fn over_budget_captures_are_packed_before_any_is_evicted() {
 fn derived_caches_are_dropped_before_pixels_are_packed() {
   let store = store(50_000, Duration::from_secs(600));
   let start = Instant::now();
-  let id = store.insert_at(flat(100, 100), start);
+  let id = store.insert_at(flat(100, 100), start).id;
   let key = ImageKey::new(full(), Some((10, 10)), 3);
   store.remember_image(
     &id,
@@ -180,7 +182,7 @@ fn derived_caches_are_dropped_before_pixels_are_packed() {
   assert!(store.image(&id, &key).is_some());
 
   // 40 KB pixels + 5 KB image + 8 KB new capture exceed 50 KB; dropping the image fits.
-  let other = store.insert_at(noise(2_000, 9), start + Duration::from_secs(1));
+  let other = store.insert_at(noise(2_000, 9), start + Duration::from_secs(1)).id;
 
   assert!(store.image(&id, &key).is_none(), "the cached image went first");
   assert!(!store.is_packed(&id), "the pixels did not need packing");
@@ -190,8 +192,8 @@ fn derived_caches_are_dropped_before_pixels_are_packed() {
 #[test]
 fn recognition_results_are_cached_per_region_and_options() {
   let store = store(1_000_000, Duration::from_secs(600));
-  let first = store.insert(noise(10, 3));
-  let duplicate = store.insert(noise(10, 3));
+  let first = store.insert(noise(10, 3)).id;
+  let duplicate = store.insert(noise(10, 3)).id;
   let words = vec!["AUV".to_string()];
   let key = RecognitionKey::new(full(), &words, &[]);
   let recognition = auv_driver::TextRecognition {
@@ -216,4 +218,38 @@ fn recognition_results_are_cached_per_region_and_options() {
   let same_numbers_in_screen_space = RecognitionKey::new(RegionKey::new(None, Some(&screen)), &words, &[]);
   assert!(store.recognition(&first, &same_numbers_in_screen_space).is_none(), "screen and normalized regions never share keys");
   assert!(store.recognition(&first, &RecognitionKey::new(full(), &[], &[])).is_none());
+}
+
+#[test]
+fn identical_frames_share_the_preview_but_keep_separate_references() {
+  let store = store(4096, Duration::from_secs(60));
+  let first = store.insert(noise(10, 1));
+  let second = store.insert(noise(10, 1));
+  assert_ne!(first.id, second.id);
+  assert!(!first.thumbhash.is_empty());
+  assert_eq!(first.thumbhash, second.thumbhash);
+  assert!(Arc::ptr_eq(&store.get(&first.id).unwrap(), &store.get(&second.id).unwrap()));
+  let changed = store.insert(flat(10, 1));
+  assert_ne!(changed.thumbhash, second.thumbhash);
+}
+
+#[test]
+fn preview_matches_area_averaging_for_odd_edges_alpha_and_padding() {
+  for (w, h, tw, th) in [
+    (1280, 720, 100, 56),
+    (1202, 934, 100, 78),
+    (51, 317, 16, 100),
+    (1, 4096, 1, 100),
+    (101, 100, 100, 99),
+    (17, 9, 17, 9),
+  ] {
+    let mut bytes = vec![0; (w * h * 4 + 13) as usize];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+      *byte = index.wrapping_mul(79).wrapping_add(index / 57) as u8;
+    }
+    let image = image::RgbaImage::from_raw(w, h, bytes).unwrap();
+    let expected = image::imageops::thumbnail(&image, tw, th);
+    assert_eq!(preview_rgba(&image, tw, th), expected, "{w}x{h}");
+    assert_eq!(capture_thumbhash(&image), thumbhash::rgba_to_thumb_hash(tw as usize, th as usize, expected.as_raw()));
+  }
 }
