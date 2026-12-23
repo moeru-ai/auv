@@ -19,6 +19,7 @@ use spa::pod::Pod;
 
 use crate::error::backend;
 
+use super::format::shm_enum_format;
 use super::frame_layout::{FrameLayout, mapped_frame};
 use super::persistence::{RestoreTokenKind, RestoreTokenStore};
 use super::request::{run, run_with_consent, session_connection};
@@ -451,7 +452,7 @@ fn run_pipewire_receiver(
     .register()
     .map_err(|error| backend(format!("failed to register PipeWire stream listener: {error}")))?;
 
-  let enum_format = pipewire_raw_video_format_param();
+  let enum_format = shm_enum_format(PIPEWIRE_MAX_FRAMERATE);
   let mut params = [Pod::from_bytes(&enum_format).ok_or_else(|| backend("failed to build PipeWire raw video format param"))?];
   stream
     .connect(
@@ -486,75 +487,6 @@ fn run_pipewire_receiver(
     }
   }
   Ok(())
-}
-
-fn pipewire_raw_video_format_param() -> Vec<u8> {
-  let object = spa::pod::object!(
-    spa::utils::SpaTypes::ObjectParamFormat,
-    spa::param::ParamType::EnumFormat,
-    spa::pod::property!(spa::param::format::FormatProperties::MediaType, Id, spa::param::format::MediaType::Video),
-    spa::pod::property!(spa::param::format::FormatProperties::MediaSubtype, Id, spa::param::format::MediaSubtype::Raw),
-    spa::pod::property!(
-      spa::param::format::FormatProperties::VideoFormat,
-      Choice,
-      Enum,
-      Id,
-      spa::param::video::VideoFormat::RGBx,
-      spa::param::video::VideoFormat::RGBx,
-      spa::param::video::VideoFormat::RGBA,
-      spa::param::video::VideoFormat::BGRx,
-      spa::param::video::VideoFormat::BGRA,
-      spa::param::video::VideoFormat::xRGB,
-      spa::param::video::VideoFormat::RGB,
-      spa::param::video::VideoFormat::BGR,
-    ),
-    spa::pod::property!(
-      spa::param::format::FormatProperties::VideoSize,
-      Choice,
-      Range,
-      Rectangle,
-      spa::utils::Rectangle {
-        width: 1920,
-        height: 1080
-      },
-      spa::utils::Rectangle {
-        width: 1,
-        height: 1
-      },
-      spa::utils::Rectangle {
-        width: 8192,
-        height: 8192
-      }
-    ),
-    spa::pod::property!(
-      spa::param::format::FormatProperties::VideoFramerate,
-      Choice,
-      Range,
-      Fraction,
-      spa::utils::Fraction { num: 30, denom: 1 },
-      spa::utils::Fraction { num: 0, denom: 1 },
-      spa::utils::Fraction { num: 120, denom: 1 }
-    ),
-    spa::pod::property!(
-      spa::param::format::FormatProperties::VideoMaxFramerate,
-      Choice,
-      Range,
-      Fraction,
-      spa::utils::Fraction {
-        num: PIPEWIRE_MAX_FRAMERATE,
-        denom: 1
-      },
-      spa::utils::Fraction { num: 1, denom: 1 },
-      spa::utils::Fraction {
-        num: PIPEWIRE_MAX_FRAMERATE,
-        denom: 1
-      }
-    ),
-  );
-  spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(object))
-    .expect("PipeWire format pod serialization should be valid")
-    .0
-    .into_inner()
 }
 
 #[cfg(test)]
