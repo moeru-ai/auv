@@ -45,9 +45,8 @@ impl InputSession {
       Self::WaylandVirtual(session) => session.keymap()?.held_keys(symbols).map(|keys| keys.into_iter().map(HeldKey::Key).collect()),
       #[cfg(target_os = "linux")]
       Self::Uinput(session) => {
-        let layout = crate::native::keymap::Keymap::load()?;
-        session.validate_keys(&layout, symbols)?;
-        Ok(layout.held_keys(symbols)?.into_iter().map(HeldKey::Key).collect())
+        session.validate_keys(session.keymap(), symbols)?;
+        Ok(session.keymap().held_keys(symbols)?.into_iter().map(HeldKey::Key).collect())
       }
     }
   }
@@ -80,7 +79,7 @@ impl InputSession {
       #[cfg(target_os = "linux")]
       Self::WaylandVirtual(session) => session.keymap().map(KeyboardLayout::Keymap),
       #[cfg(target_os = "linux")]
-      Self::Uinput(_) => crate::native::keymap::Keymap::load().map(KeyboardLayout::Keymap),
+      Self::Uinput(session) => Ok(KeyboardLayout::Keymap(session.keymap().clone())),
     }
   }
 
