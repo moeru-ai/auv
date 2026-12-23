@@ -1,4 +1,4 @@
-use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
 
 use crate::descriptor::{WindowsDriverDescriptor, windows_driver_descriptor};
 
@@ -41,6 +41,10 @@ impl Driver for WindowsDriver {
     Ok(WindowsDriverSession { _private: () })
   }
 }
+
+// TODO(capture-stream-platforms): resident streams land per platform; until then
+// every target reports Unsupported through the trait defaults.
+impl CaptureStreamCapability for WindowsDriverSession {}
 
 impl DriverSession for WindowsDriverSession {
   fn descriptor(&self) -> DriverDescriptor {

@@ -17,5 +17,11 @@ xkeysym = "0.2.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_System_Performance"] }
+
 [dev-dependencies]
 serde_json = "1"
