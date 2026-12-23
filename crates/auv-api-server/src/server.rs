@@ -23,6 +23,7 @@ use auv_api_proto::auv::api::daemon::v1::user_session_service_server::UserSessio
 use auv_api_proto::auv::api::runtime::v1::run_service_server::RunServiceServer;
 use auv_api_proto::auv::api::runtime::v1::runner_class_service_server::RunnerClassServiceServer;
 use auv_api_proto::auv::api::runtime::v1::runner_service_server::RunnerServiceServer;
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -317,10 +318,25 @@ async fn serve_listener(
     .layer(tower_http::cors::CorsLayer::permissive());
 
   match listener.listener {
-    BoundListener::Tcp(listener) => axum::serve(listener, routes.into_make_service())
-      .with_graceful_shutdown(shutdown.cancelled_owned())
-      .await
-      .map_err(|error| format!("API server failed: {error}")),
+    BoundListener::Tcp(listener) => {
+      // NOTICE: A gRPC reply may end in short data and trailer writes. With
+      // Nagle on, the trailer waits for the client's delayed ACK of the
+      // previous packet (about 40 ms on Linux), which stalls interactive
+      // capture fetches and input. This is the only TCP accept path in the
+      // server; Unix sockets and named pipes have no Nagle. A connection that
+      // cannot disable Nagle is still served, only slower, so the failure is
+      // logged instead of dropping the connection.
+      let listener = listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+          let peer = socket.peer_addr().ok();
+          tracing::warn!(%error, ?peer, "could not disable Nagle on the remote API connection");
+        }
+      });
+      axum::serve(listener, routes.into_make_service())
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .map_err(|error| format!("API server failed: {error}"))
+    }
     #[cfg(unix)]
     BoundListener::Unix {
       listener,
