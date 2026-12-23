@@ -46,7 +46,12 @@ fs2 = "0.4"
 futures-lite = "2"
 leptess = "0.14"
 libc = "0.2"
-pipewire = "0.10"
+libloading = "0.8"
+# NOTICE: `v0_3_33` (forwarded to libspa) exposes `PropertyFlags::DONT_FIXATE`
+# for the DMA-BUF modifier offer. It only gates pod constants, no linked
+# symbols, and needs PipeWire >= 0.3.33 headers; the Debian 12 release baseline
+# and its bundled libpipewire are 0.3.65.
+pipewire = { version = "0.10", features = ["v0_3_33"] }
 reis = "0.7.1"
 url = "2"
 wayland-client = "0.31"
