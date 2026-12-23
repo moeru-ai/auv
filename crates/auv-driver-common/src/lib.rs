@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub mod application;
 pub mod capture;
+mod capture_stream;
 pub mod display;
 pub mod error;
 pub mod geometry;
@@ -26,6 +27,10 @@ pub use application::{
   ApplicationIdKind,
 };
 pub use capture::{Activation, Capture, CaptureOptions, CaptureResolution, DisplayCapture, ImageView, RegionCapture};
+pub use capture_stream::{
+  CaptureStream, CaptureStreamCapability, FramePixels, FrameSink, FrameTime, SourceTimeKind, StreamConfig, StreamFrame, StreamInterruption,
+  host_monotonic_ns,
+};
 pub use display::{Display, ObservedDisplays};
 pub use error::{DriverError, DriverResult};
 pub use geometry::{
