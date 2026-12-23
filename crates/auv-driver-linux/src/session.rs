@@ -135,9 +135,21 @@ impl PermissionApi<'_> {
         crate::InputBackend::Uinput => {}
       }
     }
-    if state.screencast_session.is_none() {
-      state.screencast_session =
-        Some(crate::native::portal::ScreenCastSession::open_monitor(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?);
+    match state.capture_backend {
+      crate::CaptureBackend::Portal => {
+        if state.screencast_session.is_none() {
+          state.screencast_session =
+            Some(crate::native::portal::ScreenCastSession::open_monitor(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?);
+        }
+      }
+      #[cfg(target_os = "linux")]
+      crate::CaptureBackend::WaylandScreencopy => {
+        crate::native::wlr_screencopy::probe_available()?;
+      }
+      #[cfg(not(target_os = "linux"))]
+      crate::CaptureBackend::WaylandScreencopy => {
+        return Err(DriverError::unsupported("Linux Wayland wlr-screencopy"));
+      }
     }
     Ok(())
   }

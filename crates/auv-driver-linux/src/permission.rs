@@ -18,12 +18,16 @@ pub struct LinuxPortalProbe {
   pub screenshot: PortalInterfaceProbe,
   #[serde(default)]
   pub wayland_virtual_input: PortalInterfaceProbe,
+  #[serde(default)]
+  pub wayland_screencopy: PortalInterfaceProbe,
 }
 
 impl LinuxPortalProbe {
   pub fn as_permission_probe(&self) -> PermissionProbe {
     PermissionProbe {
-      screen_recording: if self.screencast.available == PermissionStatus::Missing {
+      screen_recording: if self.screencast.available == PermissionStatus::Missing
+        && self.wayland_screencopy.available != PermissionStatus::Granted
+      {
         PermissionStatus::Missing
       } else {
         PermissionStatus::Unknown
@@ -54,18 +58,24 @@ pub fn probe_portals() -> LinuxPortalProbe {
   #[cfg(target_os = "linux")]
   let (portal_bus, screencast, remote_desktop, screenshot) = probe_portal_bus();
   #[cfg(target_os = "linux")]
-  let wayland_virtual_input = if wayland_session == PermissionStatus::Granted {
-    probe_wayland_virtual_input()
+  let (wayland_virtual_input, wayland_screencopy) = if wayland_session == PermissionStatus::Granted {
+    probe_wayland_protocols()
   } else {
-    PortalInterfaceProbe {
+    let missing = PortalInterfaceProbe {
       available: PermissionStatus::Missing,
       version: None,
       details: Some("not running in a Wayland session".to_string()),
-    }
+    };
+    (missing.clone(), missing)
   };
   #[cfg(not(target_os = "linux"))]
-  let (portal_bus, screencast, remote_desktop, screenshot, wayland_virtual_input) = (
+  let (portal_bus, screencast, remote_desktop, screenshot, wayland_virtual_input, wayland_screencopy) = (
     PermissionStatus::Missing,
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: Some("not running on Linux".to_string()),
+    },
     PortalInterfaceProbe {
       available: PermissionStatus::Missing,
       version: None,
@@ -97,6 +107,7 @@ pub fn probe_portals() -> LinuxPortalProbe {
     remote_desktop,
     screenshot,
     wayland_virtual_input,
+    wayland_screencopy,
   }
 }
 
@@ -177,7 +188,7 @@ fn probe_portal_bus() -> (PermissionStatus, PortalInterfaceProbe, PortalInterfac
 }
 
 #[cfg(target_os = "linux")]
-fn probe_wayland_virtual_input() -> PortalInterfaceProbe {
+fn probe_wayland_protocols() -> (PortalInterfaceProbe, PortalInterfaceProbe) {
   use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -200,21 +211,23 @@ fn probe_wayland_virtual_input() -> PortalInterfaceProbe {
   let connection = match Connection::connect_to_env() {
     Ok(connection) => connection,
     Err(error) => {
-      return PortalInterfaceProbe {
+      let missing = PortalInterfaceProbe {
         available: PermissionStatus::Missing,
         version: None,
         details: Some(format!("failed to connect to Wayland compositor: {error}")),
       };
+      return (missing.clone(), missing);
     }
   };
   let (globals, _queue) = match registry_queue_init::<State>(&connection) {
     Ok(result) => result,
     Err(error) => {
-      return PortalInterfaceProbe {
+      let missing = PortalInterfaceProbe {
         available: PermissionStatus::Missing,
         version: None,
         details: Some(format!("failed to initialize Wayland registry: {error}")),
       };
+      return (missing.clone(), missing);
     }
   };
   let list = globals.contents().clone_list();
@@ -223,7 +236,7 @@ fn probe_wayland_virtual_input() -> PortalInterfaceProbe {
     list.iter().filter(|global| global.interface == "zwlr_virtual_pointer_manager_v1").map(|global| global.version).max();
   let has_keyboard = list.iter().any(|global| global.interface == "zwp_virtual_keyboard_manager_v1");
 
-  if has_seat
+  let virtual_input = if has_seat
     && let Some(version) = pointer_version
     && has_keyboard
   {
@@ -248,7 +261,35 @@ fn probe_wayland_virtual_input() -> PortalInterfaceProbe {
       version: None,
       details: Some(format!("missing Wayland globals: {}", missing.join(", "))),
     }
-  }
+  };
+
+  let screencopy_version = list.iter().filter(|global| global.interface == "zwlr_screencopy_manager_v1").map(|global| global.version).max();
+  let has_shm = list.iter().any(|global| global.interface == "wl_shm");
+
+  let screencopy = if let Some(version) = screencopy_version
+    && has_shm
+  {
+    PortalInterfaceProbe {
+      available: PermissionStatus::Granted,
+      version: Some(version),
+      details: Some("zwlr_screencopy_manager_v1 and wl_shm available".into()),
+    }
+  } else {
+    let mut missing = Vec::new();
+    if screencopy_version.is_none() {
+      missing.push("zwlr_screencopy_manager_v1");
+    }
+    if !has_shm {
+      missing.push("wl_shm");
+    }
+    PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: Some(format!("missing Wayland globals: {}", missing.join(", "))),
+    }
+  };
+
+  (virtual_input, screencopy)
 }
 
 #[cfg(target_os = "linux")]

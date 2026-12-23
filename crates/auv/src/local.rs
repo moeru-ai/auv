@@ -16,13 +16,19 @@ pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
   let driver = LocalDriver::new();
   #[cfg(target_os = "linux")]
   {
-    let backend = configured_input_backend(&auv_driver::probe_portals())?;
-    Ok(driver.with_linux_input_backend(backend).with_linux_portal_app_id(PORTAL_APP_ID.to_string())?.with_linux_portal_state_root(
-      match portal_state_root {
-        Some(root) => root,
-        None => default_portal_state_root()?,
-      },
-    ))
+    let probe = auv_driver::probe_portals();
+    let backend = configured_input_backend(&probe)?;
+    let capture_backend = configured_capture_backend(&probe)?;
+    Ok(
+      driver
+        .with_linux_input_backend(backend)
+        .with_linux_capture_backend(capture_backend)
+        .with_linux_portal_app_id(PORTAL_APP_ID.to_string())?
+        .with_linux_portal_state_root(match portal_state_root {
+          Some(root) => root,
+          None => default_portal_state_root()?,
+        }),
+    )
   }
   #[cfg(not(target_os = "linux"))]
   {
@@ -61,6 +67,34 @@ fn selected_input_backend(configured: Option<&str>, probe: &auv_driver::LinuxPor
     Some("wayland") => Ok(auv_driver::LinuxInputBackend::WaylandVirtual),
     Some("uinput") => Ok(auv_driver::LinuxInputBackend::Uinput),
     _ => Err(config_error("AUV_LINUX_INPUT_BACKEND must be auto, portal, wayland, or uinput")),
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn configured_capture_backend(probe: &auv_driver::LinuxPortalProbe) -> DriverResult<auv_driver::LinuxCaptureBackend> {
+  match std::env::var("AUV_LINUX_CAPTURE_BACKEND") {
+    Ok(value) => selected_capture_backend(Some(value.as_str()), probe),
+    Err(std::env::VarError::NotPresent) => selected_capture_backend(None, probe),
+    Err(std::env::VarError::NotUnicode(_)) => Err(config_error("AUV_LINUX_CAPTURE_BACKEND must be auto, portal, or wayland")),
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn selected_capture_backend(
+  configured: Option<&str>,
+  probe: &auv_driver::LinuxPortalProbe,
+) -> DriverResult<auv_driver::LinuxCaptureBackend> {
+  match configured {
+    None | Some("auto") => {
+      if probe.wayland_screencopy.available == auv_driver::PermissionStatus::Granted {
+        Ok(auv_driver::LinuxCaptureBackend::WaylandScreencopy)
+      } else {
+        Ok(auv_driver::LinuxCaptureBackend::Portal)
+      }
+    }
+    Some("portal") => Ok(auv_driver::LinuxCaptureBackend::Portal),
+    Some("wayland") => Ok(auv_driver::LinuxCaptureBackend::WaylandScreencopy),
+    _ => Err(config_error("AUV_LINUX_CAPTURE_BACKEND must be auto, portal, or wayland")),
   }
 }
 
@@ -129,6 +163,7 @@ pub struct PortalStatus {
   pub desktop_entry_installed: bool,
   pub state_root: PathBuf,
   pub input_backend: &'static str,
+  pub capture_backend: &'static str,
   pub capture_token_present: bool,
   pub input_token_present: bool,
   pub identity_registered: bool,
@@ -148,6 +183,7 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
   };
   let interfaces = auv_driver::probe_portals();
   let input_backend = input_backend_name(configured_input_backend(&interfaces)?);
+  let capture_backend = capture_backend_name(configured_capture_backend(&interfaces)?);
   let identity = auv_driver::verify_portal_identity(PORTAL_APP_ID);
   let kde = interfaces.desktop.as_deref().is_some_and(|desktop| desktop.split(':').any(|part| part.eq_ignore_ascii_case("KDE")));
   let authorization = kde.then(|| auv_driver::kde_authorization(PORTAL_APP_ID));
@@ -156,6 +192,7 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
     desktop_entry_installed: path.is_file(),
     desktop_entry: path,
     input_backend,
+    capture_backend,
     capture_token_present: state_root.join("screencast-token").is_file(),
     input_token_present: state_root.join("remote-desktop-input-token").is_file(),
     state_root,
@@ -173,6 +210,14 @@ fn input_backend_name(backend: auv_driver::LinuxInputBackend) -> &'static str {
     auv_driver::LinuxInputBackend::Portal => "portal",
     auv_driver::LinuxInputBackend::WaylandVirtual => "wayland",
     auv_driver::LinuxInputBackend::Uinput => "uinput",
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_backend_name(backend: auv_driver::LinuxCaptureBackend) -> &'static str {
+  match backend {
+    auv_driver::LinuxCaptureBackend::Portal => "portal",
+    auv_driver::LinuxCaptureBackend::WaylandScreencopy => "wayland",
   }
 }
 
@@ -221,6 +266,7 @@ mod tests {
       desktop_entry_installed: true,
       state_root: PathBuf::from("/tmp/portal"),
       input_backend: input_backend_name(LinuxInputBackend::WaylandVirtual),
+      capture_backend: capture_backend_name(auv_driver::LinuxCaptureBackend::WaylandScreencopy),
       capture_token_present: true,
       input_token_present: false,
       identity_registered: true,
@@ -231,6 +277,20 @@ mod tests {
     };
     let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["input_backend"], "wayland");
+    assert_eq!(value["capture_backend"], "wayland");
+  }
+
+  #[test]
+  fn auto_capture_backend_prefers_wlr_screencopy_when_available() {
+    let mut with_screencopy = LinuxPortalProbe::default();
+    with_screencopy.wayland_screencopy.available = PermissionStatus::Granted;
+    assert_eq!(selected_capture_backend(None, &with_screencopy).unwrap(), auv_driver::LinuxCaptureBackend::WaylandScreencopy);
+    assert_eq!(selected_capture_backend(Some("portal"), &with_screencopy).unwrap(), auv_driver::LinuxCaptureBackend::Portal);
+    let mut without_screencopy = LinuxPortalProbe::default();
+    without_screencopy.wayland_screencopy.available = PermissionStatus::Missing;
+    assert_eq!(selected_capture_backend(Some("auto"), &without_screencopy).unwrap(), auv_driver::LinuxCaptureBackend::Portal);
+    assert_eq!(selected_capture_backend(Some("wayland"), &without_screencopy).unwrap(), auv_driver::LinuxCaptureBackend::WaylandScreencopy);
+    assert!(selected_capture_backend(Some("invalid"), &with_screencopy).is_err());
   }
 }
 

@@ -29,6 +29,8 @@ mod display;
 const PORTAL_CAPTURE_BACKEND: &str = "xdg-desktop-portal.screenshot";
 #[cfg(target_os = "linux")]
 const PORTAL_SCREENCAST_BACKEND: &str = "xdg-desktop-portal.screencast.pipewire";
+#[cfg(target_os = "linux")]
+const WLR_SCREENCOPY_BACKEND: &str = "wayland.wlr-screencopy";
 
 #[cfg(target_os = "linux")]
 pub fn list_displays() -> DriverResult<ObservedDisplays> {
@@ -46,6 +48,20 @@ pub fn list_displays() -> DriverResult<ObservedDisplays> {
 pub fn capture_display(state: &Arc<Mutex<LinuxDriverSessionState>>, selector: Option<&str>) -> DriverResult<DisplayCapture> {
   let target = selected_target_or_none(selector)?;
   let target_bounds = target.as_ref().map(|target| target.display.frame);
+  if capture_backend(state) == crate::CaptureBackend::WaylandScreencopy {
+    let display = target.ok_or_else(|| backend("wlr-screencopy capture requires known Wayland display geometry"))?.display;
+    let image = crate::native::wlr_screencopy::capture_output(Some(&display.id), Some(display.frame))?;
+    let scale_factor = capture_scale_factor(&image, display.frame, display.scale_factor);
+    let capture = Capture {
+      origin: Some(auv_driver_common::Position::in_screen(auv_driver_common::ScreenPoint::from(display.frame.origin))),
+      image,
+      bounds: display.frame,
+      scale_factor,
+      backend: WLR_SCREENCOPY_BACKEND.to_string(),
+      fallback_reason: None,
+    };
+    return Ok(DisplayCapture { display, capture });
+  }
   match capture_monitor_frame_for_session(state, target_bounds) {
     Ok(frame) => {
       let display = target.map(|target| target.display).unwrap_or_else(|| display_from_screencast_frame(&frame));
@@ -115,17 +131,26 @@ pub fn capture_display(
 pub fn capture_region(state: &Arc<Mutex<LinuxDriverSessionState>>, selector: Option<&str>, region: Rect) -> DriverResult<RegionCapture> {
   let targets = list_targets()?;
   let target = resolve_for_region(&targets, selector, region)?;
-  let captured = match capture_monitor_frame_for_session(state, Some(target.display.frame)) {
-    Ok(frame) => CapturedImage {
-      image: crop_portal_screenshot_to_region(frame.image, target.display.frame, region)?,
-      backend: format!("{PORTAL_SCREENCAST_BACKEND}.crop"),
-      fallback_reason: Some("region pixels were cropped from PipeWire screencast using Wayland xdg-output logical bounds".to_string()),
-    },
-    Err(error) => with_primary_capture_failure(
-      capture_fallback(PORTAL_SCREENCAST_BACKEND, &error, || capture_area(region, &target))?,
-      PORTAL_SCREENCAST_BACKEND,
-      &error.to_string(),
-    ),
+  let captured = if capture_backend(state) == crate::CaptureBackend::WaylandScreencopy {
+    let full = crate::native::wlr_screencopy::capture_output(Some(&target.display.id), Some(target.display.frame))?;
+    CapturedImage {
+      image: crop_portal_screenshot_to_region(full, target.display.frame, region)?,
+      backend: format!("{WLR_SCREENCOPY_BACKEND}.crop"),
+      fallback_reason: Some("region pixels were cropped from wlr-screencopy using Wayland xdg-output logical bounds".to_string()),
+    }
+  } else {
+    match capture_monitor_frame_for_session(state, Some(target.display.frame)) {
+      Ok(frame) => CapturedImage {
+        image: crop_portal_screenshot_to_region(frame.image, target.display.frame, region)?,
+        backend: format!("{PORTAL_SCREENCAST_BACKEND}.crop"),
+        fallback_reason: Some("region pixels were cropped from PipeWire screencast using Wayland xdg-output logical bounds".to_string()),
+      },
+      Err(error) => with_primary_capture_failure(
+        capture_fallback(PORTAL_SCREENCAST_BACKEND, &error, || capture_area(region, &target))?,
+        PORTAL_SCREENCAST_BACKEND,
+        &error.to_string(),
+      ),
+    }
   };
   let scale_factor = capture_scale_factor(&captured.image, region, target.display.scale_factor);
   let capture = Capture {
@@ -165,6 +190,11 @@ fn capture_fallback<T>(
 ) -> DriverResult<T> {
   fallback()
     .map_err(|fallback_error| backend(format!("{primary_backend} failed: {primary_error}; fallback capture also failed: {fallback_error}")))
+}
+
+#[cfg(target_os = "linux")]
+fn capture_backend(state: &Arc<Mutex<LinuxDriverSessionState>>) -> crate::CaptureBackend {
+  state.lock().expect("linux driver session state poisoned").capture_backend
 }
 
 #[cfg(target_os = "linux")]

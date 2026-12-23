@@ -6,6 +6,8 @@ pub(crate) mod keymap;
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_virtual;
+#[cfg(target_os = "linux")]
+pub(crate) mod wlr_screencopy;
 
 #[cfg(target_os = "linux")]
 pub mod portal;

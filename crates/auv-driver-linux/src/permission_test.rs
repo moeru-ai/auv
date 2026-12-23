@@ -43,6 +43,25 @@ fn portal_probe_keeps_input_unknown_when_wayland_virtual_input_is_available() {
 }
 
 #[test]
+fn portal_probe_keeps_screen_recording_unknown_when_wlr_screencopy_is_available() {
+  let probe = LinuxPortalProbe {
+    screencast: PortalInterfaceProbe {
+      available: PermissionStatus::Missing,
+      version: None,
+      details: None,
+    },
+    wayland_screencopy: PortalInterfaceProbe {
+      available: PermissionStatus::Granted,
+      version: Some(3),
+      details: None,
+    },
+    ..LinuxPortalProbe::default()
+  };
+
+  assert_eq!(probe.as_permission_probe().screen_recording, PermissionStatus::Unknown);
+}
+
+#[test]
 fn remote_desktop_requires_both_keyboard_and_pointer_device_bits() {
   // ROOT CAUSE:
   //
