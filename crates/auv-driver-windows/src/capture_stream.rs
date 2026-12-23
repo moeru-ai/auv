@@ -300,8 +300,9 @@ mod native {
   /// opened before this returns, so a window WGC cannot capture fails here.
   pub(crate) fn open_window_stream(window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<WindowCaptureStream> {
     // TODO(capture-stream-windows-scale): WGC delivers native pixels. A logical-size stream needs
-    // a GPU scale (the D3D11 video processor), which lands with the stream encoder's NV12
-    // conversion (`TODO(windows-stream-encoder)`). Until then a logical capture stays one-shot.
+    // a GPU scale. The stream encoder's D3D11 video processor (`crate::wgc::video_encoder`)
+    // already scales on its NV12 blit; a BGRA scale for frames needs a Runner consumer first.
+    // Until then a logical capture stays one-shot.
     if config.resolution == CaptureResolution::Logical {
       return Err(DriverError::unsupported("logical-resolution capture streams on Windows"));
     }
