@@ -88,6 +88,8 @@ impl FrameSource for FakeFrames {
     Ok(FrameUpdate::Fresh {
       image: RgbaImage::new(8, 6),
       frame_number: script.delivered,
+      source_time_ns: None,
+      arrival_time_ns: 0,
     })
   }
 
