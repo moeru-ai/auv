@@ -147,8 +147,10 @@ impl CaptureStreamCapability for LinuxDriverSession {
     ))
   }
 
-  /// Streams the portal ScreenCast monitor that contains `display` over SHM
-  /// (`linux.pipewire.stream.shm` in each frame's `backend`).
+  /// Streams the portal ScreenCast monitor that contains `display`, as
+  /// DMA-BUF frames imported through EGL when the host can import them
+  /// (`linux.pipewire.stream.dmabuf` in each frame's `backend`), else over
+  /// SHM (`linux.pipewire.stream.shm`).
   fn open_display_stream(&self, display: &Display, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
     if self.state.lock().expect("linux driver session state poisoned").capture_backend == CaptureBackend::WaylandScreencopy {
       // TODO(linux-wlr-resident-stream): wlr-screencopy is one-shot here. A

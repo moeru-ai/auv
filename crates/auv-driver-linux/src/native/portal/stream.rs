@@ -3,25 +3,26 @@
 //! A [`NodeStream`] connects to one portal node and pushes every new frame to
 //! its subscribers (capture streams, [`FrameSink`]) and to a latest-frame hub
 //! that one-shot display captures read. Every frame is copied out of the
-//! mapped SHM buffer right away (one memcpy of the content rows; RGBA
-//! conversion only on request), so the buffer goes back to the compositor at
-//! once and a frame stays valid for as long as a consumer holds it.
+//! PipeWire buffer right away, so the buffer goes back to the compositor at
+//! once and a frame stays valid for as long as a consumer holds it:
+//!
+//! - DMA-BUF, negotiated with the modifiers EGL can import (`egl.rs`): a GPU
+//!   copy into an owned RGBA8 texture; CPU pixels are read back on request.
+//! - SHM, the fallback when EGL or every modifier is unavailable: one memcpy
+//!   of the content rows; RGBA conversion on request.
 //!
 //! The negotiated frame-rate cap follows demand: the highest `max_fps` of the
 //! subscribers, or [`IDLE_MAX_FPS`] when only one-shot captures read the node.
 //! A new cap is offered on the live stream (`pw_stream_update_params`), not by
 //! reconnecting; a wlroots node keeps one fixed cap instead
 //! (NOTICE(xdpw-renegotiation-crash) on [`Producer::renegotiates`]). See "Capture Stream" in `docs/TERMS_AND_CONCEPTS.md`.
-//!
-//! TODO(linux-stream-dmabuf): only SHM buffers are negotiated. DMA-BUF frames
-//! imported through EGL (a GPU copy per frame, CPU readback on request) land
-//! with their own slice.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,14 +35,24 @@ use auv_driver_common::{
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
+use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 
-use super::format::{meta_param, shm_buffers_param, shm_enum_format};
+use super::egl::{DmabufLayout, DmabufPlane, GpuCopier};
+use super::format::{DMABUF_FORMATS, FormatModifier, buffers_param, dmabuf_enum_format, format_modifier, meta_param, shm_enum_format};
 use super::frame_layout::{FrameLayout, PixelRect};
 use crate::error::backend;
 
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a read-back of a GPU frame waits for the worker. The worker
+/// answers between two dispatches, so this only bounds a wedged worker.
+const GPU_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Owned GPU frame textures a node may hand out at once. While consumers hold
+/// this many, new frames are dropped (and reported as a suspension) instead
+/// of growing GPU memory: one 2560x1440 RGBA8 texture is 14.7 MB.
+const MAX_GPU_FRAMES: usize = 12;
 
 /// Frame-rate cap while no capture stream subscribes and only one-shot
 /// captures read the node.
@@ -61,14 +72,18 @@ const IDLE_MAX_FPS: u32 = 10;
 const FIXED_MAX_FPS: u32 = 60;
 
 const SHM_BACKEND: &str = "linux.pipewire.stream.shm";
+const DMABUF_BACKEND: &str = "linux.pipewire.stream.dmabuf";
 
-/// Consecutive buffers that fail to copy before the node is retired.
+/// Consecutive buffers that fail to copy before the worker gives up on the
+/// negotiated memory.
 ///
 /// NOTICE: an SHM copy fails only when the buffer contradicts the negotiated
-/// format (stride, size, mapping), which does not heal by itself. One failure
-/// is reported as a suspension right away; the node is retired as lost after a
-/// few in a row instead of on the first, so a single torn buffer around a
-/// resize does not tear the stream down.
+/// format (stride, size, mapping), and a DMA-BUF copy when EGL rejects the
+/// import or the blit; neither heals by itself. One failure is reported as a
+/// suspension right away; the worker acts after a few in a row instead of on
+/// the first, so a single torn buffer around a resize does not tear the
+/// stream down. SHM then retires the node as lost; DMA-BUF drops the
+/// modifier ([`Worker::reject_dmabuf`]).
 const MAX_CONSECUTIVE_COPY_FAILURES: u32 = 3;
 
 /// How long after the worker offered a new frame-rate cap a pause of the
@@ -113,6 +128,22 @@ impl Producer {
       Self::Unknown
     }
   }
+}
+
+/// How the negotiated Format hands frames over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Memory {
+  #[default]
+  Shm,
+  DmaBuf,
+}
+
+/// DMA-BUF `(fourcc, modifier)` pairs whose frames could not be imported in
+/// this process. They are not offered again, so a reopened node (and every
+/// later one on the same GPU) negotiates another modifier or SHM.
+fn rejected_modifiers() -> MutexGuard<'static, HashSet<(u32, u64)>> {
+  static REJECTED: OnceLock<Mutex<HashSet<(u32, u64)>>> = OnceLock::new();
+  REJECTED.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The OS frame time of one buffer, after the pts allow-list.
@@ -296,6 +327,24 @@ struct Shared {
   /// The `maxFramerate` of the format the producer fixated last.
   negotiated_fps: AtomicU32,
   alive: AtomicBool,
+  /// Work GPU frames hand to the worker, which owns the GL context.
+  gpu: Mutex<GpuRequests>,
+}
+
+/// GPU frame work queued for the worker thread.
+#[derive(Default)]
+struct GpuRequests {
+  /// Set when the worker exits: its textures are gone, and a read must fail
+  /// at once instead of waiting for an answer.
+  closed: bool,
+  reads: Vec<GpuRead>,
+  released: Vec<u32>,
+}
+
+struct GpuRead {
+  texture: u32,
+  size: Option<PixelSize>,
+  reply: mpsc::SyncSender<DriverResult<image::RgbaImage>>,
 }
 
 impl Shared {
@@ -309,11 +358,25 @@ impl Shared {
       worker_thread: OnceLock::new(),
       negotiated_fps: AtomicU32::new(IDLE_MAX_FPS),
       alive: AtomicBool::new(true),
+      gpu: Mutex::new(GpuRequests::default()),
     }
   }
 
   fn subscribers(&self) -> MutexGuard<'_, Subscribers> {
     self.subscribers.lock().expect("subscribers poisoned")
+  }
+
+  fn gpu_requests(&self) -> MutexGuard<'_, GpuRequests> {
+    self.gpu.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  /// Fails every pending GPU read (their reply channels close) and every
+  /// later one. Runs once the worker, and with it the GL context, is gone.
+  fn close_gpu(&self) {
+    let mut requests = self.gpu_requests();
+    requests.closed = true;
+    requests.reads.clear();
+    requests.released.clear();
   }
 
   fn on_worker_thread(&self) -> bool {
@@ -325,6 +388,8 @@ enum Command {
   /// A subscriber came or went; the worker re-evaluates the frame-rate cap
   /// and the heartbeat.
   DemandChanged,
+  /// A GPU frame queued work in [`Shared::gpu`]; wakes the worker.
+  Gpu,
   Stop,
 }
 
@@ -349,15 +414,17 @@ impl NodeStream {
     let (commands, command_receiver) = pw::channel::channel();
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let worker_shared = Arc::clone(&shared);
+    let worker_commands = commands.clone();
     let worker = thread::Builder::new()
       .name(format!("auv-pipewire-{node_id}"))
       .spawn(move || {
         let _ = worker_shared.worker_thread.set(thread::current().id());
-        if let Err(error) = run_worker(fd, Arc::clone(&worker_shared), command_receiver, &ready_sender) {
+        if let Err(error) = run_worker(fd, Arc::clone(&worker_shared), worker_commands, command_receiver, &ready_sender) {
           let _ = ready_sender.try_send(Err(error.to_string()));
           worker_shared.hub.fail(error.to_string());
         }
         worker_shared.alive.store(false, Ordering::SeqCst);
+        worker_shared.close_gpu();
       })
       .map_err(|error| backend(format!("failed to start PipeWire capture worker: {error}")))?;
     let stream = Arc::new(Self {
@@ -481,13 +548,90 @@ impl FramePixels for ShmPixels {
   }
 }
 
-/// A frame resized to logical pixels on read, for `CaptureResolution::Logical`
-/// subscribers of a scaled monitor.
+/// A DMA-BUF frame copied into an owned GPU texture of the node's worker.
+/// Dropping the last clone returns the texture to the worker's pool.
+struct GpuPixels {
+  texture: u32,
+  // The hub owns its latest frame, so a frame must not keep the hub alive.
+  shared: Weak<Shared>,
+  commands: pw::channel::Sender<Command>,
+  worker: thread::ThreadId,
+}
+
+impl GpuPixels {
+  /// Reads the frame back to CPU RGBA, scaled on the GPU to `size` when it
+  /// is given. The worker thread owns the GL context and does the read.
+  fn read(&self, size: Option<PixelSize>) -> DriverResult<image::RgbaImage> {
+    if thread::current().id() == self.worker {
+      // `FrameSink` callbacks run on the worker; a read there would wait on itself.
+      return Err(backend("GPU stream frames cannot be read on the PipeWire capture thread"));
+    }
+    let gone = || backend("the PipeWire screencast stream stopped; its GPU frames are gone");
+    let shared = self.shared.upgrade().ok_or_else(gone)?;
+    let (reply, response) = mpsc::sync_channel(1);
+    {
+      let mut requests = shared.gpu_requests();
+      if requests.closed {
+        return Err(gone());
+      }
+      requests.reads.push(GpuRead {
+        texture: self.texture,
+        size,
+        reply,
+      });
+    }
+    let _ = self.commands.send(Command::Gpu);
+    match response.recv_timeout(GPU_READ_TIMEOUT) {
+      Ok(image) => image,
+      Err(mpsc::RecvTimeoutError::Disconnected) => Err(gone()),
+      Err(mpsc::RecvTimeoutError::Timeout) => Err(backend("timed out reading a GPU stream frame")),
+    }
+  }
+}
+
+impl FramePixels for GpuPixels {
+  fn to_rgba(&self) -> DriverResult<image::RgbaImage> {
+    self.read(None)
+  }
+
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
+  }
+}
+
+impl Drop for GpuPixels {
+  fn drop(&mut self) {
+    // Queued, not sent: a frame may drop inside a channel dispatch, and the
+    // worker drains the queue before it copies the next frame.
+    if let Some(shared) = self.shared.upgrade() {
+      let mut requests = shared.gpu_requests();
+      if !requests.closed {
+        requests.released.push(self.texture);
+      }
+    }
+  }
+}
+
+/// A stream frame's pixels as CPU RGBA of exactly `size`: a GPU frame is
+/// scaled by the blit that reads it back, other frames on the CPU.
 ///
 /// TODO(linux-stream-cpu-resize): `image::imageops::resize` is the only CPU
 /// resize path here. The encoder slice measured it too slow for per-frame
 /// scaling of a 2560x1440 stream (10.2 fps into 1920x1080); switch this one
-/// path to a SIMD resizer when a per-frame consumer (an encoder) needs it.
+/// path to a SIMD resizer when a per-frame consumer of SHM frames needs it.
+fn rgba_at(pixels: &dyn FramePixels, size: PixelSize) -> DriverResult<image::RgbaImage> {
+  if let Some(gpu) = pixels.as_any().downcast_ref::<GpuPixels>() {
+    return gpu.read(Some(size));
+  }
+  let image = pixels.to_rgba()?;
+  if image.dimensions() == (size.width, size.height) {
+    return Ok(image);
+  }
+  Ok(image::imageops::resize(&image, size.width, size.height, image::imageops::FilterType::Triangle))
+}
+
+/// A frame resized to logical pixels on read, for `CaptureResolution::Logical`
+/// subscribers of a scaled monitor.
 struct LogicalPixels {
   inner: Arc<dyn FramePixels>,
   size: PixelSize,
@@ -495,8 +639,7 @@ struct LogicalPixels {
 
 impl FramePixels for LogicalPixels {
   fn to_rgba(&self) -> DriverResult<image::RgbaImage> {
-    let image = self.inner.to_rgba()?;
-    Ok(image::imageops::resize(&image, self.size.width, self.size.height, image::imageops::FilterType::Triangle))
+    rgba_at(self.inner.as_ref(), self.size)
   }
 
   fn as_any(&self) -> &dyn std::any::Any {
@@ -541,32 +684,49 @@ enum BufferContent {
   Unchanged,
   /// A buffer the producer marked corrupted, or a frame already delivered.
   Skipped,
-  /// The buffer contradicts the negotiated format and could not be copied.
+  /// Consumers hold [`MAX_GPU_FRAMES`] GPU frames, so this one was dropped.
+  HeldBack,
+  /// The buffer contradicts the negotiated format, or EGL could not import
+  /// or copy it.
   Failed(String),
 }
 
 /// The worker thread's state; lives on that thread only.
 struct Worker {
   shared: Arc<Shared>,
+  /// Handed to GPU frames, which wake the worker for read-backs.
+  commands: pw::channel::Sender<Command>,
   producer: Producer,
+  /// The EGL importer, when DMA-BUF is available on this host.
+  gpu: Option<GpuCopier>,
+  /// Why DMA-BUF is not offered, when it is not.
+  dmabuf_unavailable: Option<String>,
+  /// The DMA-BUF formats offered, with the modifiers EGL imports for each,
+  /// in [`DMABUF_FORMATS`] order. Empty offers SHM only.
+  dmabuf_offer: Vec<(VideoFormat, u32, Vec<u64>)>,
   format: spa::param::video::VideoInfoRaw,
+  memory: Memory,
   liveness: Liveness,
   /// The cap of the EnumFormat the worker offers.
   offered_fps: u32,
   /// Host ns when the worker offered a new cap on the live stream.
   renegotiated_ns: Option<i64>,
   demand_changed: bool,
+  /// The DMA-BUF offer shrank; the loop offers the new EnumFormats.
+  offer_changed: bool,
   /// Set when the worker stops or fails; the loop exits after the current
   /// iteration, and the state changes it causes are not reported.
   stopping: bool,
   copy_failures: u32,
+  /// Frames are dropped because consumers hold every GPU frame.
+  held_back: bool,
   last_frame_ns: Option<i64>,
   last_source_time: Option<i64>,
   sequence: u64,
 }
 
 impl Worker {
-  fn new(shared: Arc<Shared>, producer: Producer) -> Self {
+  fn new(shared: Arc<Shared>, commands: pw::channel::Sender<Command>, producer: Producer) -> Self {
     let offered_fps = if producer.renegotiates() {
       IDLE_MAX_FPS
     } else {
@@ -575,18 +735,69 @@ impl Worker {
     shared.negotiated_fps.store(offered_fps, Ordering::SeqCst);
     Self {
       shared,
+      commands,
       producer,
+      gpu: None,
+      dmabuf_unavailable: Some("not opened".to_string()),
+      dmabuf_offer: Vec::new(),
       format: Default::default(),
+      memory: Memory::Shm,
       liveness: Liveness::default(),
       offered_fps,
       renegotiated_ns: None,
       demand_changed: false,
+      offer_changed: false,
       stopping: false,
       copy_failures: 0,
+      held_back: false,
       last_frame_ns: None,
       last_source_time: None,
       sequence: 0,
     }
+  }
+
+  /// Opens the EGL importer and offers DMA-BUF with the modifiers it imports
+  /// (minus those this process already failed to import).
+  ///
+  /// NOTICE(linux-dmabuf-opt-out): `AUV_PIPEWIRE_DMABUF=0` offers SHM only.
+  /// It is the escape hatch for a driver whose DMA-BUF import misbehaves and
+  /// the switch SHM measurements use; DMA-BUF stays the default.
+  fn open_gpu(&mut self) {
+    if std::env::var("AUV_PIPEWIRE_DMABUF").is_ok_and(|value| value == "0") {
+      self.dmabuf_unavailable = Some("disabled by AUV_PIPEWIRE_DMABUF=0".to_string());
+      return;
+    }
+    match GpuCopier::open() {
+      Ok(gpu) => {
+        self.dmabuf_offer = DMABUF_FORMATS.iter().map(|&(format, fourcc)| (format, fourcc, gpu.modifiers(fourcc))).collect();
+        self.dmabuf_unavailable = None;
+        self.gpu = Some(gpu);
+        self.drop_rejected_modifiers();
+        if self.dmabuf_offer.is_empty() {
+          self.dmabuf_unavailable = Some("EGL imports no modifier of the offered formats".to_string());
+        }
+      }
+      Err(error) => self.dmabuf_unavailable = Some(error.to_string()),
+    }
+  }
+
+  fn drop_rejected_modifiers(&mut self) {
+    let rejected = rejected_modifiers();
+    for (_, fourcc, modifiers) in &mut self.dmabuf_offer {
+      modifiers.retain(|modifier| !rejected.contains(&(*fourcc, *modifier)));
+    }
+    self.dmabuf_offer.retain(|(_, _, modifiers)| !modifiers.is_empty());
+  }
+
+  /// The EnumFormat params for a `max_fps` cap: every DMA-BUF format with
+  /// its importable modifiers first, then SHM.
+  fn enum_formats(&self, max_fps: u32) -> Vec<Vec<u8>> {
+    self
+      .dmabuf_offer
+      .iter()
+      .map(|(format, _, modifiers)| dmabuf_enum_format(*format, modifiers, max_fps))
+      .chain([shm_enum_format(max_fps)])
+      .collect()
   }
 
   /// Retires the node: the pool stops handing it out before readers and
@@ -605,11 +816,12 @@ impl Worker {
     });
   }
 
-  /// Takes the Format the producer fixated. A Format the worker cannot read
-  /// retires the node: no frame of it could be copied.
+  /// Takes the Format the producer fixated; true when the consumer answers it
+  /// with [`Self::buffer_params`]. A Format the worker cannot read retires
+  /// the node: no frame of it could be copied.
   fn on_format(&mut self, param: &Pod) -> bool {
     match self.read_format(param) {
-      Ok(()) => true,
+      Ok(fixated) => fixated,
       Err(reason) => {
         self.fail(reason);
         false
@@ -617,7 +829,18 @@ impl Worker {
     }
   }
 
-  fn read_format(&mut self, param: &Pod) -> Result<(), String> {
+  /// The params the consumer answers a fixated Format with: Buffers for its
+  /// memory type and the metas it reads.
+  fn buffer_params(&self) -> [Vec<u8>; 3] {
+    [
+      buffers_param(self.memory == Memory::DmaBuf),
+      meta_param(spa::sys::SPA_META_Header, std::mem::size_of::<spa::sys::spa_meta_header>()),
+      meta_param(spa::sys::SPA_META_VideoCrop, std::mem::size_of::<spa::sys::spa_meta_region>()),
+    ]
+  }
+
+  /// Ok(false) for a Format whose modifier the producer has not fixated yet.
+  fn read_format(&mut self, param: &Pod) -> Result<bool, String> {
     use spa::param::format::{MediaSubtype, MediaType};
     let (media_type, media_subtype) =
       spa::param::format_utils::parse_format(param).map_err(|error| format!("failed to parse the PipeWire stream format: {error}"))?;
@@ -626,6 +849,28 @@ impl Worker {
     }
     let mut format = spa::param::video::VideoInfoRaw::default();
     format.parse(param).map_err(|error| format!("failed to parse PipeWire raw video format: {error}"))?;
+    self.memory = match format_modifier(param) {
+      FormatModifier::None => Memory::Shm,
+      FormatModifier::Fixated(_) => Memory::DmaBuf,
+      // NOTICE(linux-dmabuf-fixation): DONT_FIXATE makes the producer
+      // allocate, fixate and re-announce the Format; consumers only parse
+      // the result (https://docs.pipewire.org/devel/page_dma_buf.html), as
+      // mutter and xdg-desktop-portal-wlr do (`xdpw
+      // pipewire_screencast.c:439-499`). A Format that still lists modifiers
+      // is that first step: wait for the fixated one. The original branch
+      // fixated on the consumer side instead, which is a renegotiation (see
+      // NOTICE(xdpw-renegotiation-crash)).
+      FormatModifier::Open(modifiers) => {
+        self.log(&format!("the producer left {} DMA-BUF modifiers open; waiting for its fixated Format", modifiers.len()));
+        return Ok(false);
+      }
+    };
+    if self.memory == Memory::DmaBuf && self.gpu.is_none() {
+      return Err("the producer fixated a DMA-BUF format that was not offered".to_string());
+    }
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.forget_all();
+    }
     self.format = format;
     let max = format.max_framerate();
     let fps = if max.num > 0 && max.denom > 0 {
@@ -635,12 +880,12 @@ impl Worker {
     };
     self.shared.negotiated_fps.store(fps, Ordering::SeqCst);
     self.log_format();
-    Ok(())
+    Ok(true)
   }
 
-  /// The EnumFormat for the current demand, when it differs from the one
+  /// The EnumFormats for the current demand, when it differs from the cap
   /// offered.
-  fn demand_update(&mut self) -> Option<(u32, Vec<u8>)> {
+  fn demand_update(&mut self) -> Option<(u32, Vec<Vec<u8>>)> {
     if !self.producer.renegotiates() {
       return None;
     }
@@ -650,18 +895,24 @@ impl Worker {
     }
     self.offered_fps = fps;
     self.renegotiated_ns = Some(host_monotonic_ns());
-    Some((fps, shm_enum_format(fps)))
+    Some((fps, self.enum_formats(fps)))
   }
 
   fn renegotiating(&self, now_ns: i64) -> bool {
     self.renegotiated_ns.is_some_and(|started| now_ns - started < RENEGOTIATION_GRACE_NS)
   }
 
+  fn log(&self, message: &str) {
+    if std::env::var("AUV_PIPEWIRE_LOG").is_ok_and(|value| value == "1") {
+      eprintln!("auv-driver-linux: PipeWire node {}: {message}", self.shared.node_id);
+    }
+  }
+
   /// Reports the negotiated format on stderr when `AUV_PIPEWIRE_LOG=1`.
   ///
   /// NOTICE(linux-stream-diagnostics): the driver has no log sink; the
-  /// negotiated format and frame-rate cap are otherwise visible only through
-  /// frame sizes and arrival times.
+  /// negotiation outcome (DMA-BUF or SHM, the modifier, why DMA-BUF was not
+  /// offered) is otherwise visible only per frame as the `backend` name.
   fn log_format(&self) {
     if !std::env::var("AUV_PIPEWIRE_LOG").is_ok_and(|value| value == "1") {
       return;
@@ -669,15 +920,19 @@ impl Worker {
     let size = self.format.size();
     let max = self.format.max_framerate();
     eprintln!(
-      "auv-driver-linux: PipeWire node {} negotiated {:?} {}x{} max_framerate={}/{} offered_fps={} producer={:?}",
+      "auv-driver-linux: PipeWire node {} negotiated {:?} {}x{} memory={:?} modifier=0x{:x} max_framerate={}/{} offered_fps={} producer={:?} egl={} dmabuf_unavailable={:?}",
       self.shared.node_id,
       self.format.format(),
       size.width,
       size.height,
+      self.memory,
+      self.format.modifier(),
       max.num,
       max.denom,
       self.offered_fps,
       self.producer,
+      self.gpu.as_ref().map_or("none", GpuCopier::platform),
+      self.dmabuf_unavailable,
     );
   }
 
@@ -715,19 +970,89 @@ impl Worker {
   }
 
   /// A buffer could not be copied. The first failure in a row suspends the
-  /// subscribers; [`MAX_CONSECUTIVE_COPY_FAILURES`] in a row retire the node.
-  /// Either way the screen is no longer reported as unchanged.
+  /// subscribers; [`MAX_CONSECUTIVE_COPY_FAILURES`] in a row retire an SHM
+  /// node, or drop the DMA-BUF modifier ([`Self::reject_dmabuf`]). Either
+  /// way the screen is no longer reported as unchanged.
   fn copy_failed(&mut self, reason: String) {
     self.copy_failures += 1;
     self.shared.hub.discard_latest();
-    if self.copy_failures >= MAX_CONSECUTIVE_COPY_FAILURES {
-      self.fail(format!("{} PipeWire frames in a row could not be copied: {reason}", self.copy_failures));
-    } else if self.copy_failures == 1 {
+    if self.copy_failures == 1 {
       self.notify(|sink| {
         sink.interrupted(StreamInterruption::Suspended {
           reason: format!("a PipeWire frame could not be copied: {reason}"),
         })
       });
+    }
+    if self.copy_failures < MAX_CONSECUTIVE_COPY_FAILURES {
+      return;
+    }
+    let reason = format!("{} PipeWire frames in a row could not be copied: {reason}", self.copy_failures);
+    match self.memory {
+      Memory::Shm => self.fail(reason),
+      Memory::DmaBuf => self.reject_dmabuf(reason),
+    }
+  }
+
+  /// Gives up on the negotiated DMA-BUF modifier after persistent import or
+  /// copy failures. It is not offered again in this process.
+  ///
+  /// A producer that renegotiates gets the smaller offer on the live stream
+  /// (OBS does the same, `obs pipewire.c:520-562`): another modifier, or SHM
+  /// once none is left. Subscribers stay suspended until a frame arrives.
+  /// A wlroots node cannot renegotiate (NOTICE(xdpw-renegotiation-crash)),
+  /// so it is retired as lost; the node the pool opens next offers the
+  /// smaller set.
+  fn reject_dmabuf(&mut self, reason: String) {
+    let fourcc = DMABUF_FORMATS.iter().find(|(format, _)| *format == self.format.format()).map(|&(_, fourcc)| fourcc);
+    if let Some(fourcc) = fourcc {
+      rejected_modifiers().insert((fourcc, self.format.modifier()));
+    }
+    self.drop_rejected_modifiers();
+    if fourcc.is_none() || !self.producer.renegotiates() {
+      self.fail(reason);
+      return;
+    }
+    self.copy_failures = 0;
+    self.offer_changed = true;
+    self.renegotiated_ns = Some(host_monotonic_ns());
+  }
+
+  /// Consumers hold every GPU frame, so a new frame was dropped. The first
+  /// drop suspends the subscribers and discards the hub's stale frame (which
+  /// may free a texture); the next copied frame ends the suspension.
+  fn held_back(&mut self) {
+    if std::mem::replace(&mut self.held_back, true) {
+      return;
+    }
+    self.shared.hub.discard_latest();
+    self.notify(|sink| {
+      sink.interrupted(StreamInterruption::Suspended {
+        reason: format!("consumers hold all {MAX_GPU_FRAMES} GPU frames of the PipeWire stream"),
+      })
+    });
+  }
+
+  /// Answers the read-backs GPU frames queued. Releases go first, so the
+  /// pool count is current.
+  fn serve_gpu(&mut self) {
+    self.serve_gpu_releases();
+    let reads = std::mem::take(&mut self.shared.gpu_requests().reads);
+    for read in reads {
+      let result = match self.gpu.as_mut() {
+        Some(gpu) => gpu.read_rgba(read.texture, read.size),
+        None => Err(backend("the PipeWire stream has no GPU context")),
+      };
+      let _ = read.reply.send(result);
+    }
+  }
+
+  /// Returns the textures of dropped GPU frames to the pool.
+  fn serve_gpu_releases(&mut self) {
+    let released = std::mem::take(&mut self.shared.gpu_requests().released);
+    if let Some(gpu) = self.gpu.as_mut() {
+      for texture in released {
+        gpu.release(texture);
+      }
     }
   }
 
@@ -742,7 +1067,7 @@ impl Worker {
   /// ScreenCaptureKit's `idle` status). The compositor's own pipeline delay
   /// (draw → consumer 16–25 ms p50 on GNOME in the probe) is not subtracted.
   fn heartbeat(&self) {
-    if !self.liveness.streaming || self.stopping || self.copy_failures > 0 {
+    if !self.liveness.streaming || self.stopping || self.copy_failures > 0 || self.held_back {
       return;
     }
     let Some(last) = self.last_frame_ns else {
@@ -801,24 +1126,21 @@ impl Worker {
       return BufferContent::Failed("the buffer has no data planes".to_string());
     }
     // SAFETY: `datas` holds `n_datas` entries with valid chunks.
-    let data = unsafe { &*spa_buffer.datas };
-    let chunk = unsafe { &*data.chunk };
-    if chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 {
+    let datas = unsafe { std::slice::from_raw_parts(spa_buffer.datas, spa_buffer.n_datas as usize) };
+    // SAFETY: every data plane has a valid chunk.
+    if datas.iter().any(|data| unsafe { &*data.chunk }.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0) {
       return BufferContent::Skipped;
     }
+    let data = &datas[0];
+    // SAFETY: as above.
+    let chunk = unsafe { &*data.chunk };
     // NOTICE: every content buffer in the 2026-10-22 probe runs (GNOME and
-    // wlroots) had a non-zero chunk size; mutter sends size 0 for SHM buffers
-    // that only carry metadata.
+    // wlroots, SHM and DMA-BUF) had a non-zero chunk size; mutter sends size
+    // 0 for buffers that only carry metadata. DMA-BUF producers that do not
+    // track the size write a fake non-zero one (xdpw 9, niri 1), so only 0
+    // is read.
     if chunk.size == 0 {
       return BufferContent::Unchanged;
-    }
-    if data.type_ != spa::sys::SPA_DATA_MemFd && data.type_ != spa::sys::SPA_DATA_MemPtr {
-      // TODO(linux-stream-dmabuf): only SHM is offered, so another memory
-      // type is a producer that ignored the Buffers param.
-      return BufferContent::Failed(format!("unexpected PipeWire buffer data type {}", data.type_));
-    }
-    if data.data.is_null() {
-      return BufferContent::Failed("the SHM buffer is not memory-mapped".to_string());
     }
     let (source_time_ns, source_kind) = source_time(self.producer, pts, arrival);
     // A source time already delivered is the same frame.
@@ -827,13 +1149,31 @@ impl Worker {
     }
     let size = self.format.size();
     let content = content_rect(size.width, size.height, crop);
-    // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data.data`.
-    let source = unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
-    let (bytes, layout) =
-      match FrameLayout::new(self.format, chunk.offset, chunk.stride, source.len()).and_then(|layout| layout.copy_region(source, content)) {
-        Ok(copy) => copy,
-        Err(error) => return BufferContent::Failed(error.to_string()),
-      };
+    let (pixels, backend_name): (Arc<dyn FramePixels>, _) = match data.type_ {
+      spa::sys::SPA_DATA_DmaBuf => {
+        self.serve_gpu_releases();
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.textures_in_use() >= MAX_GPU_FRAMES) {
+          return BufferContent::HeldBack;
+        }
+        match self.copy_dmabuf(datas, content) {
+          Ok(pixels) => (pixels, DMABUF_BACKEND),
+          Err(reason) => return BufferContent::Failed(reason),
+        }
+      }
+      spa::sys::SPA_DATA_MemFd | spa::sys::SPA_DATA_MemPtr => {
+        if data.data.is_null() {
+          return BufferContent::Failed("the SHM buffer is not memory-mapped".to_string());
+        }
+        // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data.data`.
+        let source = unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
+        match FrameLayout::new(self.format, chunk.offset, chunk.stride, source.len()).and_then(|layout| layout.copy_region(source, content))
+        {
+          Ok((bytes, layout)) => (Arc::new(ShmPixels { bytes, layout }), SHM_BACKEND),
+          Err(error) => return BufferContent::Failed(error.to_string()),
+        }
+      }
+      other => return BufferContent::Failed(format!("unexpected PipeWire buffer data type {other}")),
+    };
     self.last_source_time = source_time_ns.or(self.last_source_time);
     self.sequence += 1;
     let full = self.shared.bounds;
@@ -859,9 +1199,46 @@ impl Worker {
       bounds,
       scale_factor,
       origin: Some(Position::in_screen(ScreenPoint::from(bounds.origin))),
-      backend: SHM_BACKEND.to_string(),
-      pixels: Arc::new(ShmPixels { bytes, layout }),
+      backend: backend_name.to_string(),
+      pixels,
     })
+  }
+
+  /// Copies the `content` of a DMA-BUF buffer into an owned GPU texture.
+  fn copy_dmabuf(&mut self, datas: &[spa::sys::spa_data], content: PixelRect) -> Result<Arc<dyn FramePixels>, String> {
+    let fourcc = DMABUF_FORMATS.iter().find(|(format, _)| *format == self.format.format()).map(|&(_, fourcc)| fourcc);
+    let (Some(gpu), Some(fourcc)) = (self.gpu.as_mut(), fourcc) else {
+      return Err(format!("a DMA-BUF buffer of {:?} that was not offered", self.format.format()));
+    };
+    let planes = datas
+      .iter()
+      .map(|data| {
+        // SAFETY: every data plane has a valid chunk.
+        let chunk = unsafe { &*data.chunk };
+        DmabufPlane {
+          fd: data.fd,
+          offset: chunk.offset,
+          stride: chunk.stride.max(0) as u32,
+        }
+      })
+      .collect::<Vec<_>>();
+    let size = self.format.size();
+    let layout = DmabufLayout {
+      width: size.width,
+      height: size.height,
+      fourcc,
+      // A DMA-BUF Format always carries the fixated modifier (0 is LINEAR).
+      modifier: self.format.modifier(),
+    };
+    match gpu.copy(&planes, layout, content) {
+      Ok(texture) => Ok(Arc::new(GpuPixels {
+        texture,
+        shared: Arc::downgrade(&self.shared),
+        commands: self.commands.clone(),
+        worker: thread::current().id(),
+      })),
+      Err(error) => Err(error.to_string()),
+    }
   }
 }
 
@@ -883,13 +1260,17 @@ fn frame_for(frame: &Arc<StreamFrame>, resolution: CaptureResolution) -> StreamF
 fn run_worker(
   fd: OwnedFd,
   shared: Arc<Shared>,
+  command_sender: pw::channel::Sender<Command>,
   commands: pw::channel::Receiver<Command>,
   ready: &mpsc::SyncSender<Result<(), String>>,
 ) -> DriverResult<()> {
   let worker = Rc::new(RefCell::new(Worker::new(
     Arc::clone(&shared),
+    command_sender,
     Producer::from_desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
   )));
+  // The GL context becomes current on this thread, which owns it from here on.
+  worker.borrow_mut().open_gpu();
   let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|error| backend(format!("failed to create PipeWire mainloop: {error}")))?;
   let context =
     pw::context::ContextBox::new(mainloop.loop_(), None).map_err(|error| backend(format!("failed to create PipeWire context: {error}")))?;
@@ -952,13 +1333,21 @@ fn run_worker(
       if id != spa::param::ParamType::Format.as_raw() || !worker.borrow_mut().on_format(param) {
         return;
       }
-      let params = [
-        shm_buffers_param(),
-        meta_param(spa::sys::SPA_META_Header, std::mem::size_of::<spa::sys::spa_meta_header>()),
-        meta_param(spa::sys::SPA_META_VideoCrop, std::mem::size_of::<spa::sys::spa_meta_region>()),
-      ];
+      let params = worker.borrow().buffer_params();
       let mut params = params.iter().filter_map(|pod| Pod::from_bytes(pod)).collect::<Vec<_>>();
       let _ = stream.update_params(&mut params);
+    })
+    .remove_buffer(|_, worker, buffer| {
+      // SAFETY: PipeWire passes a valid pw_buffer it is about to free.
+      let fd = unsafe {
+        let spa_buffer = &*(*buffer).buffer;
+        (spa_buffer.n_datas > 0 && (*spa_buffer.datas).type_ == spa::sys::SPA_DATA_DmaBuf).then(|| (*spa_buffer.datas).fd)
+      };
+      if let Some(fd) = fd
+        && let Some(gpu) = worker.borrow_mut().gpu.as_mut()
+      {
+        gpu.forget(fd);
+      }
     })
     .process(|stream, worker| {
       let arrival = host_monotonic_ns();
@@ -988,15 +1377,17 @@ fn run_worker(
       match content {
         BufferContent::Frame(frame) => {
           worker.copy_failures = 0;
+          worker.held_back = false;
           worker.last_frame_ns = Some(arrival);
           worker.publish(frame);
         }
         BufferContent::Unchanged => {
-          if worker.copy_failures == 0 {
+          if worker.copy_failures == 0 && !worker.held_back {
             worker.notify(|sink| sink.unchanged(arrival));
           }
         }
         BufferContent::Skipped => {}
+        BufferContent::HeldBack => worker.held_back(),
         BufferContent::Failed(reason) => worker.copy_failed(reason),
       }
     })
@@ -1007,8 +1398,14 @@ fn run_worker(
   // node IDs in favor of `pipewire-serial` plus PW_KEY_TARGET_OBJECT. Keep the
   // current node ID until the minimum portal/PipeWire compatibility boundary
   // is explicitly raised and tested.
-  let enum_format = shm_enum_format(worker.borrow().offered_fps);
-  let mut params = [Pod::from_bytes(&enum_format).ok_or_else(|| backend("failed to build PipeWire raw video format param"))?];
+  let enum_formats = {
+    let worker = worker.borrow();
+    worker.enum_formats(worker.offered_fps)
+  };
+  let mut params = enum_formats
+    .iter()
+    .map(|pod| Pod::from_bytes(pod).ok_or_else(|| backend("failed to build PipeWire raw video format param")))
+    .collect::<DriverResult<Vec<_>>>()?;
   stream
     .connect(
       spa::utils::Direction::Input,
@@ -1026,6 +1423,8 @@ fn run_worker(
     let worker = Rc::clone(&worker);
     move |command| match command {
       Command::DemandChanged => worker.borrow_mut().demand_changed = true,
+      // The loop body serves GPU work after every dispatch.
+      Command::Gpu => {}
       Command::Stop => worker.borrow_mut().stopping = true,
     }
   });
@@ -1044,17 +1443,21 @@ fn run_worker(
     mainloop.loop_().iterate(pw::loop_::Timeout::Infinite);
     let update = {
       let mut worker = worker.borrow_mut();
-      if std::mem::take(&mut worker.demand_changed) && !worker.stopping {
-        worker.demand_update()
-      } else {
-        None
+      worker.serve_gpu();
+      let demand = std::mem::take(&mut worker.demand_changed) && !worker.stopping;
+      let offer = std::mem::take(&mut worker.offer_changed) && !worker.stopping;
+      match demand.then(|| worker.demand_update()).flatten() {
+        Some(update) => Some(update),
+        None if offer => Some((worker.offered_fps, worker.enum_formats(worker.offered_fps))),
+        None => None,
       }
     };
-    if let Some((fps, pod)) = update {
-      let result = match Pod::from_bytes(&pod) {
-        Some(pod) => stream.update_params(&mut [pod]).map_err(|error| error.to_string()),
-        None => Err("invalid EnumFormat pod".to_string()),
-      };
+    if let Some((fps, pods)) = update {
+      let result = pods
+        .iter()
+        .map(|pod| Pod::from_bytes(pod).ok_or_else(|| "invalid EnumFormat pod".to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|mut params| stream.update_params(&mut params).map_err(|error| error.to_string()));
       if let Err(error) = result {
         worker.borrow_mut().fail(format!("failed to offer a {fps} fps cap on the PipeWire stream: {error}"));
       }

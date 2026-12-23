@@ -6,6 +6,12 @@ fn shared() -> Arc<Shared> {
   Arc::new(Shared::new(7, Rect::new(0.0, 0.0, 1.0, 1.0)))
 }
 
+/// A worker state without a thread or PipeWire stream; commands go nowhere.
+fn new_worker(shared: &Arc<Shared>, producer: Producer) -> Worker {
+  let (commands, _receiver) = pw::channel::channel();
+  Worker::new(Arc::clone(shared), commands, producer)
+}
+
 /// A node handle without a worker thread; commands go nowhere.
 fn detached_node(shared: &Arc<Shared>) -> Arc<NodeStream> {
   let (commands, _receiver) = pw::channel::channel();
@@ -97,7 +103,7 @@ fn subscriber(id: u64, max_fps: u32) -> Subscriber {
 #[test]
 fn terminal_failure_marks_the_cached_node_dead() {
   let shared = shared();
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
 
   worker.fail("disconnected".to_string());
 
@@ -120,9 +126,9 @@ fn an_unreadable_format_retires_the_node() {
   let node = detached_node(&shared);
   let sink = Arc::new(RecordingSink::default());
   let _stream = node.subscribe(config(30), sink.clone()).expect("subscribes");
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
   // An EnumFormat-shaped object of the Buffers type: not a video format.
-  let not_a_format = shm_buffers_param();
+  let not_a_format = buffers_param(false);
 
   let accepted = worker.on_format(Pod::from_bytes(&not_a_format).expect("valid pod"));
 
@@ -134,6 +140,11 @@ fn an_unreadable_format_retires_the_node() {
 
 /// A fixated raw video Format, as a producer announces it.
 fn fixated_format(max_fps: u32) -> Vec<u8> {
+  format_pod(max_fps, None)
+}
+
+/// A raw video Format with a modifier property (DMA-BUF).
+fn format_pod(max_fps: u32, modifier: Option<spa::pod::Value>) -> Vec<u8> {
   use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
   use spa::pod::{Object, Property, PropertyFlags, Value};
   use spa::utils::{Fraction, Id, Rectangle, SpaTypes};
@@ -145,7 +156,7 @@ fn fixated_format(max_fps: u32) -> Vec<u8> {
   let object = Object {
     type_: SpaTypes::ObjectParamFormat.as_raw(),
     id: spa::param::ParamType::Format.as_raw(),
-    properties: vec![
+    properties: [
       property(FormatProperties::MediaType, Value::Id(Id(MediaType::Video.as_raw()))),
       property(FormatProperties::MediaSubtype, Value::Id(Id(MediaSubtype::Raw.as_raw()))),
       property(FormatProperties::VideoFormat, Value::Id(Id(spa::param::video::VideoFormat::BGRx.as_raw()))),
@@ -164,7 +175,14 @@ fn fixated_format(max_fps: u32) -> Vec<u8> {
           denom: 1,
         }),
       ),
-    ],
+    ]
+    .into_iter()
+    .chain(modifier.map(|value| Property {
+      key: spa::sys::SPA_FORMAT_VIDEO_modifier,
+      flags: PropertyFlags::MANDATORY,
+      value,
+    }))
+    .collect(),
   };
   spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).unwrap().0.into_inner()
 }
@@ -172,7 +190,7 @@ fn fixated_format(max_fps: u32) -> Vec<u8> {
 #[test]
 fn a_raw_video_format_records_its_frame_rate_cap() {
   let shared = shared();
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
   let format = fixated_format(60);
 
   assert!(worker.on_format(Pod::from_bytes(&format).expect("valid pod")));
@@ -201,7 +219,7 @@ fn persistent_copy_failures_surface_as_an_interruption_not_unchanged() {
   let node = detached_node(&shared);
   let sink = Arc::new(RecordingSink::default());
   let _stream = node.subscribe(config(60), sink.clone()).expect("subscribes");
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
   worker.liveness.streaming();
   worker.publish(unit_frame(1));
   worker.last_frame_ns = Some(1);
@@ -233,7 +251,7 @@ fn a_quiet_streaming_node_reports_unchanged_only_after_its_first_frame() {
   let node = detached_node(&shared);
   let sink = Arc::new(RecordingSink::default());
   let _stream = node.subscribe(config(10), sink.clone()).expect("subscribes");
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
   worker.liveness.streaming();
 
   worker.heartbeat();
@@ -280,7 +298,7 @@ fn a_sink_that_stops_its_own_stream_inside_a_callback_does_not_deadlock() {
     frames: AtomicUsize::new(0),
   });
   *sink.stream.lock().unwrap() = Some(node.subscribe(config(60), sink.clone()).expect("subscribes"));
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
 
   worker.publish(unit_frame(1));
   worker.publish(unit_frame(1_000_000_000));
@@ -324,7 +342,7 @@ fn stopping_a_stream_from_another_thread_waits_for_a_callback_in_flight() {
   let worker_shared = Arc::clone(&shared);
   let worker = thread::spawn(move || {
     let _ = worker_shared.worker_thread.set(thread::current().id());
-    Worker::new(worker_shared, Producer::Unknown).publish(unit_frame(1));
+    new_worker(&worker_shared, Producer::Unknown).publish(unit_frame(1));
   });
   entered_receiver.recv().expect("the callback started");
 
@@ -416,7 +434,7 @@ fn producer_follows_the_current_desktop() {
 #[test]
 fn the_frame_rate_cap_follows_subscriber_demand() {
   let shared = shared();
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let mut worker = new_worker(&shared, Producer::Unknown);
   assert!(worker.demand_update().is_none(), "the idle cap is already offered");
 
   shared.subscribers().entries.extend([subscriber(1, 30), subscriber(2, 60)]);
@@ -442,7 +460,7 @@ fn the_frame_rate_cap_follows_subscriber_demand() {
 #[test]
 fn a_wlroots_node_keeps_one_fixed_cap_whatever_the_demand() {
   let shared = shared();
-  let mut worker = Worker::new(Arc::clone(&shared), Producer::Wlroots);
+  let mut worker = new_worker(&shared, Producer::Wlroots);
   assert_eq!(worker.offered_fps, FIXED_MAX_FPS);
   assert_eq!(shared.negotiated_fps.load(Ordering::SeqCst), FIXED_MAX_FPS);
 
@@ -454,7 +472,7 @@ fn a_wlroots_node_keeps_one_fixed_cap_whatever_the_demand() {
 #[test]
 fn the_heartbeat_runs_only_while_a_capture_stream_subscribes() {
   let shared = shared();
-  let worker = Worker::new(Arc::clone(&shared), Producer::Unknown);
+  let worker = new_worker(&shared, Producer::Unknown);
   assert_eq!(worker.heartbeat_period(), None);
 
   shared.subscribers().entries.push(subscriber(1, 60));
@@ -625,4 +643,218 @@ fn a_pause_before_streaming_is_not_reported() {
 
   assert!(!liveness.paused(false));
   assert!(!liveness.streaming());
+}
+
+/// A worker that offers BGRx DMA-BUF with `modifiers` (no EGL behind it).
+fn dmabuf_worker(shared: &Arc<Shared>, producer: Producer, modifiers: Vec<u64>) -> Worker {
+  let mut worker = new_worker(shared, producer);
+  worker.dmabuf_offer = vec![(spa::param::video::VideoFormat::BGRx, DMABUF_FORMATS[0].1, modifiers)];
+  worker.dmabuf_unavailable = None;
+  worker
+}
+
+fn offered_modifiers(pod: &[u8]) -> Option<spa::pod::Value> {
+  match spa::pod::deserialize::PodDeserializer::deserialize_any_from(pod) {
+    Ok((_, spa::pod::Value::Object(object))) => {
+      object.properties.into_iter().find(|property| property.key == spa::sys::SPA_FORMAT_VIDEO_modifier).map(|property| property.value)
+    }
+    other => panic!("expected an EnumFormat object, got {other:?}"),
+  }
+}
+
+#[test]
+fn dmabuf_is_offered_before_the_shm_fallback() {
+  let shared = shared();
+  let worker = dmabuf_worker(&shared, Producer::Unknown, vec![0x0300_0000_0060_6014]);
+
+  let formats = worker.enum_formats(30);
+
+  assert_eq!(formats.len(), 2);
+  assert_eq!(offered_modifiers(&formats[0]), Some(spa::pod::Value::Long(0x0300_0000_0060_6014)));
+  assert_eq!(offered_modifiers(&formats[1]), None, "SHM stays the last offer");
+}
+
+#[test]
+fn without_an_egl_importer_only_shm_is_offered() {
+  let shared = shared();
+  let worker = new_worker(&shared, Producer::Unknown);
+
+  let formats = worker.enum_formats(30);
+
+  assert_eq!(formats.len(), 1);
+  assert_eq!(offered_modifiers(&formats[0]), None);
+}
+
+#[test]
+fn a_format_that_leaves_the_modifier_open_waits_for_the_producer_to_fixate_it() {
+  let shared = shared();
+  let mut worker = dmabuf_worker(&shared, Producer::Unknown, vec![7, 9]);
+  let open = format_pod(
+    60,
+    Some(spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(spa::utils::Choice(
+      spa::utils::ChoiceFlags::empty(),
+      spa::utils::ChoiceEnum::Enum {
+        default: 7,
+        alternatives: vec![7, 9],
+      },
+    )))),
+  );
+
+  assert!(!worker.on_format(Pod::from_bytes(&open).expect("valid pod")), "no Buffers answer before fixation");
+  assert!(node_alive(&shared), "an unfixated Format is a negotiation step, not a failure");
+}
+
+#[test]
+fn a_dmabuf_format_that_was_not_offered_retires_the_node() {
+  let shared = shared();
+  let mut worker = new_worker(&shared, Producer::Unknown);
+  let dmabuf = format_pod(60, Some(spa::pod::Value::Long(0)));
+
+  assert!(!worker.on_format(Pod::from_bytes(&dmabuf).expect("valid pod")));
+  assert!(!node_alive(&shared));
+}
+
+/// Feeds `MAX_CONSECUTIVE_COPY_FAILURES` DMA-BUF copy failures of a BGRx
+/// buffer with `modifier` to a streaming worker.
+fn fail_dmabuf_copies(worker: &mut Worker, modifier: u64) {
+  worker.memory = Memory::DmaBuf;
+  worker.format.set_format(spa::param::video::VideoFormat::BGRx);
+  worker.format.set_modifier(modifier);
+  worker.liveness.streaming();
+  for _ in 0..MAX_CONSECUTIVE_COPY_FAILURES {
+    worker.copy_failed("eglCreateImageKHR could not import DMA-BUF".to_string());
+  }
+}
+
+// ROOT CAUSE:
+//
+// If DMA-BUF frames kept failing to import, the original branch dropped them
+// as skipped while the heartbeat reported "unchanged", so a broken GPU path
+// looked like a static screen and the stream never recovered.
+//
+// The fix suspends subscribers on the first failure and, after a few in a
+// row, drops the modifier and offers the rest (SHM last) on the live stream.
+#[test]
+fn persistent_dmabuf_import_failures_fall_back_to_the_remaining_offer() {
+  // A modifier no other test uses: the rejection is process-wide.
+  const BROKEN: u64 = 0x00ab_0000_0000_0001;
+  let shared = shared();
+  let node = detached_node(&shared);
+  let sink = Arc::new(RecordingSink::default());
+  let _stream = node.subscribe(config(60), sink.clone()).expect("subscribes");
+  let mut worker = dmabuf_worker(&shared, Producer::Unknown, vec![BROKEN]);
+
+  fail_dmabuf_copies(&mut worker, BROKEN);
+
+  assert!(node.is_alive(), "a renegotiating producer keeps the node");
+  assert!(worker.offer_changed, "the smaller offer goes out on the live stream");
+  assert!(worker.dmabuf_offer.is_empty());
+  let formats = worker.enum_formats(60);
+  assert_eq!(formats.len(), 1);
+  assert_eq!(offered_modifiers(&formats[0]), None, "only SHM is left");
+  assert!(matches!(sink.interruptions.lock().unwrap().as_slice(), [StreamInterruption::Suspended { .. }]));
+  worker.heartbeat();
+  assert_eq!(sink.unchanged.load(Ordering::SeqCst), 0);
+  assert!(rejected_modifiers().contains(&(DMABUF_FORMATS[0].1, BROKEN)));
+  let mut reopened = dmabuf_worker(&shared, Producer::Unknown, vec![BROKEN, 0]);
+  reopened.drop_rejected_modifiers();
+  assert_eq!(reopened.dmabuf_offer[0].2, vec![0], "a later node does not offer the rejected modifier");
+}
+
+#[test]
+fn persistent_dmabuf_import_failures_retire_a_wlroots_node_that_cannot_renegotiate() {
+  const BROKEN: u64 = 0x00ab_0000_0000_0002;
+  let shared = shared();
+  let node = detached_node(&shared);
+  let sink = Arc::new(RecordingSink::default());
+  let _stream = node.subscribe(config(60), sink.clone()).expect("subscribes");
+  let mut worker = dmabuf_worker(&shared, Producer::Wlroots, vec![BROKEN]);
+
+  fail_dmabuf_copies(&mut worker, BROKEN);
+
+  assert!(!node.is_alive());
+  assert!(!worker.offer_changed, "NOTICE(xdpw-renegotiation-crash): no renegotiation on wlroots");
+  let interruptions = sink.interruptions.lock().unwrap();
+  assert!(matches!(&interruptions[1], StreamInterruption::Lost { reason } if reason.contains("eglCreateImageKHR")));
+  assert!(rejected_modifiers().contains(&(DMABUF_FORMATS[0].1, BROKEN)), "the reopened node offers SHM");
+}
+
+#[test]
+fn a_full_gpu_frame_pool_suspends_once_and_is_not_reported_as_unchanged() {
+  let shared = shared();
+  let node = detached_node(&shared);
+  let sink = Arc::new(RecordingSink::default());
+  let _stream = node.subscribe(config(60), sink.clone()).expect("subscribes");
+  let mut worker = new_worker(&shared, Producer::Unknown);
+  worker.liveness.streaming();
+  worker.publish(unit_frame(1));
+  worker.last_frame_ns = Some(host_monotonic_ns() - 1_000_000_000);
+
+  worker.held_back();
+  worker.held_back();
+  worker.heartbeat();
+
+  assert_eq!(sink.interruptions.lock().unwrap().len(), 1);
+  assert_eq!(sink.unchanged.load(Ordering::SeqCst), 0);
+  assert!(shared.hub.wait_fresh(Duration::ZERO, Duration::from_millis(1)).is_err(), "the stale frame is discarded");
+  assert!(node.is_alive(), "consumers holding frames is not a stream failure");
+}
+
+fn gpu_pixels(shared: &Arc<Shared>) -> GpuPixels {
+  let (commands, _receiver) = pw::channel::channel();
+  GpuPixels {
+    texture: 3,
+    shared: Arc::downgrade(shared),
+    commands,
+    worker: thread::current().id(),
+  }
+}
+
+#[test]
+fn dropping_a_gpu_frame_queues_its_texture_for_release() {
+  let shared = shared();
+
+  drop(gpu_pixels(&shared));
+
+  assert_eq!(shared.gpu_requests().released, vec![3]);
+}
+
+// ROOT CAUSE:
+//
+// If the worker exited while a GPU read-back was queued, the read waited the
+// full 5 s timeout: the queued command kept its reply channel open.
+//
+// The fix keeps reads in a queue the exiting worker closes, which drops the
+// reply channels and fails every pending and later read at once.
+#[test]
+fn a_gpu_read_fails_at_once_when_the_worker_exits() {
+  let shared = shared();
+  let mut pixels = gpu_pixels(&shared);
+  // Not the worker thread, so the read is queued.
+  pixels.worker = thread::spawn(|| thread::current().id()).join().unwrap();
+  let reader = {
+    let started = Instant::now();
+    thread::spawn(move || (pixels.read(None).map(|_| ()), started))
+  };
+  while shared.gpu_requests().reads.is_empty() {
+    thread::yield_now();
+  }
+
+  shared.close_gpu();
+
+  let (result, started) = reader.join().unwrap();
+  assert!(result.is_err());
+  assert!(started.elapsed() < GPU_READ_TIMEOUT, "the read did not wait for the timeout");
+  let later = gpu_pixels(&shared);
+  assert!(thread::spawn(move || later.read(None).is_err()).join().unwrap());
+}
+
+#[test]
+fn a_gpu_frame_cannot_be_read_on_the_worker_thread() {
+  let shared = shared();
+
+  let error = gpu_pixels(&shared).read(None).expect_err("reading on the worker would wait on itself");
+
+  assert!(error.to_string().contains("capture thread"));
+  assert!(shared.gpu_requests().reads.is_empty());
 }
