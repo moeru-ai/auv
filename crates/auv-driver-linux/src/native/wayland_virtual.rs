@@ -1,0 +1,494 @@
+//! 基于 `zwlr_virtual_pointer_v1` 与 `zwp_virtual_keyboard_v1` 的 Wayland 前台输入后端。
+//!
+//! 用于 niri 等未实现 `RemoteDesktop` portal / EIS 但提供 wlr 虚拟键鼠协议的合成器。
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use auv_driver_common::error::DriverResult;
+use auv_driver_common::geometry::{Point, Rect};
+use auv_driver_common::input::{Click, MouseButton, Scroll};
+use evdev::KeyCode;
+use wayland_client::{
+  Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+  globals::{GlobalListContents, registry_queue_init},
+  protocol::{
+    wl_keyboard,
+    wl_output::WlOutput,
+    wl_pointer::{self, AxisSource},
+    wl_registry,
+    wl_seat::WlSeat,
+  },
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+  zxdg_output_manager_v1::ZxdgOutputManagerV1,
+  zxdg_output_v1::{self, ZxdgOutputV1},
+};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+  zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+  zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+use xkbcommon::xkb;
+
+use crate::error::{backend, invalid_input};
+use crate::input::{combine_release, with_held_keys};
+use crate::native::keymap::Keymap;
+
+const EXTENT: u32 = 65_535;
+const POINTER_SETTLE_DURATION: Duration = Duration::from_millis(20);
+const CLICK_PRESS_DURATION: Duration = Duration::from_millis(34);
+const BUTTON_LEFT: u32 = 0x110;
+const BUTTON_RIGHT: u32 = 0x111;
+const BUTTON_MIDDLE: u32 = 0x112;
+/// `wl_pointer::axis_discrete` 的标准每格像素步长（与 libinput/wlroots 约定一致）。
+const AXIS_VALUE_PER_NOTCH: f64 = 15.0;
+
+#[derive(Default)]
+struct State {
+  outputs: Vec<OutputInfo>,
+}
+
+struct OutputInfo {
+  wl_output: WlOutput,
+  logical_position: Option<(i32, i32)>,
+  logical_size: Option<(i32, i32)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+  fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {
+  }
+}
+delegate_noop!(State: ignore WlSeat);
+delegate_noop!(State: ignore WlOutput);
+delegate_noop!(State: ignore ZxdgOutputManagerV1);
+delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
+delegate_noop!(State: ignore ZwlrVirtualPointerV1);
+delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
+delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
+
+impl Dispatch<ZxdgOutputV1, usize> for State {
+  fn event(state: &mut Self, _: &ZxdgOutputV1, event: zxdg_output_v1::Event, index: &usize, _: &Connection, _: &QueueHandle<Self>) {
+    let Some(output) = state.outputs.get_mut(*index) else {
+      return;
+    };
+    match event {
+      zxdg_output_v1::Event::LogicalPosition { x, y } => output.logical_position = Some((x, y)),
+      zxdg_output_v1::Event::LogicalSize { width, height } => output.logical_size = Some((width, height)),
+      _ => {}
+    }
+  }
+}
+
+struct PointerTarget {
+  rect: Rect,
+  pointer: ZwlrVirtualPointerV1,
+}
+
+pub(crate) struct InputSession {
+  // 必须保持 Connection 存活，否则合成器会在断连时销毁所有虚拟键鼠对象。
+  connection: Connection,
+  queue: EventQueue<State>,
+  state: State,
+  pointers: Vec<PointerTarget>,
+  keyboard: ZwpVirtualKeyboardV1,
+  keymap: Keymap,
+  xkb_state: xkb::State,
+  held_keys: HashSet<KeyCode>,
+  held_buttons: Vec<(u32, usize)>,
+  wheel_remainder: (f64, f64),
+  started_at: Instant,
+}
+
+// `wayland_client::Connection` 和代理对象本身是 Send；`xkb::State` 仅在
+// `InputSession` 被 `Mutex<InputSession>` 独占访问时使用，不会跨线程并发共享。
+unsafe impl Send for InputSession {}
+
+impl std::fmt::Debug for InputSession {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.debug_struct("WaylandVirtualInputSession").field("outputs", &self.pointers.len()).finish_non_exhaustive()
+  }
+}
+
+impl InputSession {
+  pub fn open() -> DriverResult<Self> {
+    let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland compositor: {error}")))?;
+    let (globals, mut queue) =
+      registry_queue_init::<State>(&connection).map_err(|error| backend(format!("initialize Wayland registry: {error}")))?;
+    let qh = queue.handle();
+    let seat: WlSeat = globals.bind(&qh, 1..=9, ()).map_err(|error| backend(format!("bind wl_seat: {error}")))?;
+    let pointer_manager: ZwlrVirtualPointerManagerV1 =
+      globals.bind(&qh, 1..=2, ()).map_err(|error| backend(format!("bind zwlr_virtual_pointer_manager_v1: {error}")))?;
+    let keyboard_manager: ZwpVirtualKeyboardManagerV1 =
+      globals.bind(&qh, 1..=1, ()).map_err(|error| backend(format!("bind zwp_virtual_keyboard_manager_v1: {error}")))?;
+    let output_manager: ZxdgOutputManagerV1 =
+      globals.bind(&qh, 1..=3, ()).map_err(|error| backend(format!("bind zxdg_output_manager_v1: {error}")))?;
+
+    let mut state = State::default();
+    for global in globals.contents().clone_list().into_iter().filter(|global| global.interface == "wl_output") {
+      state.outputs.push(OutputInfo {
+        wl_output: globals.registry().bind::<WlOutput, _, _>(global.name, global.version.min(4), &qh, ()),
+        logical_position: None,
+        logical_size: None,
+      });
+    }
+    if state.outputs.is_empty() {
+      return Err(backend("Wayland compositor advertised no outputs"));
+    }
+
+    let xdg_outputs = state
+      .outputs
+      .iter()
+      .enumerate()
+      .map(|(index, output)| output_manager.get_xdg_output(&output.wl_output, &qh, index))
+      .collect::<Vec<_>>();
+    queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland xdg-output geometry: {error}")))?;
+    for xdg_output in xdg_outputs {
+      xdg_output.destroy();
+    }
+
+    let mut rects = Vec::with_capacity(state.outputs.len());
+    for output in &state.outputs {
+      let (x, y) = output.logical_position.ok_or_else(|| backend("Wayland output is missing logical_position"))?;
+      let (width, height) = output.logical_size.ok_or_else(|| backend("Wayland output is missing logical_size"))?;
+      if width <= 0 || height <= 0 {
+        return Err(backend(format!("Wayland output has invalid logical size {width}x{height}")));
+      }
+      rects.push(Rect::new(f64::from(x), f64::from(y), f64::from(width), f64::from(height)));
+    }
+
+    let pointers = if pointer_manager.version() >= 2 {
+      state
+        .outputs
+        .iter()
+        .zip(rects)
+        .map(|(output, rect)| PointerTarget {
+          rect,
+          pointer: pointer_manager.create_virtual_pointer_with_output(Some(&seat), Some(&output.wl_output), &qh, ()),
+        })
+        .collect()
+    } else {
+      let union = union_rect(&rects).ok_or_else(|| backend("Wayland output geometry is empty"))?;
+      vec![PointerTarget {
+        rect: union,
+        pointer: pointer_manager.create_virtual_pointer(Some(&seat), &qh, ()),
+      }]
+    };
+
+    let xkb_text = Keymap::load_xkb_text()?;
+    let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let xkb_keymap = xkb::Keymap::new_from_string(&xkb_context, xkb_text.clone(), xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)
+      .ok_or_else(|| backend("compositor returned an invalid XKB keymap"))?;
+    let xkb_state = xkb::State::new(&xkb_keymap);
+    let keymap = Keymap::from_xkb_text(&xkb_text)?;
+
+    let keyboard = keyboard_manager.create_virtual_keyboard(&seat, &qh, ());
+    // 合成器侧 xkbcommon 要求 keymap 以 NUL 结尾且 size 包含该字节。
+    let mut bytes = xkb_text.into_bytes();
+    bytes.push(0);
+    let keymap_fd = write_memfd(c"auv-vk", &bytes)?;
+    keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, keymap_fd.as_fd(), bytes.len() as u32);
+    queue.roundtrip(&mut state).map_err(|error| backend(format!("upload virtual keyboard keymap: {error}")))?;
+
+    Ok(Self {
+      connection,
+      queue,
+      state,
+      pointers,
+      keyboard,
+      keymap,
+      xkb_state,
+      held_keys: HashSet::new(),
+      held_buttons: Vec::new(),
+      wheel_remainder: (0.0, 0.0),
+      started_at: Instant::now(),
+    })
+  }
+
+  fn time_ms(&self) -> u32 {
+    self.started_at.elapsed().as_millis() as u32
+  }
+
+  fn roundtrip(&mut self) -> DriverResult<()> {
+    self.queue.roundtrip(&mut self.state).map_err(|error| backend(format!("Wayland virtual input roundtrip: {error}")))?;
+    Ok(())
+  }
+
+  pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
+    let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
+    let (index, x, y) = map_point_to_output(&rects, point)?;
+    let time = self.time_ms();
+    let pointer = &self.pointers[index].pointer;
+    pointer.motion_absolute(time, x, y, EXTENT, EXTENT);
+    pointer.frame();
+    self.roundtrip()
+  }
+
+  pub fn button(&mut self, point: Point, button: MouseButton, down: bool) -> DriverResult<()> {
+    let code = button_code(button);
+    let index = if down {
+      if self.held_buttons.iter().any(|(held, _)| *held == code) {
+        return Ok(());
+      }
+      let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
+      let (index, _, _) = map_point_to_output(&rects, point)?;
+      self.held_buttons.push((code, index));
+      index
+    } else if let Some(pos) = self.held_buttons.iter().position(|(held, _)| *held == code) {
+      // 跨屏拖拽时 release 必须发回按下时的输出指针，避免原输出卡住按下状态。
+      self.held_buttons.remove(pos).1
+    } else {
+      return Ok(());
+    };
+    let time = self.time_ms();
+    let pointer = &self.pointers[index].pointer;
+    pointer.button(
+      time,
+      code,
+      if down {
+        wl_pointer::ButtonState::Pressed
+      } else {
+        wl_pointer::ButtonState::Released
+      },
+    );
+    pointer.frame();
+    self.roundtrip()
+  }
+
+  pub fn click_at(&mut self, point: Point, button: MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
+    let count = click.count();
+    if count == 0 {
+      return Err(invalid_input("repeated click count must be greater than zero"));
+    }
+    let interval = click.interval().unwrap_or(Duration::ZERO);
+    let modifier_keys = if modifiers.is_empty() {
+      Vec::new()
+    } else {
+      self.keymap.held_keys(modifiers)?
+    };
+    self.move_to(point)?;
+    thread::sleep(POINTER_SETTLE_DURATION);
+    let session = RefCell::new(self);
+    with_held_keys(
+      &modifier_keys,
+      |key, down| session.borrow_mut().key_transition(key, down),
+      || {
+        for index in 0..count {
+          let press = session.borrow_mut().button(point, button, true);
+          if press.is_ok() {
+            thread::sleep(CLICK_PRESS_DURATION);
+          }
+          let release = session.borrow_mut().button(point, button, false);
+          combine_release(press, release)?;
+          if index + 1 < count && !interval.is_zero() {
+            thread::sleep(interval);
+          }
+        }
+        Ok(())
+      },
+    )
+  }
+
+  pub fn scroll_at(&mut self, point: Point, scroll: Scroll) -> DriverResult<()> {
+    let (notches, remainder) = crate::native::wheel_notches(self.wheel_remainder, scroll)?;
+    let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
+    let (index, x, y) = map_point_to_output(&rects, point)?;
+    let time = self.time_ms();
+    let pointer = &self.pointers[index].pointer;
+    pointer.motion_absolute(time, x, y, EXTENT, EXTENT);
+    if notches != (0, 0) {
+      pointer.axis_source(AxisSource::Wheel);
+      if notches.0 != 0 {
+        pointer.axis_discrete(time, wl_pointer::Axis::HorizontalScroll, f64::from(notches.0) * AXIS_VALUE_PER_NOTCH, notches.0);
+        pointer.axis_stop(time, wl_pointer::Axis::HorizontalScroll);
+      }
+      if notches.1 != 0 {
+        pointer.axis_discrete(time, wl_pointer::Axis::VerticalScroll, f64::from(notches.1) * AXIS_VALUE_PER_NOTCH, notches.1);
+        pointer.axis_stop(time, wl_pointer::Axis::VerticalScroll);
+      }
+    }
+    pointer.frame();
+    self.roundtrip()?;
+    self.wheel_remainder = remainder;
+    Ok(())
+  }
+
+  pub fn key_transition(&mut self, key: KeyCode, down: bool) -> DriverResult<()> {
+    if !update_held_key(&mut self.held_keys, key, down) {
+      return Ok(());
+    }
+    let time = self.time_ms();
+    self.keyboard.key(time, u32::from(key.0), if down { 1 } else { 0 });
+    // XKB 的 evdev keycode 偏移固定为 +8；不主动同步 modifiers 合成器不会识别组合键。
+    let changed = self.xkb_state.update_key(
+      xkb::Keycode::new(u32::from(key.0) + 8),
+      if down {
+        xkb::KeyDirection::Down
+      } else {
+        xkb::KeyDirection::Up
+      },
+    );
+    if changed != 0 {
+      self.keyboard.modifiers(
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED),
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED),
+        self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+      );
+    }
+    self.roundtrip()
+  }
+
+  pub fn key_chord(&mut self, layout: &Keymap, modifiers: &[i32], key: i32) -> DriverResult<()> {
+    let presses = layout.chord_keys(modifiers, key)?;
+    with_held_keys(&presses, |key, down| self.key_transition(key, down), || Ok(()))
+  }
+
+  pub fn keymap(&self) -> DriverResult<Keymap> {
+    Ok(self.keymap.clone())
+  }
+
+  pub fn validate_keys(&self, layout: &Keymap, keys: &[i32]) -> DriverResult<()> {
+    for key in keys {
+      layout.stroke(*key)?;
+    }
+    Ok(())
+  }
+}
+
+impl Drop for InputSession {
+  fn drop(&mut self) {
+    let time = self.time_ms();
+    while let Some((code, index)) = self.held_buttons.pop() {
+      let pointer = &self.pointers[index].pointer;
+      pointer.button(time, code, wl_pointer::ButtonState::Released);
+      pointer.frame();
+    }
+    let keys: Vec<KeyCode> = self.held_keys.drain().collect();
+    let mut mods_changed = false;
+    for key in keys {
+      self.keyboard.key(time, u32::from(key.0), 0);
+      mods_changed |= self.xkb_state.update_key(xkb::Keycode::new(u32::from(key.0) + 8), xkb::KeyDirection::Up) != 0;
+    }
+    if mods_changed {
+      self.keyboard.modifiers(
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED),
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED),
+        self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+      );
+    }
+    for target in &self.pointers {
+      target.pointer.destroy();
+    }
+    self.keyboard.destroy();
+    let _ = self.connection.flush();
+  }
+}
+
+fn button_code(button: MouseButton) -> u32 {
+  match button {
+    MouseButton::Left => BUTTON_LEFT,
+    MouseButton::Right => BUTTON_RIGHT,
+    MouseButton::Middle => BUTTON_MIDDLE,
+  }
+}
+
+fn update_held_key(held: &mut HashSet<KeyCode>, key: KeyCode, down: bool) -> bool {
+  if down {
+    held.insert(key)
+  } else {
+    held.remove(&key)
+  }
+}
+
+fn write_memfd(name: &std::ffi::CStr, bytes: &[u8]) -> DriverResult<OwnedFd> {
+  // SAFETY: `name` 是有效的 NUL 结尾 C 字符串；返回值小于 0 时立即报错。
+  let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+  if raw < 0 {
+    return Err(backend(format!("create keymap memfd: {}", std::io::Error::last_os_error())));
+  }
+  // SAFETY: `raw` 是刚创建且归当前作用域独占的文件描述符。
+  let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+  file.write_all(bytes).map_err(|error| backend(format!("write keymap memfd: {error}")))?;
+  Ok(OwnedFd::from(file))
+}
+
+fn union_rect(rects: &[Rect]) -> Option<Rect> {
+  let first = rects.first()?;
+  let mut min_x = first.origin.x;
+  let mut min_y = first.origin.y;
+  let mut max_x = first.origin.x + first.size.width;
+  let mut max_y = first.origin.y + first.size.height;
+  for rect in &rects[1..] {
+    min_x = min_x.min(rect.origin.x);
+    min_y = min_y.min(rect.origin.y);
+    max_x = max_x.max(rect.origin.x + rect.size.width);
+    max_y = max_y.max(rect.origin.y + rect.size.height);
+  }
+  Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+fn rect_contains_point(rect: Rect, point: Point) -> bool {
+  point.x >= rect.origin.x
+    && point.y >= rect.origin.y
+    && point.x <= rect.origin.x + rect.size.width
+    && point.y <= rect.origin.y + rect.size.height
+}
+
+fn map_point_to_output(rects: &[Rect], point: Point) -> DriverResult<(usize, u32, u32)> {
+  if !point.x.is_finite() || !point.y.is_finite() {
+    return Err(invalid_input("Wayland pointer target must be finite"));
+  }
+  let (index, rect) = rects
+    .iter()
+    .enumerate()
+    .find(|(_, rect)| rect.size.width > 0.0 && rect.size.height > 0.0 && rect_contains_point(**rect, point))
+    .ok_or_else(|| invalid_input(format!("no Wayland output contains point {point:?}")))?;
+  let nx = ((point.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
+  let ny = ((point.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
+  Ok((index, (nx * f64::from(EXTENT)).round() as u32, (ny * f64::from(EXTENT)).round() as u32))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn maps_points_across_dual_outputs_with_boundary_clamping() {
+    let rects = [
+      Rect::new(0.0, 0.0, 1000.0, 1600.0),
+      Rect::new(1000.0, 0.0, 3792.0, 1600.0),
+    ];
+    assert_eq!(map_point_to_output(&rects, Point::new(0.0, 0.0)).unwrap(), (0, 0, 0));
+    assert_eq!(map_point_to_output(&rects, Point::new(500.0, 800.0)).unwrap(), (0, 32_768, 32_768));
+    assert_eq!(map_point_to_output(&rects, Point::new(1000.0, 1600.0)).unwrap(), (0, 65_535, 65_535));
+    assert_eq!(map_point_to_output(&rects, Point::new(4792.0, 1600.0)).unwrap(), (1, 65_535, 65_535));
+    assert!(map_point_to_output(&rects, Point::new(-1.0, 0.0)).is_err());
+    assert!(map_point_to_output(&rects, Point::new(5000.0, 0.0)).is_err());
+    assert!(map_point_to_output(&rects, Point::new(f64::NAN, 0.0)).is_err());
+  }
+
+  #[test]
+  fn union_rect_covers_all_outputs() {
+    let rects = [
+      Rect::new(0.0, 0.0, 1000.0, 1600.0),
+      Rect::new(1000.0, 0.0, 3792.0, 1600.0),
+    ];
+    assert_eq!(union_rect(&rects), Some(Rect::new(0.0, 0.0, 4792.0, 1600.0)));
+    assert_eq!(union_rect(&[]), None);
+  }
+
+  #[test]
+  fn held_key_tracking_is_idempotent() {
+    let mut held = HashSet::new();
+    assert!(update_held_key(&mut held, KeyCode::KEY_A, true));
+    assert!(!update_held_key(&mut held, KeyCode::KEY_A, true));
+    assert!(update_held_key(&mut held, KeyCode::KEY_A, false));
+    assert!(!update_held_key(&mut held, KeyCode::KEY_A, false));
+  }
+}

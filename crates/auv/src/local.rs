@@ -16,11 +16,7 @@ pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
   let driver = LocalDriver::new();
   #[cfg(target_os = "linux")]
   {
-    let backend = match std::env::var("AUV_LINUX_INPUT_BACKEND").as_deref() {
-      Ok("portal") | Err(std::env::VarError::NotPresent) => auv_driver::LinuxInputBackend::Portal,
-      Ok("uinput") => auv_driver::LinuxInputBackend::Uinput,
-      _ => return Err(config_error("AUV_LINUX_INPUT_BACKEND must be portal or uinput")),
-    };
+    let backend = configured_input_backend(&auv_driver::probe_portals())?;
     Ok(driver.with_linux_input_backend(backend).with_linux_portal_app_id(PORTAL_APP_ID.to_string())?.with_linux_portal_state_root(
       match portal_state_root {
         Some(root) => root,
@@ -38,6 +34,34 @@ pub fn driver(portal_state_root: Option<PathBuf>) -> DriverResult<LocalDriver> {
 /// Opens a direct AUV operation with the same identity policy as its Runner.
 pub fn open() -> DriverResult<LocalDriverSession> {
   driver(None)?.open_local()
+}
+
+#[cfg(target_os = "linux")]
+fn configured_input_backend(probe: &auv_driver::LinuxPortalProbe) -> DriverResult<auv_driver::LinuxInputBackend> {
+  match std::env::var("AUV_LINUX_INPUT_BACKEND") {
+    Ok(value) => selected_input_backend(Some(value.as_str()), probe),
+    Err(std::env::VarError::NotPresent) => selected_input_backend(None, probe),
+    Err(std::env::VarError::NotUnicode(_)) => Err(config_error("AUV_LINUX_INPUT_BACKEND must be auto, portal, wayland, or uinput")),
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn selected_input_backend(configured: Option<&str>, probe: &auv_driver::LinuxPortalProbe) -> DriverResult<auv_driver::LinuxInputBackend> {
+  match configured {
+    None | Some("auto") => {
+      if probe.remote_desktop.available == auv_driver::PermissionStatus::Missing
+        && probe.wayland_virtual_input.available == auv_driver::PermissionStatus::Granted
+      {
+        Ok(auv_driver::LinuxInputBackend::WaylandVirtual)
+      } else {
+        Ok(auv_driver::LinuxInputBackend::Portal)
+      }
+    }
+    Some("portal") => Ok(auv_driver::LinuxInputBackend::Portal),
+    Some("wayland") => Ok(auv_driver::LinuxInputBackend::WaylandVirtual),
+    Some("uinput") => Ok(auv_driver::LinuxInputBackend::Uinput),
+    _ => Err(config_error("AUV_LINUX_INPUT_BACKEND must be auto, portal, wayland, or uinput")),
+  }
 }
 
 #[cfg(target_os = "linux")]

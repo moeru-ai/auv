@@ -11,6 +11,7 @@ use crate::native::portal::{ClipboardSession, RestoreTokenStore, ScreenCastSessi
 pub enum InputBackend {
   #[default]
   Portal,
+  WaylandVirtual,
   Uinput,
 }
 

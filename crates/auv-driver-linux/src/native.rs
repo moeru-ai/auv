@@ -4,6 +4,8 @@ pub(crate) mod eis;
 pub(crate) mod keymap;
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland_virtual;
 
 #[cfg(target_os = "linux")]
 pub mod portal;
