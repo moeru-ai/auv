@@ -33,22 +33,35 @@ impl Keymap {
     Self::from_xkb_text(&Self::load_xkb_text()?)
   }
 
-  /// Reads raw XKB keymap text from the compositor's `wl_keyboard`.
+  /// Reads raw XKB keymap text from the compositor's `wl_keyboard`, or
+  /// compiles the default XKB map when the seat has no keyboard.
+  ///
+  /// Every Wayland keymap read goes through here, so the uinput and virtual
+  /// keyboard backends share one keyboardless-seat decision.
   pub(crate) fn load_xkb_text() -> DriverResult<String> {
     let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland keyboard: {error}")))?;
     let (globals, mut queue) = registry_queue_init::<KeyboardState>(&connection).map_err(|error| backend(error.to_string()))?;
     let qh = queue.handle();
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=8, ()).map_err(|error| backend(format!("bind Wayland seat: {error}")))?;
-    let keyboard = seat.get_keyboard(&qh, ());
     let mut state = KeyboardState::default();
-    queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland keymap: {error}")))?;
-    if keyboard.version() >= 3 {
-      keyboard.release();
-    }
+    // The compositor answers the bind with wl_seat.capabilities; read it
+    // before deciding whether a wl_keyboard may be requested.
+    queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland seat capabilities: {error}")))?;
+    let text = match KeymapSource::for_seat(state.capabilities) {
+      KeymapSource::SeatKeyboard => {
+        let keyboard = seat.get_keyboard(&qh, ());
+        queue.roundtrip(&mut state).map_err(|error| backend(format!("read Wayland keymap: {error}")))?;
+        if keyboard.version() >= 3 {
+          keyboard.release();
+        }
+        state.keymap.ok_or_else(|| backend("compositor did not provide an XKB keymap"))?
+      }
+      KeymapSource::Default => default_xkb_text(),
+    };
     if seat.version() >= 5 {
       seat.release();
     }
-    state.keymap.ok_or_else(|| backend("compositor did not provide an XKB keymap"))?
+    text
   }
 
   pub(crate) fn from_xkb_text(text: &str) -> DriverResult<Self> {
@@ -227,8 +240,50 @@ impl Keymap {
   }
 }
 
+/// Where the XKB map for synthesized keys comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeymapSource {
+  /// Read the compositor's map through `wl_seat.get_keyboard`.
+  SeatKeyboard,
+  /// Compile the default XKB map locally.
+  Default,
+}
+
+impl KeymapSource {
+  /// `wl_seat.get_keyboard` on a seat that never had the keyboard capability
+  /// is a `missing_capability` protocol error, which Sway enforces. A headless
+  /// Sway seat has no keyboard until AUV's own virtual keyboard or uinput
+  /// device appears, so such a seat must not request one. A seat that sent no
+  /// capabilities event is treated the same way: requesting a keyboard
+  /// without evidence risks a fatal error for no gain.
+  fn for_seat(capabilities: Option<wl_seat::Capability>) -> Self {
+    match capabilities {
+      Some(capabilities) if capabilities.contains(wl_seat::Capability::Keyboard) => Self::SeatKeyboard,
+      _ => Self::Default,
+    }
+  }
+}
+
+/// Compiles the XKB map a keyboardless seat starts from.
+///
+/// NOTICE: empty rule names let xkbcommon apply `XKB_DEFAULT_RULES`,
+/// `XKB_DEFAULT_MODEL`, `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT` and
+/// `XKB_DEFAULT_OPTIONS`, then its built-in default (`evdev`/`pc105`/`us`).
+/// Sway configures new keyboards from the same variables, so AUV's map matches
+/// the one the compositor gives AUV's device unless the Sway config sets an
+/// `input` layout. TODO(linux-keymap-layout): no layout option is exposed
+/// because no caller needs a non-default layout on a keyboardless seat yet;
+/// add one when an owner-approved slice names that need.
+fn default_xkb_text() -> DriverResult<String> {
+  let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+  let map = xkb::Keymap::new_from_names(&context, "", "", "", "", None, xkb::COMPILE_NO_FLAGS)
+    .ok_or_else(|| backend("compile the default XKB keymap for a keyboardless Wayland seat"))?;
+  Ok(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+}
+
 #[derive(Default)]
 struct KeyboardState {
+  capabilities: Option<wl_seat::Capability>,
   keymap: Option<DriverResult<String>>,
 }
 
@@ -236,7 +291,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for KeyboardState {
   fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {
   }
 }
-wayland_client::delegate_noop!(KeyboardState: ignore wl_seat::WlSeat);
+impl Dispatch<wl_seat::WlSeat, ()> for KeyboardState {
+  fn event(state: &mut Self, _: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    if let wl_seat::Event::Capabilities { capabilities } = event {
+      // Unknown bits come from a newer protocol; keep the known ones.
+      state.capabilities = Some(match capabilities {
+        WEnum::Value(capabilities) => capabilities,
+        WEnum::Unknown(bits) => wl_seat::Capability::from_bits_truncate(bits),
+      });
+    }
+  }
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for KeyboardState {
   fn event(state: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
     if let wl_keyboard::Event::Keymap { format, fd, size } = event {
@@ -356,6 +421,33 @@ mod tests {
     assert_eq!(map.chord_keys(&[crate::input::keysym::CONTROL_L], 'a' as i32).unwrap(), [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_A]);
     assert_eq!(map.held_keys(&['A' as i32]).unwrap(), [KeyCode::KEY_LEFTSHIFT, KeyCode::KEY_A]);
     assert_eq!(map.held_keys(&[crate::input::keysym::CONTROL_L]).unwrap(), [KeyCode::KEY_LEFTCTRL]);
+  }
+
+  // ROOT CAUSE:
+  //
+  // If the Wayland seat had no keyboard (headless Sway before AUV creates its
+  // own device), opening uinput or virtual keyboard input failed because
+  // `load_xkb_text` always sent `wl_seat.get_keyboard`, a fatal
+  // `missing_capability` protocol error.
+  //
+  // Before the fix, every keymap read requested a wl_keyboard.
+  // The fix requests one only when the seat advertises a keyboard.
+  #[test]
+  fn keyboardless_seats_use_the_default_keymap_instead_of_get_keyboard() {
+    use wl_seat::Capability;
+    assert_eq!(KeymapSource::for_seat(Some(Capability::Keyboard)), KeymapSource::SeatKeyboard);
+    assert_eq!(KeymapSource::for_seat(Some(Capability::Pointer | Capability::Keyboard)), KeymapSource::SeatKeyboard);
+    assert_eq!(KeymapSource::for_seat(Some(Capability::Pointer)), KeymapSource::Default);
+    assert_eq!(KeymapSource::for_seat(Some(Capability::empty())), KeymapSource::Default);
+    assert_eq!(KeymapSource::for_seat(None), KeymapSource::Default);
+  }
+
+  #[test]
+  fn default_keymap_maps_latin_keys_and_shift() {
+    let map = Keymap::from_xkb_text(&default_xkb_text().unwrap()).unwrap();
+    assert_eq!(map.held_keys(&['a' as i32]).unwrap(), [KeyCode::KEY_A]);
+    assert_eq!(map.chord_keys(&[], 'A' as i32).unwrap(), [KeyCode::KEY_LEFTSHIFT, KeyCode::KEY_A]);
+    assert_eq!(map.stroke(crate::input::keysym::CONTROL_L).unwrap().key, KeyCode::KEY_LEFTCTRL);
   }
 
   #[test]
