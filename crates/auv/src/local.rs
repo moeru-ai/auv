@@ -128,6 +128,7 @@ pub struct PortalStatus {
   pub desktop_entry: PathBuf,
   pub desktop_entry_installed: bool,
   pub state_root: PathBuf,
+  pub input_backend: &'static str,
   pub capture_token_present: bool,
   pub input_token_present: bool,
   pub identity_registered: bool,
@@ -146,6 +147,7 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
     None => default_portal_state_root()?,
   };
   let interfaces = auv_driver::probe_portals();
+  let input_backend = input_backend_name(configured_input_backend(&interfaces)?);
   let identity = auv_driver::verify_portal_identity(PORTAL_APP_ID);
   let kde = interfaces.desktop.as_deref().is_some_and(|desktop| desktop.split(':').any(|part| part.eq_ignore_ascii_case("KDE")));
   let authorization = kde.then(|| auv_driver::kde_authorization(PORTAL_APP_ID));
@@ -153,6 +155,7 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
     app_id: PORTAL_APP_ID,
     desktop_entry_installed: path.is_file(),
     desktop_entry: path,
+    input_backend,
     capture_token_present: state_root.join("screencast-token").is_file(),
     input_token_present: state_root.join("remote-desktop-input-token").is_file(),
     state_root,
@@ -162,6 +165,73 @@ pub fn portal_status(state_root: Option<PathBuf>) -> DriverResult<PortalStatus> 
     kde_authorization: authorization.as_ref().and_then(|value| value.as_ref().ok().copied()),
     kde_error: authorization.and_then(Result::err).map(|error| error.to_string()),
   })
+}
+
+#[cfg(target_os = "linux")]
+fn input_backend_name(backend: auv_driver::LinuxInputBackend) -> &'static str {
+  match backend {
+    auv_driver::LinuxInputBackend::Portal => "portal",
+    auv_driver::LinuxInputBackend::WaylandVirtual => "wayland",
+    auv_driver::LinuxInputBackend::Uinput => "uinput",
+  }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+  use super::*;
+  use auv_driver::{LinuxInputBackend, LinuxPortalProbe, PermissionStatus};
+
+  fn probe(remote_desktop: PermissionStatus, wayland_virtual: PermissionStatus) -> LinuxPortalProbe {
+    let mut probe = LinuxPortalProbe::default();
+    probe.remote_desktop.available = remote_desktop;
+    probe.wayland_virtual_input.available = wayland_virtual;
+    probe
+  }
+
+  #[test]
+  fn auto_backend_prefers_portal_and_falls_back_to_wayland_virtual() {
+    assert_eq!(
+      selected_input_backend(None, &probe(PermissionStatus::Granted, PermissionStatus::Granted)).unwrap(),
+      LinuxInputBackend::Portal
+    );
+    assert_eq!(
+      selected_input_backend(Some("auto"), &probe(PermissionStatus::Missing, PermissionStatus::Granted)).unwrap(),
+      LinuxInputBackend::WaylandVirtual
+    );
+    assert_eq!(
+      selected_input_backend(None, &probe(PermissionStatus::Missing, PermissionStatus::Missing)).unwrap(),
+      LinuxInputBackend::Portal
+    );
+    assert_eq!(
+      selected_input_backend(Some("wayland"), &probe(PermissionStatus::Granted, PermissionStatus::Missing)).unwrap(),
+      LinuxInputBackend::WaylandVirtual
+    );
+    assert_eq!(
+      selected_input_backend(Some("uinput"), &probe(PermissionStatus::Granted, PermissionStatus::Granted)).unwrap(),
+      LinuxInputBackend::Uinput
+    );
+    assert!(selected_input_backend(Some("invalid"), &probe(PermissionStatus::Granted, PermissionStatus::Granted)).is_err());
+  }
+
+  #[test]
+  fn portal_status_serializes_input_backend() {
+    let status = PortalStatus {
+      app_id: PORTAL_APP_ID,
+      desktop_entry: PathBuf::from("/tmp/ai.moeru.auv.desktop"),
+      desktop_entry_installed: true,
+      state_root: PathBuf::from("/tmp/portal"),
+      input_backend: input_backend_name(LinuxInputBackend::WaylandVirtual),
+      capture_token_present: true,
+      input_token_present: false,
+      identity_registered: true,
+      identity_error: None,
+      interfaces: probe(PermissionStatus::Missing, PermissionStatus::Granted),
+      kde_authorization: None,
+      kde_error: None,
+    };
+    let value = serde_json::to_value(status).unwrap();
+    assert_eq!(value["input_backend"], "wayland");
+  }
 }
 
 /// Explicit authorization can show Portal consent dialogs, but sends no input.
