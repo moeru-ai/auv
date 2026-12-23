@@ -8,6 +8,12 @@ Date: 2026-09-17. Classification: approved feature, BG-1 button integration.
 > `click_screen_point` is now `InputClient::click`. See "Position and
 > Positional" in `docs/TERMS_AND_CONCEPTS.md`.
 
+> **Update (2026-12-23):** The macOS ChromiumCompatible click route now posts
+> each event once, through SkyLight, and uses public PID posting only when the
+> SkyLight symbol is unavailable. The dual-posting and duplicate-event statements
+> below describe the original slice. The two-click cap is unchanged. Evidence:
+> `crates/auv-driver-macos/tests/background_click.rs`.
+
 ## Contract
 
 The owner selected left, right, and middle buttons across the existing macOS,
