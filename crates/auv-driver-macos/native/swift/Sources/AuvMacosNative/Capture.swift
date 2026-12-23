@@ -137,9 +137,9 @@ enum WindowCaptureTargetError: Error {
 /// target. Blocks the calling thread until the lookup answers or `deadline`
 /// passes.
 // TODO(window-capture-child-windows): `includeChildWindows` (macOS 14.2+) is
-// not set; setting it here would change one-shot output (sheets, popovers,
-// menus). Reopen with the resident capture stream work once the owner decides
-// whether one-shot captures should include child windows too.
+// not set here; setting it would change one-shot output (sheets, popovers,
+// menus). Resident streams set it in `prepare_window_stream`. Set it here too
+// once the owner decides one-shot captures should include child windows.
 @available(macOS 14.0, *)
 func resolveWindowCaptureTarget(
   windowID: UInt32,

@@ -1570,7 +1570,7 @@ fn window_point_for_screen_point(window: &Window, point: ScreenPoint) -> WindowP
   WindowPoint::new(point.x - window.frame.origin.x, point.y - window.frame.origin.y)
 }
 
-fn window_number(window: &Window) -> DriverResult<i64> {
+pub(crate) fn window_number(window: &Window) -> DriverResult<i64> {
   if window.reference.id.trim().is_empty() {
     return Err(invalid_input("window is missing a native macOS window id"));
   }
@@ -2884,7 +2884,7 @@ fn escape_applescript(value: &str) -> String {
   value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn backend(message: impl std::fmt::Display) -> DriverError {
+pub(crate) fn backend(message: impl std::fmt::Display) -> DriverError {
   DriverError::Backend {
     message: message.to_string(),
   }
