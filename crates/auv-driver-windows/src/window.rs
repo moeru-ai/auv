@@ -67,6 +67,24 @@ pub(crate) fn probe_window(hwnd: isize) -> WindowProbe {
   native::probe(hwnd)
 }
 
+/// The visible frame of the window behind `hwnd` (a raw handle value), as `list_windows` reports
+/// it; `None` when it cannot be read. Two queries, cheaper than [`probe_window`].
+#[cfg(target_os = "windows")]
+pub(crate) fn frame_of(hwnd: isize) -> Option<Rect> {
+  native::window_frame(windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void)).ok()
+}
+
+/// The [`invisible_border`] of the window behind `hwnd` (a raw handle value) right now; `None`
+/// when either rectangle cannot be read. Physical pixels in a per-monitor aware host, like every
+/// rectangle here (NOTICE(windows-window-dpi)).
+#[cfg(target_os = "windows")]
+pub(crate) fn invisible_border_of(hwnd: isize) -> Option<Insets> {
+  let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void);
+  let outer = native::outer_rect(hwnd).ok()?;
+  let visible = native::window_frame(hwnd).ok()?;
+  Some(invisible_border(outer, visible))
+}
+
 /// Lists every top-level window a user could switch to, front to back: minimized windows (with
 /// the frame they restore to) and windows on other virtual desktops included.
 #[cfg(target_os = "windows")]
@@ -567,7 +585,7 @@ pub(crate) mod native {
     })
   }
 
-  fn outer_rect(hwnd: HWND) -> DriverResult<Rect> {
+  pub(super) fn outer_rect(hwnd: HWND) -> DriverResult<Rect> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|error| backend(format!("GetWindowRect failed: {error}")))?;
     Ok(rect_from(rect))

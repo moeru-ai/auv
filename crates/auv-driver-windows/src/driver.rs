@@ -42,9 +42,21 @@ impl Driver for WindowsDriver {
   }
 }
 
-// TODO(capture-stream-platforms): resident streams land per platform; until then
-// every target reports Unsupported through the trait defaults.
-impl CaptureStreamCapability for WindowsDriverSession {}
+/// Windows streams windows through Windows.Graphics.Capture.
+///
+/// TODO(windows-display-streams): display streams keep the Unsupported default; no Runner
+/// consumer needs them yet. A WGC monitor item (`item_for_monitor`) can back them when one does.
+impl CaptureStreamCapability for WindowsDriverSession {
+  #[cfg(target_os = "windows")]
+  fn open_window_stream(
+    &self,
+    window: &auv_driver_common::Window,
+    config: auv_driver_common::StreamConfig,
+    sink: std::sync::Arc<dyn auv_driver_common::FrameSink>,
+  ) -> DriverResult<Box<dyn auv_driver_common::CaptureStream>> {
+    Ok(Box::new(crate::capture_stream::open_window_stream(window, config, sink)?))
+  }
+}
 
 // TODO(capture-stream-platforms): native encoders land with each platform's
 // stream slice.
