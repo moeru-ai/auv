@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 
 import { FocusTextRequestSchema, FocusTextResponseSchema } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import { ActivateApplicationRequestSchema, ActivateApplicationResponseSchema, ApplicationActivationMethod, ApplicationIdKind } from '../../gen/auv/api/driver/v1/application_pb'
-import { CaptureResolution, CaptureWindowRequestSchema, CaptureWindowResponseSchema, GetCaptureImageRequestSchema, GetCaptureImageResponseSchema } from '../../gen/auv/api/driver/v1/capture_pb'
+import { CaptureDisplayRegionRequestSchema, CaptureDisplayRegionResponseSchema, CaptureDisplayRequestSchema, CaptureDisplayResponseSchema, CaptureResolution, CaptureSource, CaptureWindowRequestSchema, CaptureWindowResponseSchema, GetCaptureImageRequestSchema, GetCaptureImageResponseSchema } from '../../gen/auv/api/driver/v1/capture_pb'
 import { CloseCaptureStreamRequestSchema, CloseCaptureStreamResponseSchema, OpenCaptureStreamRequestSchema, OpenCaptureStreamResponseSchema, StreamState, SubscribeFramesRequestSchema, SubscribeFramesResponseSchema, SubscribeVideoRequestSchema, SubscribeVideoResponseSchema, VideoCodec, VideoGapCause } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import { ListDisplaysResponseSchema } from '../../gen/auv/api/driver/v1/display_pb'
 import { ClickPointRequestSchema, ClickPointResponseSchema, CreateMouseResponseSchema, DisturbanceLevel, DragMouseRequestSchema, DragMouseResponseSchema, HoldKeysRequestSchema, HoldKeysResponseSchema, InputDeliveryPath, InputPolicy, KeyDownRequestSchema, KeyDownResponseSchema, KeyUpRequestSchema, KeyUpResponseSchema, MouseButton, MouseDownRequestSchema, MouseDownResponseSchema, MouseUpRequestSchema, MouseUpResponseSchema, PerformKeyboardInputsRequestSchema, PerformKeyboardInputsResponseSchema, ScrollDeliveryCandidate, ScrollUntilStopReason, ScrollWindowRequestSchema, ScrollWindowResponseSchema, ScrollWindowUntilRequestSchema, ScrollWindowUntilResponseSchema, ScrollWindowWithMotionRequestSchema, ScrollWindowWithMotionResponseSchema, StandardMotionTimingFunction, StreamWindowScrollRequestSchema, StreamWindowScrollResponseSchema } from '../../gen/auv/api/driver/v1/input_pb'
@@ -233,6 +233,48 @@ describe('runner Driver control surface', () => {
     expect(request.options?.policy).toBe(InputPolicy.BACKGROUND_ONLY)
     expect(request.options?.deliveryCandidates).toEqual([ScrollDeliveryCandidate.WINDOW_TARGETED_WHEEL, ScrollDeliveryCandidate.FOREGROUND_HID])
     expect(response.scroll?.deltaY).toBe(300)
+  })
+
+  it('sends the stream frame age limit with display captures but not region captures', async () => {
+    const calls: UnaryCall[] = []
+    const connection = await connect({
+      local: true,
+      transport: {
+        close() {},
+        async connect() {},
+        async duplex() { throw new Error('unexpected duplex call') },
+        async unary(call) {
+          calls.push(call)
+          switch (call.method) {
+            case '/auv.api.driver.v1.DisplayService/CaptureDisplay':
+              return toBinary(CaptureDisplayResponseSchema, create(CaptureDisplayResponseSchema, {
+                capture: {
+                  frameTime: { arrivalTimeNs: 9n, sourceSequence: 4n },
+                  ref: { captureId: 'capture-1' },
+                  source: CaptureSource.STREAM,
+                  stream: { streamId: 'stream-1' },
+                },
+              }))
+            case '/auv.api.driver.v1.DisplayService/CaptureDisplayRegion':
+              return toBinary(CaptureDisplayRegionResponseSchema, create(CaptureDisplayRegionResponseSchema))
+            default:
+              throw new Error(`unexpected method: ${call.method}`)
+          }
+        },
+      },
+    })
+    const runner = createAuv(connection).runner({ runnerClass: 'auv.core.local' })
+
+    const { capture } = await runner.displays.capture(undefined, { maxStreamFrameAge: 1500 })
+    // @ts-expect-error region captures are one-shot and take no stream frame age.
+    await runner.displays.captureRegion({ height: 10, width: 10, x: 0, y: 0 }, undefined, { maxStreamFrameAge: 1500 })
+
+    const display = fromBinary(CaptureDisplayRequestSchema, calls[0]!.body)
+    expect(display.maxStreamFrameAge).toMatchObject({ nanos: 500_000_000, seconds: 1n })
+    expect(display.selector, 'the primary display').toBeUndefined()
+    expect(capture).toMatchObject({ frameTime: { sourceSequence: 4n }, source: CaptureSource.STREAM, stream: { streamId: 'stream-1' } })
+    expect(fromBinary(CaptureDisplayRegionRequestSchema, calls[1]!.body).region).toMatchObject({ height: 10, width: 10 })
+    await connection.close()
   })
 
   it('opens, subscribes to and closes a capture stream lease', async () => {
@@ -699,8 +741,11 @@ describe('runner Driver control surface', () => {
     expect(captureRequest.window?.windowId).toBe('window-42')
     expect(captureRequest.resolution, 'native by default').toBe(CaptureResolution.UNSPECIFIED)
 
-    await window.capture({ resolution: CaptureResolution.LOGICAL })
-    expect(fromBinary(CaptureWindowRequestSchema, calls[2]!.body).resolution).toBe(CaptureResolution.LOGICAL)
+    await window.capture({ maxStreamFrameAge: 250, resolution: CaptureResolution.LOGICAL })
+    const logical = fromBinary(CaptureWindowRequestSchema, calls[2]!.body)
+    expect(logical.resolution).toBe(CaptureResolution.LOGICAL)
+    expect(logical.maxStreamFrameAge).toMatchObject({ nanos: 250_000_000, seconds: 0n })
+    expect(captureRequest.maxStreamFrameAge, 'the Runner default when omitted').toBeUndefined()
     expect(calls.every(call => call.headers.get('auv-runner-class') === 'auv.core.local')).toBe(true)
   })
 

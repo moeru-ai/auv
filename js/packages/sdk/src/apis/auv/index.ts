@@ -1,7 +1,8 @@
 // Driver enums callers pass or read; without them clients mirror raw numbers.
 export { PermissionStatus } from '../../gen/auv/api/driver/macos/v1/permission_pb'
 export { ApplicationActivationMethod, ApplicationIdKind } from '../../gen/auv/api/driver/v1/application_pb'
-export { CaptureResolution } from '../../gen/auv/api/driver/v1/capture_pb'
+export { CaptureResolution, CaptureSource, StreamFallbackCause } from '../../gen/auv/api/driver/v1/capture_pb'
+export { StreamState } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 
 export {
   DisturbanceLevel,
@@ -53,6 +54,7 @@ export type {
   ScrollUntilCallOptions,
   ScrollUntilOptions,
   ScrollWithStep,
+  StreamCaptureOptions,
   WindowClient,
   WindowFrameInit,
   WindowPasteTextOptions,
