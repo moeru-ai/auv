@@ -826,6 +826,7 @@ version = "0.0.45"
 dependencies = [
  "auv-driver-common",
  "auv-driver-overlay",
+ "auv-video",
  "image",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -833,6 +834,7 @@ dependencies = [
  "serde_json",
  "swift-bridge",
  "swift-bridge-build",
+ "tempfile",
  "xcap",
 ]
 

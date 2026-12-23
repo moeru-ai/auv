@@ -12,4 +12,6 @@ pub mod permission;
 pub mod pointer;
 pub mod tree;
 pub mod types;
+#[cfg(target_os = "macos")]
+pub(crate) mod video_encoder;
 pub mod window;

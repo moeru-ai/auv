@@ -3,8 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use auv_driver_common::geometry::Rect;
 #[cfg(target_os = "macos")]
-use auv_driver_common::{CaptureResolution, CaptureStream, FrameSink, Position, StreamConfig, Window, WindowPoint};
-use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{
+  CaptureResolution, CaptureStream, EncodedSink, FrameSink, Position, StreamConfig, VideoEncoder, VideoEncoderConfig, Window, WindowPoint,
+};
+use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession, VideoEncoderCapability};
 
 use crate::descriptor::{MacosDriverDescriptor, macos_driver_descriptor};
 
@@ -87,9 +89,19 @@ impl CaptureStreamCapability for MacosDriverSession {
   }
 }
 
-// TODO(capture-stream-platforms): native encoders land with each platform's
-// stream slice.
-impl auv_driver_common::VideoEncoderCapability for MacosDriverSession {}
+/// macOS encodes H.264 with VideoToolbox, reading the IOSurface of this
+/// driver's stream frames directly.
+///
+/// TODO(macos-stream-420v): streams deliver BGRA, which VideoToolbox converts
+/// to 4:2:0 on the GPU. Streaming `420v` would skip that conversion, but
+/// one-shot captures, recognition and JPEG previews read the same frames as
+/// BGRA; add a 420v stream profile when an encode-only stream exists.
+impl VideoEncoderCapability for MacosDriverSession {
+  #[cfg(target_os = "macos")]
+  fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
+    Ok(Box::new(crate::native::video_encoder::open(config, sink)?))
+  }
+}
 
 impl DriverSession for MacosDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
