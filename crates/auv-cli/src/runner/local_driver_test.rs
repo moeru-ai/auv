@@ -1842,6 +1842,7 @@ fn stored_capture_carries_a_thumbhash_preview_of_the_whole_image() {
 }
 
 #[test]
+#[cfg(not(feature = "turbojpeg"))]
 fn capture_image_jpeg_matches_rgb_encoding_for_odd_dimensions_and_varying_alpha() {
   use auv_api_proto::auv::api::image::v1::ImageEncoding;
   use image::ImageEncoder as _;
@@ -2108,4 +2109,35 @@ async fn fetched_images_are_cached_on_the_capture_except_raw_pixels() {
     captures.image(&id, &ImageKey::new(RegionKey::new(None, None), None, image_proto::ImageEncoding::Rgba as i32)).is_none(),
     "raw pixels are not cached a second time"
   );
+}
+
+#[cfg(feature = "turbojpeg")]
+#[test]
+fn capture_jpeg_uses_turbojpeg_444_and_ignores_alpha_for_odd_sized_frames() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+
+  let mut capture = gradient_capture(31, 13);
+  for (i, pixel) in capture.image.pixels_mut().enumerate() {
+    *pixel = image::Rgba([211, 42, 91, i as u8]);
+  }
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let encode = |capture: &auv_driver::Capture| capture_image_to_proto(capture, full, None, ImageEncoding::Jpeg).unwrap().image.unwrap().data;
+  let jpeg = encode(&capture);
+  let input = turbojpeg::Image {
+    pixels: capture.image.as_raw().as_slice(),
+    width: 31,
+    pitch: 31 * 4,
+    height: 13,
+    format: turbojpeg::PixelFormat::RGBA,
+  };
+  assert_eq!(jpeg, turbojpeg::compress(input, i32::from(CAPTURE_JPEG_QUALITY), turbojpeg::Subsamp::None).unwrap().to_vec());
+  let header = turbojpeg::read_header(&jpeg).unwrap();
+  assert_eq!((header.width, header.height), (31, 13));
+  assert_eq!(header.subsamp, turbojpeg::Subsamp::None);
+  let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+  assert!(decoded.pixels().all(|p| p.0[0].abs_diff(211) <= 3 && p.0[1].abs_diff(42) <= 3 && p.0[2].abs_diff(91) <= 3));
+  for pixel in capture.image.pixels_mut() {
+    pixel.0[3] = 255;
+  }
+  assert_eq!(jpeg, encode(&capture));
 }
