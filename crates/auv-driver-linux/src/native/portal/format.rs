@@ -43,6 +43,10 @@ pub(super) fn shm_enum_format(max_fps: u32) -> Vec<u8> {
 
 /// Media type, subtype, formats, size and frame-rate properties of a raw
 /// video EnumFormat.
+///
+/// `framerate` 0/1 asks for a variable, damage-driven rate, as
+/// xdg-desktop-portal-wlr, OBS and Sunshine negotiate it; `maxFramerate`
+/// carries the cap.
 fn video_properties(formats: Value, max_fps: u32) -> Vec<Property> {
   let max_fps = max_fps.max(1);
   vec![
@@ -74,9 +78,9 @@ fn video_properties(formats: Value, max_fps: u32) -> Vec<Property> {
       Value::Choice(ChoiceValue::Fraction(Choice(
         ChoiceFlags::empty(),
         ChoiceEnum::Range {
-          default: Fraction { num: 30, denom: 1 },
+          default: Fraction { num: 0, denom: 1 },
           min: Fraction { num: 0, denom: 1 },
-          max: Fraction { num: 120, denom: 1 },
+          max: Fraction { num: 240, denom: 1 },
         },
       ))),
     ),
@@ -98,6 +102,53 @@ fn video_properties(formats: Value, max_fps: u32) -> Vec<Property> {
       ))),
     ),
   ]
+}
+
+/// The Buffers param for SHM frames (`SPA_DATA_MemFd` or `SPA_DATA_MemPtr`).
+/// The producer picks the buffer count inside the range.
+pub(super) fn shm_buffers_param() -> Vec<u8> {
+  let data_types = (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr);
+  serialize(Object {
+    type_: SpaTypes::ObjectParamBuffers.as_raw(),
+    id: spa::param::ParamType::Buffers.as_raw(),
+    properties: vec![
+      property(
+        spa::sys::SPA_PARAM_BUFFERS_buffers,
+        Value::Choice(ChoiceValue::Int(Choice(
+          ChoiceFlags::empty(),
+          ChoiceEnum::Range {
+            default: 4,
+            min: 2,
+            max: 16,
+          },
+        ))),
+      ),
+      property(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+      property(
+        spa::sys::SPA_PARAM_BUFFERS_dataType,
+        Value::Choice(ChoiceValue::Int(Choice(
+          ChoiceFlags::empty(),
+          ChoiceEnum::Flags {
+            default: data_types,
+            flags: vec![data_types],
+          },
+        ))),
+      ),
+    ],
+  })
+}
+
+/// A Meta param that asks the producer to attach `meta_type` of `size` bytes
+/// to every buffer.
+pub(super) fn meta_param(meta_type: u32, size: usize) -> Vec<u8> {
+  serialize(Object {
+    type_: SpaTypes::ObjectParamMeta.as_raw(),
+    id: spa::param::ParamType::Meta.as_raw(),
+    properties: vec![
+      property(spa::sys::SPA_PARAM_META_type, Value::Id(Id(meta_type))),
+      property(spa::sys::SPA_PARAM_META_size, Value::Int(size as i32)),
+    ],
+  })
 }
 
 fn property(key: u32, value: Value) -> Property {
