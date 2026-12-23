@@ -48,9 +48,15 @@ use super::stream_policy::{IdleTextures, qpc_to_ns, system_relative_time_ns};
 use super::{FrameUpdate, StreamError};
 use crate::error::{backend, invalid_input};
 
-/// Buffers in the frame pool. The drain keeps the pool nearly empty, so this is headroom for a
-/// frame that arrives while the previous one is still being copied.
-const BUFFERS: i32 = 3;
+/// Buffers in the frame pool: one the compositor writes while the handler copies the other.
+///
+/// NOTICE: the handler copies every frame into the stream's own `TexturePool` before it returns,
+/// so no WGC buffer is held past `FrameArrived` and a third buffer is never used. Two is the norm
+/// for that pattern: OBS (`libobs-winrt/winrt-capture.cpp:409`), Sunshine
+/// (`src/platform/windows/display_wgc.cpp:142`) and `robmikh/Win32CaptureSample`
+/// (`SimpleCapture.cpp:46`). Raise it only if a consumer holds a WGC surface itself across an
+/// asynchronous step (for example an encoder reading the surface without a copy).
+const BUFFERS: i32 = 2;
 
 /// Idle textures a stream keeps for reuse. The newest-frame slot and one read in flight hold at
 /// most two textures at once, so a third idle one would never be taken.
