@@ -1,38 +1,19 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::os::fd::OwnedFd as StdOwnedFd;
-use std::rc::Rc;
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Session};
 use ashpd::enumflags2::BitFlags;
 use auv_driver_common::error::DriverResult;
 use auv_driver_common::geometry::Rect;
-use pipewire as pw;
-use pw::properties::properties;
-use pw::spa;
-use spa::pod::Pod;
+use auv_driver_common::{CaptureStream, FrameSink, StreamConfig};
 
 use crate::error::backend;
 
-use super::format::shm_enum_format;
-use super::frame_layout::{FrameLayout, mapped_frame};
 use super::persistence::{RestoreTokenKind, RestoreTokenStore};
 use super::request::{run, run_with_consent, session_connection};
-
-const PIPEWIRE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-// NOTICE: GNOME's mutter honors the negotiated `maxFramerate` and re-records a
-// frame skipped by that limit once the interval passes
-// (`maybe_schedule_follow_up_frame` in `src/backends/meta-screen-cast-stream-src.c`).
-// The cap therefore bounds the idle copy cost without losing the final screen
-// state, and the refresh wait must exceed one capped interval so that a
-// follow-up frame still lands inside it.
-const PIPEWIRE_MAX_FRAMERATE: u32 = 10;
-const PIPEWIRE_REFRESH_WAIT: Duration = Duration::from_millis(150);
+use super::stream::NodeStream;
 
 #[derive(Debug)]
 pub struct ScreenCastFrame {
@@ -79,7 +60,7 @@ pub struct ScreenCastSession {
   screencast: Screencast,
   session: Session<Screencast>,
   streams: Vec<ScreenCastStream>,
-  receivers: FrameReceiverPool,
+  nodes: NodePool<NodeStream>,
 }
 
 impl ScreenCastSession {
@@ -91,7 +72,7 @@ impl ScreenCastSession {
       screencast,
       session,
       streams: Vec::new(),
-      receivers: FrameReceiverPool::default(),
+      nodes: NodePool::default(),
     };
     let persistent = restore_tokens.is_some() && capture.screencast.version() >= 4;
     let start = |restore: Option<&str>| {
@@ -123,19 +104,50 @@ impl ScreenCastSession {
     Ok(capture)
   }
 
+  /// The newest frame of the monitor that contains `target_bounds`: a frame
+  /// newer than the call, or the current one when the screen is static.
   pub fn capture_monitor_frame(&mut self, target_bounds: Option<Rect>) -> DriverResult<ScreenCastFrame> {
+    let (stream, node) = self.node(target_bounds)?;
+    let frame = node.capture_fresh();
+    let image = frame.and_then(|frame| frame.pixels.to_rgba());
+    if image.is_err() && !node.is_alive() {
+      self.nodes.remove(stream.id);
+    }
+    Ok(ScreenCastFrame {
+      stream,
+      image: image?,
+    })
+  }
+
+  /// Pushes every new frame of the monitor that contains `target_bounds` to
+  /// `sink` until the returned stream stops. The stream shares the node with
+  /// one-shot captures of the same monitor.
+  pub fn open_monitor_stream(
+    &mut self,
+    target_bounds: Option<Rect>,
+    config: StreamConfig,
+    sink: Arc<dyn FrameSink>,
+  ) -> DriverResult<Box<dyn CaptureStream>> {
+    let (_, node) = self.node(target_bounds)?;
+    node.subscribe(config, sink)
+  }
+
+  fn node(&mut self, target_bounds: Option<Rect>) -> DriverResult<(ScreenCastStream, Arc<NodeStream>)> {
     let stream = select_stream(&self.streams, target_bounds)?.clone();
-    let image = self.receivers.capture(stream.id, || {
+    // The portal stream position and size are the monitor's logical bounds;
+    // a portal without them falls back to the requested display bounds.
+    let bounds = stream.logical_rect().or(target_bounds).unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
+    let node = self.nodes.get_or_open(stream.id, || {
       let fd = run("open PipeWire remote", self.screencast.open_pipe_wire_remote(&self.session, Default::default()))?;
-      Ok(Box::new(PipeWireFrameReceiver::open(fd, stream.id)?))
+      NodeStream::open(fd, stream.id, bounds)
     })?;
-    Ok(ScreenCastFrame { stream, image })
+    Ok((stream, node))
   }
 }
 
 impl Drop for ScreenCastSession {
   fn drop(&mut self) {
-    self.receivers.clear();
+    self.nodes.clear();
     let _ = run("close screencast session", self.session.close());
   }
 }
@@ -157,336 +169,55 @@ fn rect_contains_rect(container: Rect, candidate: Rect) -> bool {
     && candidate.origin.y + candidate.size.height <= container.origin.y + container.size.height
 }
 
-struct PipeWireCaptureState {
-  format: spa::param::video::VideoInfoRaw,
-  latest: Rc<RefCell<LatestFrame>>,
-  pending: Rc<RefCell<Option<PendingFrameRequest>>>,
-  terminal_error: Rc<RefCell<Option<String>>>,
+/// A PipeWire consumer the pool can reuse while it is alive.
+trait NodeConsumer {
+  fn is_alive(&self) -> bool;
 }
 
-type WorkerFrameResult = Result<Arc<image::RgbaImage>, String>;
-
-struct PendingFrameRequest {
-  sender: mpsc::SyncSender<WorkerFrameResult>,
-  stale_after: Option<Instant>,
+impl NodeConsumer for NodeStream {
+  fn is_alive(&self) -> bool {
+    NodeStream::is_alive(self)
+  }
 }
 
-/// Newest frame the stream delivered.
-///
-/// Frames that arrive while no capture waits keep only a compact raw copy (one
-/// memcpy, no pixel conversion). Conversion happens when a capture needs the
-/// frame. Invariant: `decoded`, when present, is the newest frame; storing a
-/// raw frame clears it.
-#[derive(Default)]
-struct LatestFrame {
-  raw: Option<RawFrame>,
-  decoded: Option<Arc<image::RgbaImage>>,
+/// One connected consumer per portal node, shared by one-shot captures and
+/// capture streams. A consumer whose worker stopped is replaced on next use.
+struct NodePool<T> {
+  nodes: HashMap<u32, Arc<T>>,
 }
 
-struct RawFrame {
-  bytes: Vec<u8>,
-  layout: FrameLayout,
+impl<T> Default for NodePool<T> {
+  fn default() -> Self {
+    Self {
+      nodes: HashMap::new(),
+    }
+  }
 }
 
-impl LatestFrame {
-  fn is_empty(&self) -> bool {
-    self.raw.is_none() && self.decoded.is_none()
+impl<T> fmt::Debug for NodePool<T> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.debug_struct("NodePool").field("node_ids", &self.nodes.keys()).finish()
+  }
+}
+
+impl<T: NodeConsumer> NodePool<T> {
+  fn get_or_open(&mut self, node_id: u32, open: impl FnOnce() -> DriverResult<Arc<T>>) -> DriverResult<Arc<T>> {
+    if let Some(node) = self.nodes.get(&node_id).filter(|node| node.is_alive()) {
+      return Ok(Arc::clone(node));
+    }
+    self.nodes.remove(&node_id);
+    let node = open()?;
+    self.nodes.insert(node_id, Arc::clone(&node));
+    Ok(node)
   }
 
-  /// Copies the frame region of a mapped buffer, reusing the previous allocation.
-  fn store_raw(&mut self, source: &[u8], layout: FrameLayout) {
-    let mut bytes = self.raw.take().map(|raw| raw.bytes).unwrap_or_default();
-    let layout = layout.copy_frame(source, &mut bytes);
-    self.raw = Some(RawFrame { bytes, layout });
-    self.decoded = None;
-  }
-
-  fn store_decoded(&mut self, image: Arc<image::RgbaImage>) {
-    self.decoded = Some(image);
+  fn remove(&mut self, node_id: u32) {
+    self.nodes.remove(&node_id);
   }
 
   fn clear(&mut self) {
-    self.raw = None;
-    self.decoded = None;
+    self.nodes.clear();
   }
-
-  /// The newest frame as RGBA, converting a raw copy at most once.
-  fn image(&mut self) -> Option<DriverResult<Arc<image::RgbaImage>>> {
-    if let Some(image) = &self.decoded {
-      return Some(Ok(Arc::clone(image)));
-    }
-    let raw = self.raw.as_ref()?;
-    Some(raw.layout.convert(&raw.bytes).map(|image| {
-      let image = Arc::new(image);
-      self.decoded = Some(Arc::clone(&image));
-      image
-    }))
-  }
-}
-
-fn take_stale_frame_response(
-  pending: &RefCell<Option<PendingFrameRequest>>,
-  latest: &RefCell<LatestFrame>,
-  now: Instant,
-) -> Option<(mpsc::SyncSender<WorkerFrameResult>, WorkerFrameResult)> {
-  let is_stale = pending.borrow().as_ref().and_then(|request| request.stale_after).is_some_and(|deadline| now >= deadline);
-  if !is_stale {
-    return None;
-  }
-  let image = latest.borrow_mut().image()?.map_err(|error| error.to_string());
-  let sender = pending.borrow_mut().take()?.sender;
-  Some((sender, image))
-}
-
-trait FrameReceiver: Send {
-  fn capture_frame(&mut self) -> DriverResult<image::RgbaImage>;
-}
-
-#[derive(Default)]
-struct FrameReceiverPool {
-  receivers: HashMap<u32, Box<dyn FrameReceiver>>,
-}
-
-impl fmt::Debug for FrameReceiverPool {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter.debug_struct("FrameReceiverPool").field("stream_ids", &self.receivers.keys()).finish()
-  }
-}
-
-impl FrameReceiverPool {
-  fn capture(&mut self, stream_id: u32, create: impl FnOnce() -> DriverResult<Box<dyn FrameReceiver>>) -> DriverResult<image::RgbaImage> {
-    if let std::collections::hash_map::Entry::Vacant(entry) = self.receivers.entry(stream_id) {
-      entry.insert(create()?);
-    }
-    let result = self.receivers.get_mut(&stream_id).expect("receiver was inserted above").capture_frame();
-    if result.is_err() {
-      self.receivers.remove(&stream_id);
-    }
-    result
-  }
-
-  fn clear(&mut self) {
-    self.receivers.clear();
-  }
-}
-
-enum PipeWireWorkerCommand {
-  Capture(mpsc::SyncSender<WorkerFrameResult>),
-  Stop,
-}
-
-struct PipeWireFrameReceiver {
-  commands: mpsc::Sender<PipeWireWorkerCommand>,
-  worker: Option<thread::JoinHandle<()>>,
-}
-
-impl fmt::Debug for PipeWireFrameReceiver {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter.debug_struct("PipeWireFrameReceiver").finish_non_exhaustive()
-  }
-}
-
-impl PipeWireFrameReceiver {
-  fn open(fd: StdOwnedFd, node_id: u32) -> DriverResult<Self> {
-    let (commands, command_receiver) = mpsc::channel();
-    let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-    let worker = thread::Builder::new()
-      .name(format!("auv-pipewire-{node_id}"))
-      .spawn(move || {
-        if let Err(error) = run_pipewire_receiver(fd, node_id, command_receiver, &ready_sender) {
-          let _ = ready_sender.try_send(Err(error.to_string()));
-        }
-      })
-      .map_err(|error| backend(format!("failed to start PipeWire capture worker: {error}")))?;
-    let mut receiver = Self {
-      commands,
-      worker: Some(worker),
-    };
-    match ready_receiver.recv_timeout(PIPEWIRE_FRAME_TIMEOUT) {
-      Ok(Ok(())) => Ok(receiver),
-      Ok(Err(error)) => {
-        receiver.stop();
-        Err(backend(error))
-      }
-      Err(mpsc::RecvTimeoutError::Timeout) => {
-        receiver.stop();
-        Err(backend("timed out initializing PipeWire screencast receiver"))
-      }
-      Err(mpsc::RecvTimeoutError::Disconnected) => {
-        receiver.stop();
-        Err(backend("PipeWire screencast receiver stopped during initialization"))
-      }
-    }
-  }
-
-  fn stop(&mut self) {
-    let _ = self.commands.send(PipeWireWorkerCommand::Stop);
-    if let Some(worker) = self.worker.take() {
-      let _ = worker.join();
-    }
-  }
-}
-
-impl FrameReceiver for PipeWireFrameReceiver {
-  fn capture_frame(&mut self) -> DriverResult<image::RgbaImage> {
-    let (frame_sender, frame_receiver) = mpsc::sync_channel(1);
-    self.commands.send(PipeWireWorkerCommand::Capture(frame_sender)).map_err(|_| backend("PipeWire screencast receiver stopped"))?;
-    match frame_receiver.recv_timeout(PIPEWIRE_FRAME_TIMEOUT) {
-      Ok(Ok(image)) => Ok((*image).clone()),
-      Ok(Err(error)) => Err(backend(error)),
-      Err(mpsc::RecvTimeoutError::Timeout) => Err(backend("timed out waiting for PipeWire screencast frame")),
-      Err(mpsc::RecvTimeoutError::Disconnected) => Err(backend("PipeWire screencast receiver stopped while waiting for a frame")),
-    }
-  }
-}
-
-impl Drop for PipeWireFrameReceiver {
-  fn drop(&mut self) {
-    self.stop();
-  }
-}
-
-fn run_pipewire_receiver(
-  fd: StdOwnedFd,
-  node_id: u32,
-  commands: mpsc::Receiver<PipeWireWorkerCommand>,
-  ready: &mpsc::SyncSender<Result<(), String>>,
-) -> DriverResult<()> {
-  // TODO(pipewire-serial-target): ScreenCast v6 deprecates reusable numeric
-  // node IDs in favor of `pipewire-serial` plus PW_KEY_TARGET_OBJECT. Keep the
-  // current node ID until the minimum portal/PipeWire compatibility boundary
-  // is explicitly raised and tested.
-  let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|error| backend(format!("failed to create PipeWire mainloop: {error}")))?;
-  let context =
-    pw::context::ContextBox::new(mainloop.loop_(), None).map_err(|error| backend(format!("failed to create PipeWire context: {error}")))?;
-  let core = context.connect_fd(fd, None).map_err(|error| backend(format!("failed to connect to portal PipeWire remote: {error}")))?;
-  let latest = Rc::new(RefCell::new(LatestFrame::default()));
-  let pending = Rc::new(RefCell::new(None));
-  let terminal_error = Rc::new(RefCell::new(None));
-  let state = PipeWireCaptureState {
-    format: Default::default(),
-    latest: Rc::clone(&latest),
-    pending: Rc::clone(&pending),
-    terminal_error: Rc::clone(&terminal_error),
-  };
-  let stream = pw::stream::StreamBox::new(
-    &core,
-    "auv-screen-capture",
-    properties! {
-      *pw::keys::MEDIA_TYPE => "Video",
-      *pw::keys::MEDIA_CATEGORY => "Capture",
-      *pw::keys::MEDIA_ROLE => "Screen",
-    },
-  )
-  .map_err(|error| backend(format!("failed to create PipeWire stream: {error}")))?;
-  let _listener = stream
-    .add_local_listener_with_user_data(state)
-    .state_changed(|_, state, _, new| {
-      if let pw::stream::StreamState::Error(error) = new {
-        let error = format!("PipeWire stream error: {error}");
-        *state.terminal_error.borrow_mut() = Some(error.clone());
-        if let Some(pending) = state.pending.borrow_mut().take() {
-          let _ = pending.sender.send(Err(error));
-        }
-      }
-    })
-    .param_changed(|_, state, id, param| {
-      let Some(param) = param else {
-        return;
-      };
-      if id != spa::param::ParamType::Format.as_raw() {
-        return;
-      }
-      let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param) else {
-        *state.terminal_error.borrow_mut() = Some("failed to parse PipeWire stream format".to_string());
-        return;
-      };
-      if media_type != spa::param::format::MediaType::Video || media_subtype != spa::param::format::MediaSubtype::Raw {
-        *state.terminal_error.borrow_mut() = Some(format!("unsupported PipeWire stream media type {media_type:?}/{media_subtype:?}"));
-        return;
-      }
-      if let Err(error) = state.format.parse(param) {
-        *state.terminal_error.borrow_mut() = Some(format!("failed to parse PipeWire raw video format: {error}"));
-      }
-    })
-    .process(|stream, state| {
-      let pending = state.pending.borrow_mut().take();
-      let Some(mut buffer) = stream.dequeue_buffer() else {
-        if let Some(pending) = pending {
-          *state.pending.borrow_mut() = Some(pending);
-        }
-        return;
-      };
-      let datas = buffer.datas_mut();
-      let frame = match datas.first_mut() {
-        Some(data) => mapped_frame(data, state.format),
-        None => Err(backend("PipeWire frame contained no data planes")),
-      };
-      if pending.is_none() && !state.latest.borrow().is_empty() {
-        // Keep a raw copy of frames that arrive while nobody is waiting. The
-        // stream only sends frames on damage, so a dropped frame could be the
-        // last one before the screen goes static; a later capture would then
-        // return an outdated image. Conversion waits until a capture asks.
-        match frame {
-          Ok((source, layout)) => state.latest.borrow_mut().store_raw(source, layout),
-          // An unreadable newest frame must not leave an older one looking current.
-          Err(_) => state.latest.borrow_mut().clear(),
-        }
-        return;
-      }
-      match frame.and_then(|(source, layout)| layout.convert(source)) {
-        Ok(image) => {
-          let image = Arc::new(image);
-          state.latest.borrow_mut().store_decoded(Arc::clone(&image));
-          if let Some(pending) = pending {
-            let _ = pending.sender.send(Ok(image));
-          }
-        }
-        Err(error) => {
-          if let Some(pending) = pending {
-            let _ = pending.sender.send(Err(error.to_string()));
-          }
-        }
-      }
-    })
-    .register()
-    .map_err(|error| backend(format!("failed to register PipeWire stream listener: {error}")))?;
-
-  let enum_format = shm_enum_format(PIPEWIRE_MAX_FRAMERATE);
-  let mut params = [Pod::from_bytes(&enum_format).ok_or_else(|| backend("failed to build PipeWire raw video format param"))?];
-  stream
-    .connect(
-      spa::utils::Direction::Input,
-      Some(node_id),
-      pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-      &mut params,
-    )
-    .map_err(|error| backend(format!("failed to connect PipeWire stream {node_id}: {error}")))?;
-
-  ready.send(Ok(())).map_err(|_| backend("PipeWire receiver initializer stopped waiting"))?;
-  loop {
-    match commands.try_recv() {
-      Ok(PipeWireWorkerCommand::Capture(sender)) => {
-        if let Some(error) = terminal_error.borrow().clone() {
-          let _ = sender.send(Err(error));
-        } else if pending.borrow().is_some() {
-          let _ = sender.send(Err("PipeWire receiver already has a pending frame request".to_string()));
-        } else {
-          *pending.borrow_mut() = Some(PendingFrameRequest {
-            sender,
-            stale_after: (!latest.borrow().is_empty()).then(|| Instant::now() + PIPEWIRE_REFRESH_WAIT),
-          });
-        }
-      }
-      Ok(PipeWireWorkerCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
-      Err(mpsc::TryRecvError::Empty) => {}
-    }
-    mainloop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::from_millis(20)));
-    if let Some((sender, image)) = take_stale_frame_response(&pending, &latest, Instant::now()) {
-      let _ = sender.send(image);
-    }
-  }
-  Ok(())
 }
 
 #[cfg(test)]

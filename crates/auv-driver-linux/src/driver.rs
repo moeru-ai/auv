@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::display::Display;
+use auv_driver_common::window::Window;
+use auv_driver_common::{
+  CaptureStream, CaptureStreamCapability, Driver, DriverDescriptor, DriverError, DriverResult, DriverSession, FrameSink, StreamConfig,
+};
 
 use crate::descriptor::{LinuxDriverDescriptor, linux_driver_descriptor};
 use crate::native::portal::{ClipboardSession, RestoreTokenStore, ScreenCastSession};
@@ -124,9 +128,41 @@ impl Driver for LinuxDriver {
   }
 }
 
-// TODO(capture-stream-platforms): resident streams land per platform; until then
-// every target reports Unsupported through the trait defaults.
-impl CaptureStreamCapability for LinuxDriverSession {}
+impl CaptureStreamCapability for LinuxDriverSession {
+  /// Window capture streams are not supported on Linux.
+  ///
+  /// TODO(linux-window-source-target-binding): an XDG portal window source is
+  /// chosen in the compositor's picker and its stream carries no window
+  /// identity, so nothing proves it shows this AT-SPI window (GNOME), and
+  /// xdg-desktop-portal-wlr offers a window source only with
+  /// ext-image-copy-capture. Stream the window's display instead. Revisit when
+  /// a source can be opened for a given window id (for example
+  /// `ext-image-capture-source-v1` foreign toplevels, or a mutter window id
+  /// that maps to the AT-SPI window) and an owner approves that binding.
+  fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    let _ = (window, config, sink);
+    Err(DriverError::unsupported_with_recovery(
+      "window capture stream on Linux",
+      "a portal window source cannot be bound to a window reference; stream its display",
+    ))
+  }
+
+  /// Streams the portal ScreenCast monitor that contains `display` over SHM
+  /// (`linux.pipewire.stream.shm` in each frame's `backend`).
+  fn open_display_stream(&self, display: &Display, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    if self.state.lock().expect("linux driver session state poisoned").capture_backend == CaptureBackend::WaylandScreencopy {
+      // TODO(linux-wlr-resident-stream): wlr-screencopy is one-shot here. A
+      // resident stream on that backend needs a per-frame screencopy (or
+      // ext-image-copy-capture) loop; the portal stream must not silently
+      // replace an explicitly selected capture backend.
+      return Err(DriverError::unsupported_with_recovery(
+        "display capture stream on the wlr-screencopy capture backend",
+        "select the portal capture backend to stream a display",
+      ));
+    }
+    crate::capture::open_display_stream(&self.state, display, config, sink)
+  }
+}
 
 // TODO(capture-stream-platforms): native encoders land with each platform's
 // stream slice.

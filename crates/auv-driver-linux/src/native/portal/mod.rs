@@ -5,6 +5,7 @@ mod input;
 mod persistence;
 mod request;
 mod screencast;
+mod stream;
 
 pub use clipboard::{ClipboardSession, PortalClipboard};
 pub use input::InputSession;

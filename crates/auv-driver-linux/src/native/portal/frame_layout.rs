@@ -7,6 +7,15 @@ use spa::param::video::VideoFormat;
 
 use crate::error::backend;
 
+/// A pixel region inside one frame buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PixelRect {
+  pub(super) x: u32,
+  pub(super) y: u32,
+  pub(super) width: u32,
+  pub(super) height: u32,
+}
+
 /// Validated geometry of one frame inside a mapped buffer.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameLayout {
@@ -61,12 +70,32 @@ impl FrameLayout {
     self.offset + self.stride * (self.height - 1) + self.width * self.bytes_per_pixel
   }
 
-  /// Copies the frame region of `source` into `bytes`, replacing its contents
-  /// but reusing its allocation, and returns the layout of the copy.
-  pub(super) fn copy_frame(&self, source: &[u8], bytes: &mut Vec<u8>) -> Self {
-    bytes.clear();
-    bytes.extend_from_slice(&source[self.offset..self.end()]);
-    Self { offset: 0, ..*self }
+  /// Copies the rows of `region` into packed bytes and returns them with
+  /// their layout (no padding, offset 0).
+  pub(super) fn copy_region(&self, source: &[u8], region: PixelRect) -> DriverResult<(Vec<u8>, FrameLayout)> {
+    let (x, y, width, height) = (region.x as usize, region.y as usize, region.width as usize, region.height as usize);
+    if width == 0 || height == 0 || x + width > self.width || y + height > self.height {
+      return Err(backend(format!("crop {region:?} is outside the {}x{} frame", self.width, self.height)));
+    }
+    if self.end() > source.len() {
+      return Err(backend(format!("PipeWire frame buffer is too small: need {} bytes, have {}", self.end(), source.len())));
+    }
+    let row_bytes = width * self.bytes_per_pixel;
+    let mut bytes = Vec::with_capacity(row_bytes * height);
+    for row in y..y + height {
+      let start = self.offset + row * self.stride + x * self.bytes_per_pixel;
+      bytes.extend_from_slice(&source[start..start + row_bytes]);
+    }
+    Ok((
+      bytes,
+      FrameLayout {
+        offset: 0,
+        stride: row_bytes,
+        width,
+        height,
+        ..*self
+      },
+    ))
   }
 
   pub(super) fn convert(&self, source: &[u8]) -> DriverResult<image::RgbaImage> {
@@ -111,14 +140,6 @@ impl FrameLayout {
     )
     .ok_or_else(|| backend("failed to build RGBA image from PipeWire frame"))
   }
-}
-
-/// The mapped bytes of one buffer plane with its validated frame layout.
-pub(super) fn mapped_frame(data: &mut spa::buffer::Data, format: spa::param::video::VideoInfoRaw) -> DriverResult<(&[u8], FrameLayout)> {
-  let (offset, stride) = (data.chunk().offset(), data.chunk().stride());
-  let source = data.data().ok_or_else(|| backend("PipeWire frame buffer is not memory-mapped"))?;
-  let layout = FrameLayout::new(format, offset, stride, source.len())?;
-  Ok((source, layout))
 }
 
 fn pipewire_bytes_per_pixel(format: VideoFormat) -> DriverResult<usize> {
