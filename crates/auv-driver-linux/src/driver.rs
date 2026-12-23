@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use auv_driver_common::{Driver, DriverDescriptor, DriverResult, DriverSession};
+use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession};
 
 use crate::descriptor::{LinuxDriverDescriptor, linux_driver_descriptor};
 use crate::native::portal::{ClipboardSession, RestoreTokenStore, ScreenCastSession};
@@ -123,6 +123,10 @@ impl Driver for LinuxDriver {
     })
   }
 }
+
+// TODO(capture-stream-platforms): resident streams land per platform; until then
+// every target reports Unsupported through the trait defaults.
+impl CaptureStreamCapability for LinuxDriverSession {}
 
 impl DriverSession for LinuxDriverSession {
   fn descriptor(&self) -> DriverDescriptor {

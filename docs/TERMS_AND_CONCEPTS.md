@@ -1689,6 +1689,33 @@ platforms.
   frames would no longer line up with the window's bounds), and the session replaces it on the
   next read.
 
+## Capture Stream
+
+Capture stream is a provisional term for a resident OS capture of one capture
+target (a Window or a Display) that pushes every new frame instead of being
+read once. It is not a supported capability yet; backends land per platform
+(`TODO(capture-stream-platforms)`). Every name below is *provisional*.
+
+- A driver only produces frames. A driver session that can stream implements
+  `CaptureStreamCapability` (`open_window_stream`, `open_display_stream`);
+  every method defaults to `Unsupported`, so a platform implements only the
+  targets it can stream.
+- The OS stream delivers to a **frame sink** (`FrameSink`) on a platform
+  thread: a new frame, `unchanged` (the OS said the content did not change),
+  `interrupted` (suspended, display off, lost) or `resumed`. A sink returns
+  quickly and never blocks on consumers.
+- A **stream frame** (`StreamFrame`) keeps its pixels in the surface the OS
+  handed out and copies CPU RGBA only on request (`to_capture`). Its
+  **frame time** (`FrameTime`) carries the OS source time and the arrival
+  time, both on the host monotonic clock (`host_monotonic_ns`). Ordering and
+  latency budgets use the arrival time, because some platforms stamp the
+  vblank a frame is meant for.
+- The Runner that opens a stream owns it: registry, leases, linger, and
+  fan-out to consumers. That ownership is not part of the driver contract.
+- The Background Session **frame stream** (see above) is a session-private
+  read of one window; a capture stream is shared across commands, Runs and
+  consumers.
+
 ## Input Mode
 
 Input mode is a provisional term for the caller's allowed input disturbance
