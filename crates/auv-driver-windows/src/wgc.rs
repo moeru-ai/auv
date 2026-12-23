@@ -1022,6 +1022,15 @@ mod stream_policy;
 
 #[cfg(target_os = "windows")]
 pub use stream::FrameStream;
+// What a resident capture stream (`crate::capture_stream`) needs from the stream; the stream
+// itself depends only on its policy, so the two modules do not depend on each other.
+#[cfg(target_os = "windows")]
+pub(crate) use stream::NewestFrame;
+#[cfg(target_os = "windows")]
+pub(crate) use stream_policy::Wake;
+// Device-loss recovery for resident streams (`crate::capture_stream`).
+#[cfg(target_os = "windows")]
+pub(crate) use native::is_device_lost_error_msg;
 
 /// Captures a target window using Windows.Graphics.Capture.
 ///

@@ -17,6 +17,11 @@
 //! A stream is bound to the window's capture region as it was when the stream opened. When that
 //! region changes size, the stream stops with [`StreamError::Resized`] and its owner opens a new
 //! one, because recreating the frame pool in place keeps the old origin (see `Shared::store`).
+//! A resident capture stream (`crate::capture_stream`, opened with [`FrameStream::open_resident`])
+//! instead follows a size change in place with `Direct3D11CaptureFramePool::Recreate` while the
+//! window's invisible border is the one it opened with, and only then ends with `Resized` (see
+//! [`super::stream_policy::resize_action`]). Background sessions and on-demand captures keep the
+//! reopen-only rule.
 //!
 //! Each frame is copied out of the WGC pool into a texture of the stream's own [`TexturePool`],
 //! so a read copies that texture to the CPU without holding up the next arriving frame, and the
@@ -24,12 +29,14 @@
 //! `SystemRelativeTime` and its arrival time, both in host QueryPerformanceCounter nanoseconds.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use auv_driver_common::FramePixels;
 use auv_driver_common::error::DriverResult;
+use auv_driver_common::geometry::Insets;
 use image::RgbaImage;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -39,12 +46,11 @@ use windows::Win32::Graphics::Direct3D11::{
   D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::core::{HRESULT, Interface};
 
 use super::native::{D3dContext, get_or_init_d3d_context, item_for_window};
-use super::stream_policy::{IdleTextures, qpc_to_ns, system_relative_time_ns};
+use super::stream_policy::{FrameFit, IdleTextures, ResizeAction, SessionSettings, Wake, frame_fit, resize_action, system_relative_time_ns};
 use super::{FrameUpdate, StreamError};
 use crate::error::{backend, invalid_input};
 
@@ -64,23 +70,6 @@ const POOL_IDLE: usize = 2;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Now on the host QueryPerformanceCounter, in nanoseconds: the clock WGC `SystemRelativeTime`
-/// is reported on (see [`system_relative_time_ns`]).
-fn qpc_now_ns() -> i64 {
-  static FREQUENCY: OnceLock<i64> = OnceLock::new();
-  let frequency = *FREQUENCY.get_or_init(|| {
-    let mut frequency = 0i64;
-    // SAFETY: a valid out pointer. The call cannot fail on Windows XP and later; a failure leaves
-    // 0, which `qpc_to_ns` maps to 0.
-    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
-    frequency
-  });
-  let mut counter = 0i64;
-  // SAFETY: a valid out pointer; the call cannot fail on Windows XP and later.
-  let _ = unsafe { QueryPerformanceCounter(&mut counter) };
-  qpc_to_ns(counter, frequency)
 }
 
 /// Textures a stream copies frames into, recycled when the last reference to a frame drops. WGC
@@ -215,6 +204,44 @@ impl TexturePool {
   }
 }
 
+/// The pixels of one resident stream frame: a texture of the stream's pool, read back to the CPU
+/// only when a consumer asks.
+///
+/// TODO(windows-stream-encoder): the Media Foundation encoder takes the texture itself through
+/// `as_any`; add an accessor for it with that encoder. Capture consumers only need `to_rgba`.
+struct WgcFramePixels {
+  frame: Arc<PooledTexture>,
+  pool: Arc<TexturePool>,
+}
+
+impl FramePixels for WgcFramePixels {
+  fn to_rgba(&self) -> DriverResult<RgbaImage> {
+    self.pool.read_rgba(&self.frame).map_err(backend)
+  }
+
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
+  }
+}
+
+/// The newest frame of a resident stream, for its owner.
+pub(crate) struct NewestFrame {
+  /// The stream's frame number: strictly increasing over stored frames.
+  pub(crate) number: u64,
+  pub(crate) pixel_size: (u32, u32),
+  pub(crate) source_time_ns: Option<i64>,
+  pub(crate) arrival_time_ns: i64,
+  pub(crate) pixels: Arc<dyn FramePixels>,
+}
+
+/// How a resident stream follows a resize in place, and whom it wakes.
+struct Follow {
+  hwnd: isize,
+  /// The window's invisible border when the stream opened; `None` when it could not be read.
+  opened_border: Option<Insets>,
+  wake: Arc<Wake>,
+}
+
 /// The newest stored frame and its times.
 #[derive(Clone)]
 struct StoredFrame {
@@ -228,11 +255,16 @@ struct Shared {
   /// Frames stored so far; each replaced the newest. Bumped under `inner`.
   frames: AtomicU64,
   closed: AtomicBool,
-  /// The capture region changed size; no frame after that is stored.
+  /// The capture region changed size in a way this stream does not follow; no frame after that
+  /// is stored.
   resized: AtomicBool,
+  /// Frame pools recreated in place after a size change.
+  recreates: AtomicU64,
   failure: Mutex<Option<String>>,
   inner: Mutex<Inner>,
   first_frame: Condvar,
+  /// Set for a resident stream; `None` keeps the reopen-only rule.
+  follow: Option<Follow>,
 }
 
 struct Inner {
@@ -261,19 +293,29 @@ unsafe impl Send for FrameStream {}
 unsafe impl Sync for FrameStream {}
 
 impl Shared {
+  /// Wakes readers waiting for a first frame and a resident stream's owner.
+  fn wake_owner(&self) {
+    self.first_frame.notify_all();
+    if let Some(follow) = &self.follow {
+      follow.wake.notify();
+    }
+  }
+
   fn fail(&self, message: String) {
     let mut failure = lock(&self.failure);
     if failure.is_none() {
       *failure = Some(message);
     }
     drop(failure);
-    self.first_frame.notify_all();
+    self.wake_owner();
   }
 
   /// Runs on a capture thread-pool thread each time the compositor delivers a frame.
   fn on_frame_arrived(&self, pool: &Direct3D11CaptureFramePool) {
     // Taken before draining, so the arrival time does not include this handler's own work.
-    let arrival_time_ns = qpc_now_ns();
+    // The host QueryPerformanceCounter clock WGC `SystemRelativeTime` is reported on (see
+    // [`system_relative_time_ns`]).
+    let arrival_time_ns = auv_driver_common::host_monotonic_ns();
     // Take everything queued and keep the newest: an older frame is already out of date, and
     // dropping it returns its buffer to the pool.
     let mut newest: Option<Direct3D11CaptureFrame> = None;
@@ -289,13 +331,13 @@ impl Shared {
       }
     }
     if let Some(frame) = newest
-      && let Err(message) = self.store(&frame, arrival_time_ns)
+      && let Err(message) = self.store(pool, &frame, arrival_time_ns)
     {
       self.fail(message);
     }
   }
 
-  fn store(&self, frame: &Direct3D11CaptureFrame, arrival_time_ns: i64) -> Result<(), String> {
+  fn store(&self, pool: &Direct3D11CaptureFramePool, frame: &Direct3D11CaptureFrame, arrival_time_ns: i64) -> Result<(), String> {
     let content = frame.ContentSize().map_err(|error| format!("ContentSize failed: {error}"))?;
     // A missing time does not fail the stream: the pixels are still the newest frame.
     let source_time_ns = frame.SystemRelativeTime().ok().map(|time| system_relative_time_ns(time.Duration));
@@ -311,7 +353,38 @@ impl Shared {
       return Err(format!("unsupported pixel format {:?}: window frames are expected as B8G8R8A8", description.Format));
     }
 
-    let inner = lock(&self.inner);
+    let mut inner = lock(&self.inner);
+    if let Some(follow) = &self.follow {
+      let pool_size = (inner.size.Width as u32, inner.size.Height as u32);
+      match frame_fit(pool_size, (content.Width, content.Height), (description.Width, description.Height)) {
+        FrameFit::Fits => {}
+        FrameFit::Stale => return Ok(()),
+        FrameFit::Resized => {
+          let minimized = crate::window::probe_window(follow.hwnd).minimized;
+          match resize_action(minimized, follow.opened_border, crate::window::invisible_border_of(follow.hwnd)) {
+            ResizeAction::Ignore => return Ok(()),
+            ResizeAction::Recreate => {
+              // The frame in hand still has the old pool's size and is dropped. Release its buffer
+              // before the pool is recreated, as ScreenCapture.NET does.
+              let _ = frame.Close();
+              pool
+                .Recreate(&self.pool.d3d.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, BUFFERS, content)
+                .map_err(|error| format!("Recreate failed: {error}"))?;
+              inner.size = content;
+              self.recreates.fetch_add(1, Ordering::Relaxed);
+              return Ok(());
+            }
+            ResizeAction::Reopen => {
+              drop(inner);
+              self.resized.store(true, Ordering::Release);
+              self.wake_owner();
+              return Ok(());
+            }
+          }
+        }
+      }
+      return self.keep(inner, &source, (description.Width, description.Height), source_time_ns, arrival_time_ns);
+    }
     // NOTICE: a changed content size ends the stream instead of recreating the pool. Measured on
     // Windows 11 (`background-session-eval geometry`): a window whose DWM frame bounds first
     // covered its whole rectangle and, after a move, only its visible frame kept arriving from the
@@ -319,15 +392,27 @@ impl Shared {
     // capture session opened at that moment lined up. Frames that do not line up with the window's
     // frame send every point read off them to the wrong place, so the owner opens a new stream.
     // Removal condition: `Recreate` keeping frames aligned with the window's current frame bounds
-    // on the supported Windows builds.
+    // on the supported Windows builds. A resident stream follows the same rule only when the
+    // border changed (above).
     if content.Width > 0 && content.Height > 0 && (content.Width != inner.size.Width || content.Height != inner.size.Height) {
       drop(inner);
       self.resized.store(true, Ordering::Release);
       self.first_frame.notify_all();
       return Ok(());
     }
-    let mut inner = inner;
-    let texture = self.pool.copy(&source, (description.Width, description.Height))?;
+    self.keep(inner, &source, (description.Width, description.Height), source_time_ns, arrival_time_ns)
+  }
+
+  /// Copies `source` into the stream's pool and makes it the newest frame.
+  fn keep(
+    &self,
+    mut inner: MutexGuard<'_, Inner>,
+    source: &ID3D11Texture2D,
+    size: (u32, u32),
+    source_time_ns: Option<i64>,
+    arrival_time_ns: i64,
+  ) -> Result<(), String> {
+    let texture = self.pool.copy(source, size)?;
     // Replacing the previous newest frame returns its texture to the pool unless a read still
     // holds it.
     inner.newest = Some(StoredFrame {
@@ -337,7 +422,7 @@ impl Shared {
     });
     self.frames.fetch_add(1, Ordering::Release);
     drop(inner);
-    self.first_frame.notify_all();
+    self.wake_owner();
     Ok(())
   }
 }
@@ -350,9 +435,29 @@ impl FrameStream {
     Self::open_item(d3d, &item)
   }
 
+  /// Starts a resident capture stream of `hwnd`: it follows resizes in place where that keeps
+  /// frames aligned, asks WGC for updates at up to twice `max_fps`, includes the window's menus
+  /// and popups where the OS supports it, and notifies `wake` on every stored frame and state
+  /// change. Its owner takes frames with [`Self::newest_after`].
+  pub(crate) fn open_resident(hwnd: HWND, max_fps: u32, wake: Arc<Wake>) -> DriverResult<Self> {
+    let d3d = get_or_init_d3d_context()?;
+    let item = item_for_window(hwnd)?;
+    let raw = hwnd.0 as isize;
+    let follow = Follow {
+      hwnd: raw,
+      opened_border: crate::window::invisible_border_of(raw),
+      wake,
+    };
+    Self::open_with(d3d, &item, SessionSettings::resident(max_fps), Some(follow))
+  }
+
   /// Shares pool draining and GPU/CPU staging with on-demand window and display capture.
   /// The context is resolved before taking the on-demand cache lock, preserving reset lock order.
   pub(super) fn open_item(d3d: Arc<D3dContext>, item: &GraphicsCaptureItem) -> DriverResult<Self> {
+    Self::open_with(d3d, item, SessionSettings::on_demand(), None)
+  }
+
+  fn open_with(d3d: Arc<D3dContext>, item: &GraphicsCaptureItem, settings: SessionSettings, follow: Option<Follow>) -> DriverResult<Self> {
     let size = item.Size().map_err(|error| backend(format!("failed to read the capture item size: {error}")))?;
     if size.Width <= 0 || size.Height <= 0 {
       return Err(invalid_input(format!("target has zero or invalid dimensions ({}x{}); target may be minimized", size.Width, size.Height)));
@@ -365,6 +470,7 @@ impl FrameStream {
       frames: AtomicU64::new(0),
       closed: AtomicBool::new(false),
       resized: AtomicBool::new(false),
+      recreates: AtomicU64::new(0),
       failure: Mutex::new(None),
       inner: Mutex::new(Inner {
         size,
@@ -372,6 +478,7 @@ impl FrameStream {
         delivered: 0,
       }),
       first_frame: Condvar::new(),
+      follow,
     });
 
     let arrived = shared.clone();
@@ -389,18 +496,32 @@ impl FrameStream {
     item
       .Closed(&TypedEventHandler::new(move |_, _| {
         closing.closed.store(true, Ordering::Release);
-        closing.first_frame.notify_all();
+        closing.wake_owner();
         Ok(())
       }))
       .map_err(|error| backend(format!("failed to register the Closed handler: {error}")))?;
 
     let session =
       frame_pool.CreateCaptureSession(item).map_err(|error| backend(format!("failed to create the capture session: {error}")))?;
-    let _ = session.SetIsBorderRequired(false);
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    // TODO(windows-resident-stream): `MinUpdateInterval` stays at the OS default (about 60 fps).
-    // Lifting or capping it needs a frame-rate limit from the stream's caller; the resident WGC
-    // window stream slice owns that setting.
+    // NOTICE: every setter below is feature-detected by trying it. windows-rs casts the session to
+    // the WinRT interface that carries the property, and a build without that interface fails the
+    // call; the session then keeps the OS default. The border and cursor setters exist from
+    // Windows 10 2104 and Windows 11; an older build keeps the border and the cursor, which only
+    // changes what the user sees around the window.
+    let _ = session.SetIsBorderRequired(settings.border_required);
+    let _ = session.SetIsCursorCaptureEnabled(settings.cursor_capture);
+    // On-demand captures and background sessions leave the update interval and secondary windows
+    // at the OS default (`SessionSettings::on_demand`), so their frames are as before.
+    if let Some(interval) = settings.min_update_interval_hns {
+      // NOTICE: `MinUpdateInterval` is only on newer Windows 11 builds. Without it WGC updates
+      // at about 60 per second, so a stream asking for more gets at most that.
+      let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval });
+    }
+    if settings.include_secondary_windows {
+      // NOTICE: `IncludeSecondaryWindows` is only on newer Windows 11 builds. Without it a
+      // window's menus and popups, which are separate top-level windows, are not in its frames.
+      let _ = session.SetIncludeSecondaryWindows(true);
+    }
     session.StartCapture().map_err(|error| backend(format!("failed to start the capture session: {error}")))?;
     Ok(Self {
       shared,
@@ -412,6 +533,38 @@ impl FrameStream {
   /// Frames the compositor has delivered so far. Constant while the window does not change.
   pub fn frames_delivered(&self) -> u64 {
     self.shared.frames.load(Ordering::Acquire)
+  }
+
+  /// Frame pools recreated in place after a size change; always 0 outside a resident stream.
+  pub(crate) fn recreates(&self) -> u64 {
+    self.shared.recreates.load(Ordering::Relaxed)
+  }
+
+  /// Whether the stream can still deliver frames, and why not.
+  pub(crate) fn state(&self) -> Result<(), StreamError> {
+    self.check()
+  }
+
+  /// The newest stored frame if it is newer than frame number `seen`. Never waits and never
+  /// copies to the CPU; the frame's texture stays out of the pool until its pixels drop.
+  pub(crate) fn newest_after(&self, seen: u64) -> Option<NewestFrame> {
+    let inner = lock(&self.shared.inner);
+    let number = self.shared.frames.load(Ordering::Acquire);
+    if number <= seen {
+      return None;
+    }
+    let newest = inner.newest.clone()?;
+    drop(inner);
+    Some(NewestFrame {
+      number,
+      pixel_size: newest.texture.size,
+      source_time_ns: newest.source_time_ns,
+      arrival_time_ns: newest.arrival_time_ns,
+      pixels: Arc::new(WgcFramePixels {
+        frame: newest.texture,
+        pool: Arc::clone(&self.shared.pool),
+      }),
+    })
   }
 
   fn check(&self) -> Result<(), StreamError> {
