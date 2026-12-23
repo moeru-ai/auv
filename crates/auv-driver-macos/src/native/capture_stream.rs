@@ -217,10 +217,12 @@ pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
 ///
 /// NOTICE(capture-stream-window-geometry): the origin stays the window
 /// position at open; a desktop-independent window filter follows moves, but
-/// screen bounds go stale. The size follows the content: a window larger than
-/// the output is shrunk by `content_scale`, so the frame's scale drops with it
-/// and its bounds keep the real window size. A move to a display with another
-/// backing scale is not followed either (`opened_scale` is fixed).
+/// screen bounds go stale. The size follows the content: until the native
+/// side resizes the output to a grown window (`followWindowSize` in
+/// `CaptureStream.swift`), SCK shrinks it by `content_scale`, so the frame's
+/// scale drops with it and its bounds keep the real window size. A move to a
+/// display with another backing scale is not followed (`opened_scale` is
+/// fixed).
 fn frame_geometry(context: &StreamContext, pixel_size: PixelSize, content_scale: f64) -> (Rect, f64) {
   let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
     content_scale
