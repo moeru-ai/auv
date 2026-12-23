@@ -10,7 +10,7 @@
 //! It prints delivered fps, frame age (arrival minus source time) and frame
 //! intervals, the numbers recorded as evidence for the stream backend.
 #![cfg(target_os = "macos")]
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,8 +22,7 @@ use auv_driver_macos::{MacosDriver, MacosDriverSession};
 
 struct Fixture {
   child: Child,
-  /// Held open: the fixture exits when its stdin closes.
-  _stdin: ChildStdin,
+  stdin: ChildStdin,
   lines: Receiver<String>,
   /// The fixture's CGWindowID, from its `ready` line.
   window_id: String,
@@ -46,7 +45,7 @@ impl Fixture {
     });
     Self {
       child,
-      _stdin: stdin,
+      stdin,
       lines,
       window_id: String::new(),
     }
@@ -56,6 +55,10 @@ impl Fixture {
   fn expect(&self, prefix: &str, timeout: Duration) -> String {
     let line = self.lines.recv_timeout(timeout).unwrap_or_else(|error| panic!("fixture did not print `{prefix}`: {error}"));
     line.strip_prefix(prefix).unwrap_or_else(|| panic!("expected `{prefix}`, got `{line}`")).trim().to_string()
+  }
+
+  fn send(&mut self, command: &str) {
+    writeln!(self.stdin, "{command}").expect("write to the fixture");
   }
 }
 
@@ -191,7 +194,16 @@ fn window_stream_delivers_timestamped_frames_of_an_animated_window() {
   std::thread::sleep(Duration::from_millis(250));
 
   let state = sink.state.lock().unwrap();
-  assert!(state.interruptions.is_empty(), "stream was interrupted: {:?}", state.interruptions);
+  // NOTICE(capture-stream-transient-suspension): SCK sometimes reports a
+  // freshly shown window `suspended` for a few samples (seen at sequence 4,
+  // with and without output resizing, 2026-12-24); frames resume on their
+  // own. Only a lost stream fails the test.
+  assert!(
+    !state.interruptions.iter().any(|interruption| matches!(interruption, StreamInterruption::Lost { .. })),
+    "stream was lost: {:?}",
+    state.interruptions
+  );
+  eprintln!("{} suspended callbacks", state.interruptions.len());
   assert_eq!(state.after_stop, 0, "no frames after stop");
   assert_eq!(state.frames.len(), stopped_at);
 
@@ -220,13 +232,93 @@ fn window_stream_delivers_timestamped_frames_of_an_animated_window() {
   assert!(ages.iter().all(|age| (-50.0..250.0).contains(age)), "source times are on the host clock");
   assert_eq!(capture.image.width(), newest.pixel_size.width);
   assert_eq!(capture.backend, "macos.screencapturekit.stream");
-  assert!((newest.bounds.size.width - window.frame.size.width).abs() <= 1.0);
-  assert!((newest.bounds.size.height - window.frame.size.height).abs() <= 1.0);
+  let window = fixture_window(&session, &fixture.window_id);
+  let size = (newest.bounds.size, window.frame.size);
+  assert!(
+    (size.0.width - size.1.width).abs() <= 1.0 && (size.0.height - size.1.height).abs() <= 1.0,
+    "frame bounds {:?} match the window {:?}",
+    size.0,
+    size.1
+  );
+}
+
+/// Resizes the fixture to `width`x`height` content points and waits until the
+/// stream delivers frames of the new window size at the opened scale.
+/// `chrome` is the title bar height in points.
+fn resize_and_follow(fixture: &mut Fixture, sink: &RecordingSink, scale: f64, chrome: f64, width: u32, height: u32) {
+  let before = sink.state.lock().unwrap().frames.len();
+  let requested = host_monotonic_ns();
+  fixture.send(&format!("resize {width} {height}"));
+  fixture.expect("resized", Duration::from_secs(5));
+  let window_size = (f64::from(width), f64::from(height) + chrome);
+  let expected = ((window_size.0 * scale).round() as u32, (window_size.1 * scale).round() as u32);
+  let matches = |frame: &(i64, Option<i64>, u32, u32, f64, f64)| frame.2.abs_diff(expected.0) <= 2 && frame.3.abs_diff(expected.1) <= 2;
+  if !sink.reaches(Duration::from_secs(3), |state| state.frames[before..].iter().any(matches)) {
+    let state = sink.state.lock().unwrap();
+    let newest = state.newest.as_ref().unwrap();
+    panic!(
+      "no {}x{} px frame within 3 s of resizing to {window_size:?} pt; newest frame {:?} px, bounds {:?}, scale {}",
+      expected.0, expected.1, newest.pixel_size, newest.bounds, newest.scale_factor
+    );
+  }
+
+  let state = sink.state.lock().unwrap();
+  let after = &state.frames[before..];
+  let first = after.iter().position(matches).unwrap();
+  eprintln!(
+    "resize to {}x{} pt: {} frames before the first {}x{} px frame, {:.1} ms after the resize request",
+    window_size.0,
+    window_size.1,
+    first,
+    expected.0,
+    expected.1,
+    (after[first].0 - requested) as f64 / 1e6
+  );
+  let mut interim: Vec<(u32, u32)> = after[..first].iter().map(|frame| (frame.2, frame.3)).collect();
+  interim.dedup();
+  eprintln!("  interim pixel sizes: {interim:?}");
+  let newest = state.newest.as_ref().unwrap();
+  assert!((newest.bounds.size.width - window_size.0).abs() <= 1.0, "bounds follow the window: {:?}", newest.bounds);
+  assert!((newest.bounds.size.height - window_size.1).abs() <= 1.0, "bounds follow the window: {:?}", newest.bounds);
+  assert!((newest.scale_factor - scale).abs() < 0.01, "the scale stays the opened scale: {}", newest.scale_factor);
+}
+
+#[test]
+#[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
+fn window_stream_follows_a_resized_window() {
+  let mut fixture = Fixture::spawn();
+  fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
+  let session = MacosDriver::default().open_local().unwrap();
+  let window = fixture_window(&session, &fixture.window_id);
+  let sink = Arc::new(RecordingSink::default());
+  let mut stream = session.open_window_stream(&window, StreamConfig::default(), sink.clone()).expect("open the window stream");
+  sink.wait_until(Duration::from_secs(5), "the first frame", |state| !state.frames.is_empty());
+  let (scale, opened_height) = {
+    let state = sink.state.lock().unwrap();
+    let first = state.newest.as_ref().unwrap();
+    (first.scale_factor, first.bounds.size.height)
+  };
+  // The fixture opens with 480x320 pt of content.
+  let chrome = opened_height - 320.0;
+
+  // Grow past the opened size, then shrink below it.
+  resize_and_follow(&mut fixture, &sink, scale, chrome, 720, 480);
+  resize_and_follow(&mut fixture, &sink, scale, chrome, 360, 240);
+  let newest = sink.state.lock().unwrap().newest.clone().unwrap();
+  let capture = newest.to_capture().expect("materialize the resized frame");
+  assert_eq!((capture.image.width(), capture.image.height()), (newest.pixel_size.width, newest.pixel_size.height));
+  stream.stop().expect("stop the stream");
+  let state = sink.state.lock().unwrap();
+  assert!(
+    !state.interruptions.iter().any(|interruption| matches!(interruption, StreamInterruption::Lost { .. })),
+    "stream was lost: {:?}",
+    state.interruptions
+  );
 }
 
 // ROOT CAUSE:
 //
-// If ScreenCaptureKit ended a stream on its own (the window closed,
+// If ScreenCaptureKit ended a stream on its own (the owning process exited,
 // `didStopWithError`), stopping it afterwards called `stopCapture` on a dead
 // `SCStream`, which fails.
 //
@@ -235,7 +327,7 @@ fn window_stream_delivers_timestamped_frames_of_an_animated_window() {
 // The fix keeps stopping an ended stream a quiet no-op.
 #[test]
 #[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
-fn stopping_a_stream_of_a_closed_window_is_a_no_op() {
+fn stopping_a_stream_whose_window_process_exited_is_a_no_op() {
   let mut fixture = Fixture::spawn();
   fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
   let session = MacosDriver.open_local().unwrap();
@@ -244,8 +336,9 @@ fn stopping_a_stream_of_a_closed_window_is_a_no_op() {
   let mut stream = session.open_window_stream(&window, StreamConfig::default(), sink.clone()).expect("open the window stream");
   sink.wait_until(Duration::from_secs(5), "the first frame", |state| !state.frames.is_empty());
 
-  fixture.send("close");
-  fixture.expect("closed", Duration::from_secs(5));
+  // NOTICE: on macOS 26 closing the window does not end its SCK stream (SCK keeps reporting idle
+  // frames), so the test ends the owning process, which SCK reports as `.stopped` at once.
+  drop(fixture);
   sink.wait_until(Duration::from_secs(5), "the stream to be lost", |state| {
     state.interruptions.iter().any(|interruption| matches!(interruption, StreamInterruption::Lost { .. }))
   });

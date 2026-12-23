@@ -5,9 +5,8 @@ import Darwin
 // display refresh, so ScreenCaptureKit has new content to deliver, and it
 // resizes on request.
 //
-// stdout: `ready <CGWindowID>`, then `resized <width> <height>` per resize
-// and `closed` once the window is closed.
-// stdin: `resize <width> <height>` in points, or `close`.
+// stdout: `ready <CGWindowID>`, then `resized <width> <height>` per resize.
+// stdin: `resize <width> <height>` in points.
 
 setbuf(stdout, nil)
 
@@ -45,14 +44,6 @@ RunLoop.main.add(timer, forMode: .common)
 DispatchQueue.global().async {
   while let line = readLine() {
     let parts = line.split(separator: " ")
-    if parts == ["close"] {
-      DispatchQueue.main.async {
-        timer.invalidate()
-        window.close()
-        print("closed")
-      }
-      continue
-    }
     guard parts.count == 3, parts[0] == "resize", let width = Double(parts[1]), let height = Double(parts[2]) else { continue }
     DispatchQueue.main.async {
       // Keep the top-left corner where it is; AppKit frames grow upwards.
@@ -68,7 +59,8 @@ DispatchQueue.global().async {
   DispatchQueue.main.async { app.terminate(nil) }
 }
 
-print("ready \(window.windowNumber)")
+// Report once the run loop runs, so the window is on screen at its final frame.
+DispatchQueue.main.async { print("ready \(window.windowNumber)") }
 // A failed test must not leave the window running indefinitely.
 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { app.terminate(nil) }
 app.run()
