@@ -2631,6 +2631,12 @@ fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFr
       height: capture.image.height(),
     }),
     thumbhash: Vec::new(),
+    // TODO(capture-stream-runner): the Runner capture stream slice answers
+    // captures from open streams and fills these.
+    source: proto::CaptureSource::OneShot as i32,
+    frame_time: None,
+    stream: None,
+    stream_fallback: None,
   }
 }
 
