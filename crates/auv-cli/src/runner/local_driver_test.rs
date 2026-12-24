@@ -213,6 +213,21 @@ fn input_action_wire_preserves_confirmed_readback() {
   assert_eq!(actual, expected);
 }
 
+#[test]
+fn input_action_wire_preserves_applied_timing() {
+  let mut expected = auv_driver::InputActionResult::single_success(auv_driver::InputDeliveryPath::ForegroundSystemEvents);
+  expected.applied_timing = Some(auv_driver::AppliedInputTiming {
+    pointer_settle_ms: 20,
+    button_hold_ms: 34,
+    modifier_settle_ms: 40,
+  });
+  let wire = input_action_to_proto(expected.clone()).expect("encode timed action");
+  let hold = wire.applied_timing.as_ref().and_then(|timing| timing.button_hold).expect("button hold on the wire");
+  assert_eq!((hold.seconds, hold.nanos), (0, 34_000_000));
+  let actual = auv::client::runner::input_action_result_from_proto(wire).expect("decode timed action");
+  assert_eq!(actual, expected);
+}
+
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn shared_accessibility_service_preserves_windows_missing_app_and_path_refusals() {
@@ -1012,6 +1027,7 @@ fn input_action_mapper_preserves_attempts_and_disturbance() {
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::Foreground,
     clipboard_disturbance: auv_driver::DisturbanceLevel::Temporary,
+    applied_timing: None,
   })
   .expect("valid canonical action");
 

@@ -39,9 +39,9 @@ pub use geometry::{
   ProjectionDerivationFamily, ProjectionSourceSpace, Rect, RelativeRect, ScreenPoint, Size, WindowPoint, WorldPoint,
 };
 pub use input::{
-  ActivationPolicy, Click, ClickModifiers, ClickOptions, DisturbanceLevel, INPUT_ACTION_RESULT_PURPOSE, InputActionProgress,
-  InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, InputPreparationLease, InputTarget, KeyPressOptions, KeyboardInput,
-  KeyboardInputError, KeyboardInputProgress, MouseButton, PasteTextOptions, PrepareForInputOptions, PressKeysOptions, Scroll,
+  ActivationPolicy, AppliedInputTiming, Click, ClickModifiers, ClickOptions, DisturbanceLevel, INPUT_ACTION_RESULT_PURPOSE,
+  InputActionProgress, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, InputPreparationLease, InputTarget, KeyPressOptions,
+  KeyboardInput, KeyboardInputError, KeyboardInputProgress, MouseButton, PasteTextOptions, PrepareForInputOptions, PressKeysOptions, Scroll,
   ScrollDeliveryCandidate, ScrollDeliveryStrategy, ScrollOptions, TextSubmit, TypeTextOptions, WaitOptions, WindowClickStrategy,
   WindowInput,
 };

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::InputTiming;
 use crate::driver::InputBackend;
 use crate::driver::LinuxDriverSessionState;
 use crate::error::{backend, invalid_input};
@@ -9,8 +10,8 @@ use auv_driver_common::KeyboardBackend;
 use auv_driver_common::error::{DriverError, DriverResult};
 use auv_driver_common::geometry::Point;
 use auv_driver_common::input::{
-  Click, ClickModifiers, DisturbanceLevel, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, KeyPressOptions,
-  PasteTextOptions, Scroll, TextSubmit, TypeTextOptions,
+  AppliedInputTiming, Click, ClickModifiers, DisturbanceLevel, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy,
+  KeyPressOptions, PasteTextOptions, Scroll, TextSubmit, TypeTextOptions,
 };
 
 use crate::clipboard::{
@@ -207,8 +208,32 @@ pub(crate) fn click_at(
   modifiers: ClickModifiers,
 ) -> DriverResult<InputActionResult> {
   let keys = click_modifier_keysyms(modifiers);
+  // Sessions open with the state's timing and keep it, so this is the timing
+  // the click schedule runs with.
+  let timing = state.lock().map_err(|_| backend("linux driver session state poisoned"))?.input_timing;
   with_input_session(state, |session| session.click_at(point, button, click, &keys))?;
-  Ok(pointer_result())
+  Ok(click_result(timing, !keys.is_empty()))
+}
+
+/// The pointer result of a delivered click, with the click schedule's waits.
+///
+/// NOTICE: waits are recorded in whole milliseconds. The frontend configures
+/// whole milliseconds (`AUV_LINUX_INPUT_TIMING`); a library host that sets a
+/// sub-millisecond `InputTiming` sees it truncated in the evidence.
+fn click_result(timing: InputTiming, held_modifiers: bool) -> InputActionResult {
+  let millis = |wait: Duration| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+  InputActionResult {
+    applied_timing: Some(AppliedInputTiming {
+      pointer_settle_ms: millis(timing.pointer_settle),
+      button_hold_ms: millis(timing.button_hold),
+      modifier_settle_ms: if held_modifiers {
+        millis(timing.modifier_settle)
+      } else {
+        0
+      },
+    }),
+    ..pointer_result()
+  }
 }
 
 fn click_modifier_keysyms(modifiers: ClickModifiers) -> Vec<i32> {
@@ -342,6 +367,7 @@ pub(crate) fn paste_prepared(
       mouse_disturbance: DisturbanceLevel::None,
       focus_disturbance: DisturbanceLevel::Unknown,
       clipboard_disturbance: DisturbanceLevel::Temporary,
+      applied_timing: None,
     }),
     (Err(action_error), Ok(())) => Err(action_error),
     (Ok(()), Err(restore_error)) => Err(crate::error::backend(format!("pasted text but failed to restore clipboard: {restore_error}"))),
@@ -363,6 +389,7 @@ pub fn reserved_input_result(reason: impl Into<String>) -> InputActionResult {
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::None,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   }
 }
 
@@ -463,14 +490,12 @@ pub(crate) fn keyboard_result() -> InputActionResult {
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Unknown,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   }
 }
 
-/// TODO(input-timing-evidence): the effective `InputTiming` is not part of the
-/// action result. `InputActionResult` and its proto projection have no field
-/// for delivery parameters, and adding one is a shared schema change across
-/// drivers, proto and SDK. Until an owner-approved slice adds it, the timing is
-/// visible once per driver configuration (`auv doctor`, `input_timing`).
+/// Moves, button transitions and scrolls insert no configurable wait, so their
+/// `applied_timing` is `None`; clicks use [`click_result`].
 fn pointer_result() -> InputActionResult {
   InputActionResult {
     selected_path: InputDeliveryPath::ForegroundSystemEvents,
@@ -481,6 +506,7 @@ fn pointer_result() -> InputActionResult {
     mouse_disturbance: DisturbanceLevel::Temporary,
     focus_disturbance: DisturbanceLevel::Unknown,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   }
 }
 
