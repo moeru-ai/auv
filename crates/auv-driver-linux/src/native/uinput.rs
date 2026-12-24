@@ -14,7 +14,7 @@ use evdev::{
 
 use super::keymap::Keymap;
 use crate::{
-  capture::list_displays,
+  capture::OutputLayout,
   error::{backend, invalid_input},
   input::{combine_release, keysym, with_held_keys},
 };
@@ -35,6 +35,10 @@ pub(crate) struct InputSession {
   /// layouts while one driver session stays open.
   keymap: Keymap,
   keys: AttributeSet<KeyCode>,
+  /// The output layout that absolute motion is scaled against. It stays on
+  /// one Wayland connection for the session and follows hotplug and mode
+  /// changes, so a move neither reconnects nor waits for the compositor.
+  outputs: OutputLayout,
   wheel_remainder: (f64, f64),
   /// Cumulative high-resolution units, used to emit legacy notches when the
   /// running total crosses a notch boundary.
@@ -44,6 +48,7 @@ pub(crate) struct InputSession {
 impl InputSession {
   pub fn open() -> DriverResult<Self> {
     let keymap = Keymap::load()?;
+    let outputs = OutputLayout::open()?;
     let keys: AttributeSet<KeyCode> = keymap.keys().chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
     let axes: AttributeSet<RelativeAxisCode> = [
       RelativeAxisCode::REL_WHEEL,
@@ -75,6 +80,7 @@ impl InputSession {
       device,
       keymap,
       keys,
+      outputs,
       wheel_remainder: (0.0, 0.0),
       hi_res_total: (0, 0),
     })
@@ -90,17 +96,13 @@ impl InputSession {
   }
 
   pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
-    // TODO(uinput-output-layout-cache): every move still reads the output
-    // layout over a new Wayland connection. Caching it needs `wl_output` /
-    // `xdg_output` change tracking, because a stale layout would silently
-    // mis-target clicks. Trigger: a uinput probe that shows the per-move cost.
-    let displays = list_displays()?.displays;
+    let displays = self.outputs.targets()?;
     // TODO: per-output absolute-device mapping differs across compositors.
     // Multi-output delivery awaits an explicit mapping contract and live tests.
     if displays.len() != 1 {
       return Err(invalid_input("uinput absolute pointer currently requires one Wayland output"));
     }
-    let events = motion_events(point, displays[0].frame)?;
+    let events = motion_events(point, displays[0].display.frame)?;
     self.device.emit(&events).map_err(|error| backend(format!("move uinput pointer: {error}")))
   }
 

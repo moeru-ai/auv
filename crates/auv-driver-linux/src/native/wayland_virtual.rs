@@ -95,6 +95,12 @@ pub(crate) struct InputSession {
   connection: Connection,
   queue: EventQueue<State>,
   state: State,
+  /// TODO(wayland-virtual-output-hotplug): one pointer per output, mapped
+  /// from the layout read at open. Output hotplug or mode changes are not
+  /// followed; uinput follows them through `OutputLayout`, but here a change
+  /// also needs the per-output virtual pointers recreated. A new layout takes
+  /// effect when the input session reopens. Trigger: a caller that changes
+  /// outputs while one driver session stays open.
   pointers: Vec<PointerTarget>,
   keyboard: ZwpVirtualKeyboardV1,
   keymap: Keymap,
@@ -214,11 +220,29 @@ impl InputSession {
     self.started_at.elapsed().as_millis() as u32
   }
 
+  /// Sends the queued requests and waits until the compositor has processed
+  /// them, so a protocol error or a lost connection surfaces on the action
+  /// that caused it.
+  ///
+  /// TODO(wayland-virtual-gesture-roundtrip): button, scroll and key events
+  /// still wait once per event, so a click waits twice and a typed chord
+  /// once per transition. Each wait is tens of microseconds, next to the
+  /// tens of milliseconds of the click schedule. Flushing per event and
+  /// waiting once per gesture needs the gesture boundary from the shared
+  /// click plan (I1). Trigger: a typing or held-key probe that shows the
+  /// per-event wait.
   fn roundtrip(&mut self) -> DriverResult<()> {
     self.queue.roundtrip(&mut self.state).map_err(|error| backend(format!("Wayland virtual input roundtrip: {error}")))?;
     Ok(())
   }
 
+  /// TODO(wayland-virtual-motion-flush): motion still waits for the
+  /// compositor, so a capture on another connection (screencopy, portal)
+  /// right after a hover sees the new pointer position. Ending motion with a
+  /// flush instead was measured on headless Sway 1.11: one move returned in
+  /// 3–13 µs instead of 10–16 µs, and 200 back-to-back moves took 0.4–0.75 ms
+  /// instead of 2.2–4.9 ms. That gives up the hover-then-capture order, so it
+  /// waits for an owner decision on a flush-only motion mode for fast loops.
   pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
     let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
     let (index, x, y) = map_point_to_output(&rects, point)?;

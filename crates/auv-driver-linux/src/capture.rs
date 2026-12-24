@@ -21,6 +21,8 @@ use crate::error::invalid_input;
 #[cfg(target_os = "linux")]
 use crate::native::portal::{ScreenCastFrame, ScreenCastSession};
 #[cfg(target_os = "linux")]
+pub(crate) use display::OutputLayout;
+#[cfg(target_os = "linux")]
 use display::{list_targets, resolve_for_region, selected_target_or_none};
 
 mod display;
