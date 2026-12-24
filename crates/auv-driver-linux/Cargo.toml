@@ -62,4 +62,6 @@ xkbcommon = { version = "0.9", default-features = false }
 zbus = "5.15"
 
 [dev-dependencies]
+# Parses the live encoder tests' H.264 output.
+auv-video = { version = "0.0.45", path = "../auv-video" }
 tempfile = "3"

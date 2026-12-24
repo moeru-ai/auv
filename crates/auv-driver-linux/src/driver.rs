@@ -168,21 +168,26 @@ impl CaptureStreamCapability for LinuxDriverSession {
 }
 
 impl VideoEncoderCapability for LinuxDriverSession {
-  /// Opens an NVENC H.264 encoder for this session's display stream frames.
-  /// Hosts without the NVIDIA driver libraries or an NVIDIA GPU get
-  /// `Unsupported`.
+  /// Opens an H.264 encoder for this session's display stream frames: NVENC
+  /// when the host has an NVIDIA GPU and driver, else Cisco's openh264 in
+  /// software (`hardware: false`, NVENC's error as the fallback reason).
+  /// Hosts with neither get `Unsupported` naming both.
   ///
   /// NOTICE(nvenc-sys-subset): the NVENC struct layouts were checked against
-  /// the header on x86_64 and aarch64 only, so other architectures report
-  /// `Unsupported`.
-  /// TODO(linux-openh264-fallback) covers hosts without NVENC.
+  /// the header on x86_64 and aarch64 only, and openh264's layouts on the
+  /// same two, so other architectures report `Unsupported`.
+  /// TODO(linux-vaapi-encoder): VA-API would give Intel and AMD GPUs a
+  /// hardware encoder before the software fallback; add it when such a host
+  /// needs stream video at a frame rate openh264 cannot hold.
   fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
     #[cfg(all(
       target_os = "linux",
       any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-      Ok(Box::new(crate::native::nvenc::NvencEncoder::open(config, sink)?))
+      let nvenc =
+        crate::native::nvenc::NvencEncoder::open(config, Arc::clone(&sink)).map(|encoder| Box::new(encoder) as Box<dyn VideoEncoder>);
+      crate::native::openh264::fall_back(nvenc, config, sink)
     }
     #[cfg(not(all(
       target_os = "linux",
@@ -190,7 +195,7 @@ impl VideoEncoderCapability for LinuxDriverSession {
     )))]
     {
       let _ = (config, sink);
-      Err(DriverError::unsupported("NVENC video encoding outside x86_64 and aarch64 Linux"))
+      Err(DriverError::unsupported("H.264 stream encoding outside x86_64 and aarch64 Linux"))
     }
   }
 }

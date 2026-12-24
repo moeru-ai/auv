@@ -23,11 +23,10 @@
 //! latency (on a hybrid-GPU host an Intel DMA-BUF does not import into
 //! CUDA at all, Sunshine `pipewire.cpp:756-761`).
 //!
-//! TODO(linux-openh264-fallback): hosts without NVENC (no NVIDIA GPU, or the
-//! GNOME VM) get no encoder. A fallback encoder must say why in
-//! `EncoderInfo::fallback_reason`. The openh264 software fallback downloads
-//! Cisco's binary at run time and needs the owner's consent (goal decision
-//! `0baa9561`); VA-API is a second candidate for Intel and AMD GPUs.
+//! Hosts without NVENC (no NVIDIA GPU, or the GNOME VM) fall back to the
+//! openh264 software encoder ([`super::openh264::fall_back`]), which reports
+//! this module's error as `EncoderInfo::fallback_reason`. VA-API for Intel
+//! and AMD GPUs stays a candidate (TODO(linux-vaapi-encoder) in `driver.rs`).
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::null_mut;
@@ -289,9 +288,8 @@ impl NvencEncoder {
       info: EncoderInfo {
         name: format!("nvenc.h264.{}", context.device_name.to_lowercase().replace(' ', "-")),
         hardware: true,
-        // NVENC is the preferred encoder; without it open fails instead of
-        // falling back (TODO(linux-openh264-fallback)), so there is no
-        // reason to report.
+        // NVENC is the preferred encoder: nothing fell back. Without it,
+        // `openh264::fall_back` opens the software encoder and reports why.
         fallback_reason: None,
       },
       sink,

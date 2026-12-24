@@ -20,6 +20,18 @@ pub(crate) mod nvenc;
   any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod nvenc_sys;
+// NOTICE(openh264-sys-subset): the openh264 layouts were checked for
+// x86_64 and aarch64 Linux only.
+#[cfg(all(
+  target_os = "linux",
+  any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod openh264;
+#[cfg(all(
+  target_os = "linux",
+  any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod openh264_sys;
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]
