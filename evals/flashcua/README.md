@@ -24,6 +24,9 @@ Frames, input and the stream lease share one persistent SDK connection per
 episode. The probe uses no MCP and no AUV invoke commands, so it records no
 AUV Runs.
 
+`pnpm mcp` serves the same captures and input to an MCP client instead; see
+[MCP tools](#mcp-tools).
+
 ## FlashCUA
 
 FlashCUA has no license file, so AUV does not vendor its code. The probe talks
@@ -89,6 +92,35 @@ screenshot. `--max-stream-frame-age` bounds how old a stream frame may be.
 
 A fresh frame timestamp is not proof that the frame shows the effect of the
 previous input. Verify task effects separately.
+
+## MCP tools
+
+`pnpm mcp` is an MCP server over stdio (newline-delimited JSON-RPC 2.0) for
+one desktop, for MCP clients such as FlashCUA's own `live/` benchmarks that
+drive a desktop through tool calls. It takes the probe's `--profiles`,
+`--profile`, `--display-stream` and `--max-stream-frame-age` flags, plus
+`--call-timeout-ms` (default 30000); `pnpm mcp --help` prints them on stderr.
+Every tool goes through the same SDK calls as the probe, on one persistent
+connection; like the probe, it records no AUV Runs.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `capture_display` | none | `captureId`, logical screen `bounds`, `pixelSize`, `scaleFactor`, base64 `thumbhash`, `backend`, `source` and the stream fields of the probe's frame evidence. No pixels |
+| `get_capture_image` | `captureId`, `maxWidth` (default 1280), `maxHeight` (default 800), each at most 1920; `format` `jpeg` (default) or `png` | One MCP image block, plus `width`, `height`, `bytes`, `mimeType` |
+| `click` | `x`, `y` (logical screen space, as `bounds`), `count` 1 or 2 | The delivery receipt |
+| `move_mouse` | `x`, `y` | The delivery receipt |
+| `press_keys` | `keys`: 1 to 8 AUV key names, one combination | The delivery receipt |
+| `type_text` | `text` | The delivery receipt |
+
+A delivery receipt is the `InputActionResult` as JSON: `delivered`,
+`selectedPath`, `attempts`, `verified`, and `error` and `progress` when the
+delivery failed or is uncertain. A failed delivery is a tool error. Do not
+retry it blindly: the input may already have reached the desktop. A
+delivered action does not verify the task.
+
+Pixels leave the Runner only through `get_capture_image`, and only fitted
+inside the requested size. Tool calls run one at a time in arrival order, so
+input is never reordered; `notifications/cancelled` drops a queued call.
 
 <!-- TODO(capture-stream-input-timing): "the frame after this input" has no
 Runner fence yet, so the probe cannot ask for it. -->

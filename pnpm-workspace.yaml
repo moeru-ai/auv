@@ -121,6 +121,7 @@ catalog:
   unocss: ^66.10.5
   unrun: ^0.3.1
   vite: ^8.1.0
+  zod: ^4.6.5
   zustand: ^5.0.15
 
 catalogs:

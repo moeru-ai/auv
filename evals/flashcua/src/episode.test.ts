@@ -1,3 +1,4 @@
+import type { EpisodeOptions } from './episode'
 import type { Guest, InputReceipt } from './guest'
 import type { StubWorker } from './testing/stub-worker'
 
@@ -44,7 +45,7 @@ afterEach(async () => {
   await rm(directory, { force: true, recursive: true })
 })
 
-function episode(guest: Guest, maxSteps: number) {
+function episode(guest: EpisodeOptions['guest'], maxSteps: number) {
   return runEpisode({ directory, guest, instruction: 'task', maxSteps, signal: new AbortController().signal, waitMs: 1234, worker: worker!.url })
 }
 
@@ -52,8 +53,7 @@ function episode(guest: Guest, maxSteps: number) {
 function fakeGuest(jpegs: number[][], fail?: (operation: string) => string | undefined) {
   let reads = 0
   const deliver = vi.fn<Guest['deliver']>(async action => ({ durationMs: 1, error: fail?.(action[0]), operation: action[0] }) satisfies InputReceipt)
-  const guest: Guest = {
-    close: async () => {},
+  const guest: EpisodeOptions['guest'] = {
     deliver,
     read: async () => {
       const jpeg = new Uint8Array([0xFF, 0xD8, ...jpegs[Math.min(reads, jpegs.length - 1)]!])
