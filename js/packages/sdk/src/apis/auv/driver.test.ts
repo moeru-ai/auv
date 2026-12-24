@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { FocusTextRequestSchema, FocusTextResponseSchema } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import { ActivateApplicationRequestSchema, ActivateApplicationResponseSchema, ApplicationActivationMethod, ApplicationIdKind } from '../../gen/auv/api/driver/v1/application_pb'
 import { CaptureResolution, CaptureWindowRequestSchema, CaptureWindowResponseSchema, GetCaptureImageRequestSchema, GetCaptureImageResponseSchema } from '../../gen/auv/api/driver/v1/capture_pb'
-import { CloseCaptureStreamRequestSchema, CloseCaptureStreamResponseSchema, OpenCaptureStreamRequestSchema, OpenCaptureStreamResponseSchema, StreamState, SubscribeFramesRequestSchema, SubscribeFramesResponseSchema } from '../../gen/auv/api/driver/v1/capture_stream_pb'
+import { CloseCaptureStreamRequestSchema, CloseCaptureStreamResponseSchema, OpenCaptureStreamRequestSchema, OpenCaptureStreamResponseSchema, StreamState, SubscribeFramesRequestSchema, SubscribeFramesResponseSchema, SubscribeVideoRequestSchema, SubscribeVideoResponseSchema, VideoCodec, VideoGapCause } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import { ListDisplaysResponseSchema } from '../../gen/auv/api/driver/v1/display_pb'
 import { ClickPointRequestSchema, ClickPointResponseSchema, CreateMouseResponseSchema, DisturbanceLevel, DragMouseRequestSchema, DragMouseResponseSchema, HoldKeysRequestSchema, HoldKeysResponseSchema, InputDeliveryPath, InputPolicy, KeyDownRequestSchema, KeyDownResponseSchema, KeyUpRequestSchema, KeyUpResponseSchema, MouseButton, MouseDownRequestSchema, MouseDownResponseSchema, MouseUpRequestSchema, MouseUpResponseSchema, PerformKeyboardInputsRequestSchema, PerformKeyboardInputsResponseSchema, ScrollDeliveryCandidate, ScrollUntilStopReason, ScrollWindowRequestSchema, ScrollWindowResponseSchema, ScrollWindowUntilRequestSchema, ScrollWindowUntilResponseSchema, ScrollWindowWithMotionRequestSchema, ScrollWindowWithMotionResponseSchema, StandardMotionTimingFunction, StreamWindowScrollRequestSchema, StreamWindowScrollResponseSchema } from '../../gen/auv/api/driver/v1/input_pb'
 import { RecognizeTextRequestSchema, RecognizeTextResponseSchema } from '../../gen/auv/api/driver/v1/text_recognition_pb'
@@ -277,7 +277,7 @@ describe('runner Driver control surface', () => {
       },
     })
     const runner = createAuv(connection).runner({ runnerClass: 'auv.core.local' })
-    expect(Object.keys(runner.captureStreams)).toEqual(['close', 'open', 'subscribeFrames'])
+    expect(Object.keys(runner.captureStreams)).toEqual(['close', 'open', 'subscribeFrames', 'subscribeVideo'])
 
     const opened = await runner.captureStreams.open({
       idleTimeout: 5000,
@@ -304,6 +304,59 @@ describe('runner Driver control surface', () => {
     expect(events.map(event => event.case)).toEqual(['status', 'frame'])
     expect(events[1]).toMatchObject({ value: { skippedSinceLast: 2n, time: { sourceSequence: 3n } } })
     expect(fromBinary(CloseCaptureStreamRequestSchema, calls[1]!.body).lease?.leaseId).toBe('lease-1')
+    await connection.close()
+  })
+
+  it('subscribes to encoded stream video and decodes config, chunk and gap events', async () => {
+    const sent: Uint8Array[] = []
+    let streamedMethod = ''
+    const connection = await connect({
+      local: true,
+      transport: {
+        close() {},
+        async connect() {},
+        async duplex(call) {
+          streamedMethod = call.method
+          return {
+            close() {},
+            async halfClose() {},
+            responses: (async function* () {
+              yield toBinary(SubscribeVideoResponseSchema, create(SubscribeVideoResponseSchema, {
+                event: { case: 'config', value: { codec: VideoCodec.H264, codecString: 'avc1.64002a', codedHeight: 1080, codedWidth: 1920, hardware: true } },
+              }))
+              yield toBinary(SubscribeVideoResponseSchema, create(SubscribeVideoResponseSchema, {
+                event: { case: 'chunk', value: { data: new Uint8Array([0, 0, 0, 1, 0x65]), key: true, time: { sourceSequence: 4n }, timestampUs: 0n } },
+              }))
+              yield toBinary(SubscribeVideoResponseSchema, create(SubscribeVideoResponseSchema, {
+                event: { case: 'gap', value: { cause: VideoGapCause.SUBSCRIBER_BEHIND, droppedChunks: 12n } },
+              }))
+            })(),
+            async send(body) { sent.push(body) },
+          }
+        },
+        async unary() {
+          throw new Error('unexpected unary call')
+        },
+      },
+    })
+    const runner = createAuv(connection).runner({ runnerClass: 'auv.core.local' })
+
+    const events = []
+    for await (const event of await runner.captureStreams.subscribeVideo({
+      stream: { selector: { case: 'lease', value: { leaseId: 'lease-1' } } },
+      video: { keyframeInterval: 1000, maxSize: { height: 720, width: 1280 }, targetBitrateKbps: 4000 },
+    })) {
+      events.push(event.event)
+    }
+
+    expect(streamedMethod).toBe('/auv.api.driver.v1.CaptureStreamService/SubscribeVideo')
+    const request = fromBinary(SubscribeVideoRequestSchema, sent[0]!)
+    expect(request.stream?.selector).toEqual({ case: 'lease', value: expect.objectContaining({ leaseId: 'lease-1' }) })
+    expect(request.video).toMatchObject({ keyframeInterval: { nanos: 0, seconds: 1n }, maxSize: { height: 720, width: 1280 }, targetBitrateKbps: 4000 })
+    expect(events.map(event => event.case)).toEqual(['config', 'chunk', 'gap'])
+    expect(events[0]).toMatchObject({ value: { codecString: 'avc1.64002a', codedWidth: 1920 } })
+    expect(events[1]).toMatchObject({ value: { key: true, time: { sourceSequence: 4n } } })
+    expect(events[2]).toMatchObject({ value: { cause: VideoGapCause.SUBSCRIBER_BEHIND, droppedChunks: 12n } })
     await connection.close()
   })
 
