@@ -7,7 +7,7 @@ use tonic::{Code, Request};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamOptions, StreamTarget, Streams};
-use super::super::capture_stream_fake::{FakeDriver, frame};
+use super::super::capture_stream_fake::{FakeDriver, frame, unused_recordings_root};
 use super::super::capture_stream_service::Service;
 use super::*;
 
@@ -17,7 +17,12 @@ type Event = proto::subscribe_video_response::Event;
 const WINDOW_ID: &str = "4242";
 
 fn service_with(driver: &Arc<FakeDriver>) -> Service {
-  Service::new(Arc::clone(driver) as Arc<dyn StreamDriver>, StreamOptions::default(), CaptureStore::new(CaptureStoreOptions::default()))
+  Service::new(
+    Arc::clone(driver) as Arc<dyn StreamDriver>,
+    StreamOptions::default(),
+    CaptureStore::new(CaptureStoreOptions::default()),
+    unused_recordings_root(),
+  )
 }
 
 fn window_target() -> proto::StreamSelector {

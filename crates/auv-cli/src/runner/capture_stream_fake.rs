@@ -304,3 +304,10 @@ impl VideoEncoder for FakeEncoder {
     Ok(())
   }
 }
+
+/// A recordings root for services whose tests never record: a path that is
+/// never created, so the recovery sweep finds nothing and nothing is left
+/// behind.
+pub(super) fn unused_recordings_root() -> std::path::PathBuf {
+  std::env::temp_dir().join(format!("auv-test-unused-recordings-{}", uuid::Uuid::now_v7()))
+}
