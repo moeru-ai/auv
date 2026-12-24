@@ -415,6 +415,11 @@ pub(crate) mod ffi {
     encoder_name: String,
     /// Whether the session runs on the hardware encoder.
     hardware: bool,
+    /// The preferred sessions VideoToolbox refused before the open one, as
+    /// `<attempt>: <cause>` joined by `; `. `None` when the first attempt
+    /// (hardware, low-latency rate control) opened. Rust words it into
+    /// `EncoderInfo::fallback_reason`.
+    refused_sessions: Option<String>,
     error_message: Option<String>,
     recovery_hint: Option<String>,
   }

@@ -70,12 +70,8 @@ fn context(encoder_id: u64) -> Option<Arc<EncoderContext>> {
 
 /// Opens a VideoToolbox H.264 session: the hardware encoder in low-latency
 /// mode, or the software encoder (reported `hardware: false`) on a Mac
-/// without one.
-///
-/// TODO(video-encoder-fallback-reason): `EncoderInfo` carries only the
-/// encoder name and `hardware`, so why the hardware or low-latency session
-/// was refused is only logged by Swift (`NSLog`). Add a typed fallback reason
-/// to `EncoderInfo` when a viewer or recording has to show it.
+/// without one. Why a preferred session was refused is reported in
+/// `EncoderInfo::fallback_reason`.
 pub(crate) fn open(config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<NativeVideoEncoder> {
   let VideoCodec::H264 = config.codec;
   if config.size.width == 0 || config.size.height == 0 {
@@ -110,11 +106,27 @@ pub(crate) fn open(config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> Dr
   Ok(NativeVideoEncoder {
     id: Some(encoder_id),
     next_submission: 0,
-    info: EncoderInfo {
-      name: response.encoder_name,
-      hardware: response.hardware,
-    },
+    info: encoder_info(response),
   })
+}
+
+/// The `EncoderInfo` of an opened session. Swift reports which preferred
+/// sessions VideoToolbox refused; the reason names what the open session
+/// lacks: low-latency rate control on the hardware encoder, or the hardware
+/// encoder itself.
+fn encoder_info(response: ffi::NativeVideoEncoderOpenResponse) -> EncoderInfo {
+  let fallback_reason = response.refused_sessions.map(|refused| {
+    if response.hardware {
+      format!("hardware encoder without low-latency rate control; VideoToolbox refused {refused}")
+    } else {
+      format!("no hardware H.264 encoder; VideoToolbox refused {refused}")
+    }
+  });
+  EncoderInfo {
+    name: response.encoder_name,
+    hardware: response.hardware,
+    fallback_reason,
+  }
 }
 
 /// An open VideoToolbox session. Dropping it finishes the session.

@@ -169,7 +169,8 @@ private func copyProperty(_ session: VTCompressionSession, _ key: CFString) -> C
 
 private func encoderOpenError(_ message: String, _ recovery: String) -> NativeVideoEncoderOpenResponse {
   NativeVideoEncoderOpenResponse(
-    encoder_name: "".intoRustString(), hardware: false, error_message: message.intoRustString(), recovery_hint: recovery.intoRustString())
+    encoder_name: "".intoRustString(), hardware: false, refused_sessions: nil, error_message: message.intoRustString(),
+    recovery_hint: recovery.intoRustString())
 }
 
 /// One way to create the session, tried in order until one succeeds.
@@ -205,6 +206,12 @@ func open_video_encoder(request: NativeVideoEncoderOpenRequest) -> NativeVideoEn
   var session: VTCompressionSession?
   var attempt: SessionAttempt?
   var refused: [String] = []
+  if #available(macOS 11.3, *) {
+  } else {
+    // `sessionAttempts` skips the preferred session here; it still counts as
+    // refused, so the fallback reason says why low latency is missing.
+    refused.append("hardware, low-latency rate control: needs macOS 11.3")
+  }
   for candidate in sessionAttempts() {
     var created: VTCompressionSession?
     let status = VTCompressionSessionCreate(
@@ -269,7 +276,8 @@ func open_video_encoder(request: NativeVideoEncoderOpenRequest) -> NativeVideoEn
   }
   StreamEncoders.shared.insert(StreamEncoder(id: request.encoder_id, session: session))
   return NativeVideoEncoderOpenResponse(
-    encoder_name: "videotoolbox.\(encoderID ?? "h264")".intoRustString(), hardware: hardware, error_message: nil, recovery_hint: nil)
+    encoder_name: "videotoolbox.\(encoderID ?? "h264")".intoRustString(), hardware: hardware,
+    refused_sessions: refused.isEmpty ? nil : refused.joined(separator: "; ").intoRustString(), error_message: nil, recovery_hint: nil)
 }
 
 /// Submits a retained stream frame. VideoToolbox retains the buffer until it

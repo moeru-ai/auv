@@ -213,6 +213,7 @@ fn frames_from_another_driver_are_invalid_input_and_not_submitted() {
     info: EncoderInfo {
       name: "test".to_string(),
       hardware: false,
+      fallback_reason: None,
     },
   };
   let frame = StreamFrame {
@@ -243,4 +244,48 @@ fn an_empty_size_is_invalid_input_before_any_native_call() {
   };
   let error = open(config, Arc::new(Collected::default())).err().expect("an empty size is refused");
   assert!(matches!(error, DriverError::InvalidInput { .. }), "{error:?}");
+}
+
+fn open_response(hardware: bool, refused_sessions: Option<&str>) -> ffi::NativeVideoEncoderOpenResponse {
+  ffi::NativeVideoEncoderOpenResponse {
+    encoder_name: "videotoolbox.test".to_string(),
+    hardware,
+    refused_sessions: refused_sessions.map(str::to_string),
+    error_message: None,
+    recovery_hint: None,
+  }
+}
+
+#[test]
+fn preferred_session_has_no_fallback_reason() {
+  let info = encoder_info(open_response(true, None));
+  assert_eq!(
+    info,
+    EncoderInfo {
+      name: "videotoolbox.test".to_string(),
+      hardware: true,
+      fallback_reason: None,
+    }
+  );
+}
+
+#[test]
+fn hardware_without_low_latency_names_the_refused_session() {
+  let info = encoder_info(open_response(true, Some("hardware, low-latency rate control: status -12908")));
+  assert!(info.hardware);
+  assert_eq!(
+    info.fallback_reason.as_deref(),
+    Some("hardware encoder without low-latency rate control; VideoToolbox refused hardware, low-latency rate control: status -12908")
+  );
+}
+
+#[test]
+fn software_fallback_names_every_refused_session() {
+  let refused = "hardware, low-latency rate control: status -12908; hardware: status -12908";
+  let info = encoder_info(open_response(false, Some(refused)));
+  assert!(!info.hardware);
+  assert_eq!(
+    info.fallback_reason.as_deref(),
+    Some("no hardware H.264 encoder; VideoToolbox refused hardware, low-latency rate control: status -12908; hardware: status -12908")
+  );
 }
