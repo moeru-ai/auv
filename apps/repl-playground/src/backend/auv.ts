@@ -1,9 +1,11 @@
 import type { AuvClient, AuvConnection, Device, DiscoveredRunner, RunnerClient, Transport, WindowClient } from '@auv-js/sdk'
 
 import type { Rect } from '../script-api/api'
-import type { Backend, CapturedFrame, DisplayInfo, RunOutcomeKind, SdkAccess, TextSearchResult, WindowInfo } from './types'
+import type { Backend, CapturedFrame, DisplayInfo, RunOutcomeKind, SdkAccess, TextSearchResult, VideoEvent, VideoSource, WindowInfo } from './types'
 
 import { CaptureResolution, connect, createAuv, createHttpTransport, discoverRunner, ImageEncoding, InputDeliveryPath, pairDevice } from '@auv-js/sdk'
+
+import { videoStreamSelector } from './video-source'
 
 type CaptureResponse = Awaited<ReturnType<RunnerClient['displays']['capture']>>
 type NativeAction = Awaited<ReturnType<RunnerClient['input']['typeText']>>['action']
@@ -97,6 +99,10 @@ class AuvBackend implements Backend {
     return (await this.#runner.displays.list()).map(toDisplay)
   }
 
+  async listWindows(): Promise<WindowInfo[]> {
+    return (await this.#runner.windows.list()).map(client => toWindow(client.window)).filter(window => window.frame.width > 0 && window.frame.height > 0)
+  }
+
   sdk(): SdkAccess {
     // Reflection runs once per backend; inspection falls back to bare method
     // names if the Runner does not answer it.
@@ -114,6 +120,12 @@ class AuvBackend implements Backend {
         transport: this.http.transport,
       },
     }
+  }
+
+  async subscribeVideo(source: VideoSource, signal: AbortSignal): Promise<AsyncIterable<VideoEvent>> {
+    // Outside script runs: the live view is the canvas's, not a Run's.
+    const runner = this.client.runner({ deviceId: this.device.id, runnerClass: RUNNER_CLASS })
+    return await runner.captureStreams.subscribeVideo({ stream: videoStreamSelector(source) }, { signal })
   }
 
   /** The host's own Runner client for the current Run: canvas captures and pixels. */
