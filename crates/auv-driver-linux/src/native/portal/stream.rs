@@ -634,8 +634,9 @@ impl Drop for GpuPixels {
 /// TODO(linux-stream-cpu-resize): `image::imageops::resize` is the only CPU
 /// resize path here. The encoder slice measured it too slow for per-frame
 /// scaling of a 2560x1440 stream (10.2 fps into 1920x1080); switch this one
-/// path to a SIMD resizer when a per-frame consumer of SHM frames needs it.
-fn rgba_at(pixels: &dyn FramePixels, size: PixelSize) -> DriverResult<image::RgbaImage> {
+/// path to a SIMD resizer when a per-frame consumer of SHM frames needs it
+/// (the NVENC encoder scales SHM frames of another size here).
+pub(crate) fn rgba_at(pixels: &dyn FramePixels, size: PixelSize) -> DriverResult<image::RgbaImage> {
   if let Some(gpu) = pixels.as_any().downcast_ref::<GpuPixels>() {
     return gpu.read(Some(size));
   }
