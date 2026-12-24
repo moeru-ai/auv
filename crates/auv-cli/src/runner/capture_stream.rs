@@ -18,7 +18,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use auv_api_proto::auv::api::driver::v1 as proto;
-use auv_driver::{CaptureResolution, CaptureStream, CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption};
+use auv_driver::{
+  CaptureResolution, CaptureStream, CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption,
+  VideoEncoderCapability,
+};
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -62,8 +65,9 @@ impl std::fmt::Display for TargetKey {
 }
 
 /// The OS boundary of the registry: a driver session that resolves capture
-/// targets and opens their streams through [`CaptureStreamCapability`].
-pub(super) trait StreamDriver: CaptureStreamCapability + Send + Sync + 'static {
+/// targets, opens their streams through [`CaptureStreamCapability`] and opens
+/// native encoders for their frames through [`VideoEncoderCapability`].
+pub(super) trait StreamDriver: CaptureStreamCapability + VideoEncoderCapability + Send + Sync + 'static {
   fn resolve_window(&self, window_id: &str) -> auv_driver::DriverResult<auv_driver::Window>;
 
   /// Resolves a display by id or name; `None` selects the primary display.
@@ -147,15 +151,25 @@ pub(super) enum SlotState {
   Lost(String),
 }
 
-/// Writes OS stream callbacks into the latest-value slot. Runs on the
-/// platform's capture thread, so it only hands frames on and wakes consumers.
-///
-/// TODO(capture-stream-encoding): ordered frame taps for the encoder (and
-/// their decoupling from subscriber locking) land with the encoding slice,
-/// not the latest-frame core.
+/// A consumer that sees every frame in order, on the capture thread, before
+/// the slot replaces it. It must return at once: it hands the frame to its
+/// own bounded queue and never takes a lock a consumer holds while it fans
+/// out (the stream encoder is the only tap).
+pub(super) type FrameTap = Box<dyn FnMut(&Arc<StreamFrame>) + Send>;
+
+#[derive(Default)]
+struct FrameTaps {
+  taps: Mutex<Vec<(u64, FrameTap)>>,
+  next_id: AtomicU64,
+}
+
+/// Writes OS stream callbacks into the latest-value slot and the frame taps.
+/// Runs on the platform's capture thread, so it only hands frames on and
+/// wakes consumers.
 struct SlotSink {
   stream_id: String,
   slot: Arc<watch::Sender<Slot>>,
+  taps: Arc<FrameTaps>,
   /// The backend of the previous frame, so a change (for example a DMA-BUF
   /// stream falling back to SHM) is logged once.
   backend: Mutex<String>,
@@ -171,6 +185,13 @@ impl FrameSink for SlotSink {
       }
     }
     let frame = Arc::new(frame);
+    // A new tap is seeded from the slot under this same lock. Hold it until
+    // the slot is updated so a new tap can neither miss an in-flight frame
+    // nor see it twice out of order (taps also drop repeated sequences).
+    let mut taps = self.taps.taps.lock().expect("frame taps mutex poisoned");
+    for (_, tap) in taps.iter_mut() {
+      tap(&frame);
+    }
     self.slot.send_modify(|slot| {
       slot.fresh_at_ns = frame.time.arrival_time_ns;
       slot.frame = Some(frame);
@@ -180,6 +201,7 @@ impl FrameSink for SlotSink {
         slot.state = SlotState::Live;
       }
     });
+    drop(taps);
   }
 
   fn unchanged(&self, arrival_time_ns: i64) {
@@ -223,6 +245,7 @@ pub(super) struct LiveStream {
   target: StreamTarget,
   config: StreamConfig,
   slot: Arc<watch::Sender<Slot>>,
+  taps: Arc<FrameTaps>,
   holders: AtomicUsize,
   /// Counts releases of the last lease; only the newest release's linger may
   /// close the stream.
@@ -241,6 +264,33 @@ impl LiveStream {
 
   pub(super) fn slot(&self) -> Slot {
     self.slot.borrow().clone()
+  }
+
+  /// The frame rate the stream was opened with.
+  pub(super) fn max_fps(&self) -> u32 {
+    self.config.max_fps
+  }
+
+  /// Adds a frame tap and seeds it with the slot's newest frame atomically
+  /// with capture delivery, so a consumer joining a static stream still gets
+  /// a frame. Returns the id [`Self::remove_tap`] takes.
+  pub(super) fn add_tap(&self, mut tap: FrameTap) -> u64 {
+    let id = self.taps.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut taps = self.taps.taps.lock().expect("frame taps mutex poisoned");
+    if let Some(frame) = self.slot().frame {
+      tap(&frame);
+    }
+    taps.push((id, tap));
+    id
+  }
+
+  pub(super) fn remove_tap(&self, id: u64) {
+    // The tap drops after the lock is released.
+    let removed = {
+      let mut taps = self.taps.taps.lock().expect("frame taps mutex poisoned");
+      taps.iter().position(|(tap, _)| *tap == id).map(|index| taps.remove(index))
+    };
+    drop(removed);
   }
 
   fn is_lost(&self) -> bool {
@@ -451,9 +501,11 @@ impl Shared {
       state: SlotState::Opening,
     });
     let slot = Arc::new(slot);
+    let taps = Arc::new(FrameTaps::default());
     let sink: Arc<dyn FrameSink> = Arc::new(SlotSink {
       stream_id: id.clone(),
       slot: Arc::clone(&slot),
+      taps: Arc::clone(&taps),
       backend: Mutex::new(String::new()),
     });
     let driver = Arc::clone(&self.driver);
@@ -474,6 +526,7 @@ impl Shared {
       target,
       config,
       slot,
+      taps,
       holders: AtomicUsize::new(0),
       releases: AtomicU64::new(0),
       source: Mutex::new(Some(source)),

@@ -1741,6 +1741,18 @@ read once. It is not a supported capability yet; backends land per platform
   (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An
   encoder accepts only frames of its own driver's streams, because it reads
   the OS surface without a CPU copy. AUV does not link FFmpeg.
+- **Shared stream encoder**: the Runner opens at most one encoder per stream
+  and **video profile** (codec, largest coded size, bitrate, key frame
+  interval), shared by every `SubscribeVideo` subscriber of that pair. The
+  capture thread hands each new frame to the encoder through a **frame tap**
+  that never waits on subscribers; when the encoder falls behind, its small
+  frame queue keeps the newest frames. Each subscriber has its own bounded
+  queue: one that falls behind receives a **video gap** (`VideoGap`, with a
+  cause: subscriber behind, or encoder error) and resumes at the next key
+  chunk, which the Runner forces when the natural one is far away. A late
+  joiner replays the cached chunks since the last key chunk when they span
+  at most 1 s, otherwise it forces a key frame. The video is a viewer
+  payload; it is not a capture and carries no `CaptureRef`.
 - The Background Session **frame stream** (see above) is a session-private
   read of one window; a capture stream is shared across commands, Runs and
   consumers.
