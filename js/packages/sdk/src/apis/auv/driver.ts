@@ -11,7 +11,7 @@ import type { DurationSchema } from '@bufbuild/protobuf/wkt'
 import type { FocusTextRequestSchema } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import type { ActivateApplicationRequestSchema } from '../../gen/auv/api/driver/v1/application_pb'
 import type { CaptureRefSchema, CaptureResolution, GetCaptureImageRequestSchema, ImageFrameSchema } from '../../gen/auv/api/driver/v1/capture_pb'
-import type { SubscribeFramesResponse } from '../../gen/auv/api/driver/v1/capture_stream_pb'
+import type { SubscribeFramesResponse, SubscribeVideoResponse } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import type { Display, DisplaySelectorSchema } from '../../gen/auv/api/driver/v1/display_pb'
 import type { LogicalSizeSchema, PositionSchema, ScreenPointSchema, ScreenRectSchema } from '../../gen/auv/api/driver/v1/geometry_pb'
 import type {
@@ -150,15 +150,18 @@ export interface RunnerClient {
   }
   /**
    * EXPERIMENTAL: Runner-owned capture stream leases and frame metadata;
-   * never pixels. Fetch a frame's pixels with `captures.image` on its
-   * `CaptureRef`.
-   * TODO(capture-stream-video), TODO(capture-stream-recording): video and
-   * stream recording wrappers land with their slices.
+   * never raw pixels. Fetch a frame's pixels with `captures.image` on its
+   * `CaptureRef`. `subscribeVideo` streams natively encoded H.264 access
+   * units for a live viewer (WebCodecs-ready Annex B, a `config` event before
+   * the first chunk, a `gap` event before a viewer resumes at a key chunk).
+   * TODO(capture-stream-recording): stream recording wrappers land with
+   * their slice.
    */
   readonly captureStreams: {
     close: (request: Init<typeof CaptureStreamService.method.closeCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.closeCaptureStream.output>>
     open: (request: Init<typeof CaptureStreamService.method.openCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.openCaptureStream.output>>
     subscribeFrames: (request: Init<typeof CaptureStreamService.method.subscribeFrames.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeFramesResponse>>
+    subscribeVideo: (request: Init<typeof CaptureStreamService.method.subscribeVideo.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeVideoResponse>>
   }
   readonly displays: {
     capture: (selector?: Init<typeof DisplaySelectorSchema>, options?: CaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplay.output>>
@@ -691,6 +694,7 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       close: (request, options) => unary(CaptureStreamService.method.closeCaptureStream, request, options),
       open: (request, options) => unary(CaptureStreamService.method.openCaptureStream, request, options),
       subscribeFrames: (request, options) => serverStream(CaptureStreamService.method.subscribeFrames, request, options),
+      subscribeVideo: (request, options) => serverStream(CaptureStreamService.method.subscribeVideo, request, options),
     },
     displays: {
       capture: (selector, { resolution, ...options } = {}) => unary(DisplayService.method.captureDisplay, { resolution, selector }, options),
