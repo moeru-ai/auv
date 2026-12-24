@@ -7,9 +7,12 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **90**
+Count: **91**
 
 - [`2026-12-24-windows-capture-stream.md`](2026-12-24-windows-capture-stream.md): Resident WGC window streams behind `CaptureStreamCapability`: one stream thread per stream, latest-frame-wins slot, `max_fps` pacing, in-place `Recreate` only for resident streams, session settings, the Media Foundation H.264 stream encoder with its 1080p/4K encode evidence, and the live checks still to run.
+Count: **89**
+
+- [`2026-12-24-flashcua-paired-probe-evidence.md`](2026-12-24-flashcua-paired-probe-evidence.md): live FlashCUA probe numbers from the pre-split branch (OSWorld 2/4 on the unshipped X11 patch with 164 ms capture, 615 ms model and 36 ms input per step; Wayland click grid 309 ms per step, 35/35; TCP_NODELAY JPEG fetch 44 to 1.5 ms), with their evidence limits. Not a support claim.
 
 - [`2026-11-03-windows-dpi-awareness.md`](2026-11-03-windows-dpi-awareness.md): issue #460 fix: `auv.exe` declares per-monitor-v2 DPI awareness in its manifest, the driver never changes a host's awareness (warns instead), tests and evals opt in; `PrintWindow` bitmap sized at the window DPI; before/after live numbers at 150%.
 
