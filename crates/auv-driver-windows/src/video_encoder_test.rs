@@ -1,7 +1,9 @@
 use auv_driver_common::geometry::PixelSize;
 use auv_driver_common::{DriverError, FrameTime, SourceTimeKind, VideoCodec, VideoEncoderConfig};
 
-use super::{Completed, InFlight, MAX_IN_FLIGHT, Timeline, check_coded_size, sample_duration_hns};
+use super::{
+  Completed, EncoderSettings, InFlight, MAX_IN_FLIGHT, PropertyAnswer, Timeline, check_coded_size, fallback_reason, sample_duration_hns,
+};
 
 fn frame_at(source_ns: Option<i64>, arrival_ns: i64) -> FrameTime {
   FrameTime {
@@ -164,6 +166,113 @@ fn b_frames_keep_their_targets_until_their_own_output() {
   assert_eq!(in_flight.complete(1).time, Some(frame_at(Some(10), 1)));
   assert_eq!(in_flight.complete(2).time, Some(frame_at(Some(20), 2)));
   assert_eq!(in_flight.len(), 0);
+}
+
+/// Answers of the NVIDIA H.264 Encoder MFT on luoling-windows-11: low-latency mode taken, the
+/// B-frame property not implemented.
+fn nvidia_settings() -> EncoderSettings {
+  EncoderSettings {
+    low_latency: PropertyAnswer {
+      supported: true,
+      set: Ok(()),
+      read_back: Some(true),
+    },
+    b_frames_off: PropertyAnswer {
+      supported: false,
+      set: Err("The parameter is incorrect. (0x80070057)".to_string()),
+      read_back: None,
+    },
+  }
+}
+
+#[test]
+fn a_low_latency_encoder_without_a_b_frame_property_has_no_fallback_reason() {
+  assert_eq!(fallback_reason("mediafoundation.NVIDIA H.264 Encoder MFT", Some(&nvidia_settings())), None);
+}
+
+// ROOT CAUSE:
+//
+// If an encoder MFT refused `CODECAPI_AVLowLatencyMode`, the refusal was dropped (`let _ =`) and
+// `EncoderInfo::fallback_reason` stayed `None`, because only a software fallback was expected to
+// fill it.
+//
+// Before the fix, a viewer or recording saw the preferred encoder while it ran without low
+// latency. The fix keeps the encoder and words the refusal into the fallback reason.
+#[test]
+fn a_refused_low_latency_mode_is_the_fallback_reason() {
+  let mut settings = nvidia_settings();
+  settings.low_latency.set = Err("Not implemented (0x80004001)".to_string());
+  settings.low_latency.read_back = None;
+
+  assert_eq!(
+    fallback_reason("mediafoundation.Test MFT", Some(&settings)).as_deref(),
+    Some(
+      "hardware encoder without low-latency mode; mediafoundation.Test MFT refused CODECAPI_AVLowLatencyMode: Not implemented (0x80004001)"
+    )
+  );
+}
+
+#[test]
+fn a_low_latency_mode_that_reads_back_off_is_the_fallback_reason() {
+  let mut settings = nvidia_settings();
+  settings.low_latency.read_back = Some(false);
+
+  assert_eq!(
+    fallback_reason("mediafoundation.Test MFT", Some(&settings)).as_deref(),
+    Some("hardware encoder without low-latency mode; mediafoundation.Test MFT kept CODECAPI_AVLowLatencyMode off after it was set")
+  );
+}
+
+// ROOT CAUSE:
+//
+// If an encoder MFT that supports `CODECAPI_AVEncMPVDefaultBPictureCount` refused 0 or kept
+// B-frames, the result was dropped (`let _ =`), because the setting was assumed to apply.
+//
+// Before the fix, nothing said that the encoder ran with B-frames (more latency, and chunks in
+// decoding order, `TODO(mf-encoder-b-frame-chunks)`).
+// The fix keeps the encoder, whose frames `InFlight` keeps intact, and reports it.
+#[test]
+fn a_supported_b_frame_setting_the_encoder_refuses_is_the_fallback_reason() {
+  let mut settings = nvidia_settings();
+  settings.b_frames_off.supported = true;
+
+  assert_eq!(
+    fallback_reason("mediafoundation.Test MFT", Some(&settings)).as_deref(),
+    Some(
+      "hardware encoder with B-frames; mediafoundation.Test MFT refused CODECAPI_AVEncMPVDefaultBPictureCount = 0: The parameter is incorrect. (0x80070057)"
+    )
+  );
+}
+
+#[test]
+fn b_frames_read_back_after_the_setting_and_no_low_latency_are_both_reported() {
+  let settings = EncoderSettings {
+    low_latency: PropertyAnswer {
+      supported: true,
+      set: Ok(()),
+      read_back: Some(false),
+    },
+    b_frames_off: PropertyAnswer {
+      supported: true,
+      set: Ok(()),
+      read_back: Some(2),
+    },
+  };
+
+  assert_eq!(
+    fallback_reason("mediafoundation.Test MFT", Some(&settings)).as_deref(),
+    Some(
+      "hardware encoder without low-latency mode and with B-frames; mediafoundation.Test MFT kept CODECAPI_AVLowLatencyMode off after it was set; mediafoundation.Test MFT kept 2 B-frames after CODECAPI_AVEncMPVDefaultBPictureCount = 0"
+    )
+  );
+}
+
+#[test]
+fn an_encoder_without_a_codec_api_has_no_low_latency_mode() {
+  assert_eq!(
+    fallback_reason("mediafoundation.Test MFT", None).as_deref(),
+    Some("hardware encoder without low-latency mode; mediafoundation.Test MFT has no ICodecAPI")
+  );
 }
 
 #[test]
@@ -349,7 +458,7 @@ mod live {
     let sink = Arc::new(CollectingSink::default());
     let mut encoder = open_on(Arc::clone(&d3d), config(width, height, 60), sink.clone()).expect("a hardware H.264 encoder");
     let info = encoder.info();
-    println!("encoder: {} (hardware: {})", info.name, info.hardware);
+    println!("encoder: {} (hardware: {}, fallback reason: {:?})", info.name, info.hardware, info.fallback_reason);
     assert!(info.name.starts_with("mediafoundation."), "{}", info.name);
     assert!(info.hardware, "a hardware MFT reports hardware");
     if let Some(codec) = encoder.codec_api() {
