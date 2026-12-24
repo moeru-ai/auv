@@ -8,6 +8,8 @@
 //!
 //! - identical captures (same pixels and metadata, as from polling an
 //!   unchanged window) share one blob;
+//! - reading the same capture stream frame again returns its stored
+//!   reference without copying or hashing the frame;
 //! - OCR results and fetched images are cached on the blob;
 //! - blobs idle for `cold_after` are packed losslessly (QOI) and unpacked on
 //!   the next read.
@@ -161,15 +163,41 @@ pub(super) struct CaptureStore {
   inner: Arc<Mutex<Inner>>,
 }
 
-/// Content hash of a capture's pixels and metadata.
-type BlobKey = [u8; 32];
+/// What a blob is stored under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BlobKey {
+  /// Content hash of a one-shot capture's pixels and metadata.
+  Content([u8; 32]),
+  /// A capture stream frame, numbered by the store. Its identity is the
+  /// stream and source sequence (see `Inner::stream_frames`), so its pixels
+  /// are never hashed.
+  ///
+  /// NOTICE: a stream frame does not share a blob with an identical one-shot
+  /// capture or with an identical later frame of its stream: finding such a
+  /// match means hashing every new frame, a full pass over its pixels. Backends
+  /// report unchanged content through `FrameSink::unchanged` instead of
+  /// delivering a new frame.
+  StreamFrame(u64),
+}
 
 #[derive(Default)]
 struct Inner {
   entries: HashMap<String, Entry>,
   blobs: HashMap<BlobKey, Blob>,
+  /// The newest stored frame of each capture stream, by stream ID. Stream
+  /// IDs are unique within a Runner and a stream's source sequence strictly
+  /// increases, so the pair names one frame. Only the newest frame is kept:
+  /// stream captures always read a stream's newest frame.
+  stream_frames: HashMap<String, StreamFrameSlot>,
   total_bytes: usize,
   next: u64,
+  next_stream_frame: u64,
+}
+
+/// Where the newest stored frame of one stream lives.
+struct StreamFrameSlot {
+  source_sequence: u64,
+  capture_id: String,
 }
 
 struct Entry {
@@ -227,6 +255,12 @@ pub(super) struct StoredCapture {
   pub(super) thumbhash: Vec<u8>,
 }
 
+/// A capture stream frame held by the store: its CPU pixels and reference.
+pub(super) struct StoredStreamFrame {
+  pub(super) capture: Arc<auv_driver::Capture>,
+  pub(super) stored: StoredCapture,
+}
+
 impl CaptureStore {
   pub(super) fn new(options: CaptureStoreOptions) -> Self {
     Self {
@@ -244,7 +278,7 @@ impl CaptureStore {
   }
 
   fn insert_at(&self, capture: auv_driver::Capture, now: Instant) -> StoredCapture {
-    let key = content_key(&capture);
+    let key = BlobKey::Content(content_key(&capture));
     // NOTICE: the lock is taken twice on purpose. Downsampling a desktop
     // image takes milliseconds, so a miss computes the preview between the
     // lookup and the insert instead of blocking other store users. If another
@@ -254,41 +288,56 @@ impl CaptureStore {
     let thumbhash = cached.unwrap_or_else(|| capture_thumbhash(&capture.image));
     let mut inner = self.inner.lock().expect("capture store lock");
     inner.expire(now, self.options.idle);
-    match inner.blobs.get_mut(&key) {
-      Some(blob) => {
-        blob.holders += 1;
-        blob.last_used = now;
-      }
-      None => {
-        let pixels = Pixels::Hot(Arc::new(capture));
-        let bytes = pixels.bytes();
-        inner.total_bytes += bytes;
-        inner.blobs.insert(
-          key,
-          Blob {
-            thumbhash: thumbhash.clone(),
-            pixels,
-            holders: 1,
-            last_used: now,
-            recognitions: HashMap::new(),
-            images: HashMap::new(),
-            bytes,
-          },
-        );
+    if !inner.blobs.contains_key(&key) {
+      inner.add_blob(key, Arc::new(capture), thumbhash.clone(), now);
+    }
+    let id = inner.reference(key, now);
+    inner.fit(self.options.budget_bytes, Some(key));
+    StoredCapture { id, thumbhash }
+  }
+
+  /// Stores the frame a capture stream delivered under `stream_id`. Reading
+  /// the same frame again (same stream and source sequence) returns the same
+  /// reference and marks it used, without copying the OS surface to CPU
+  /// pixels or computing the preview again. A frame whose reference expired
+  /// or was evicted is copied again under a new reference.
+  pub(super) fn insert_stream_frame(&self, stream_id: &str, frame: &auv_driver::StreamFrame) -> auv_driver::DriverResult<StoredStreamFrame> {
+    let now = Instant::now();
+    let sequence = frame.time.source_sequence;
+    {
+      let mut inner = self.inner.lock().expect("capture store lock");
+      inner.expire(now, self.options.idle);
+      if let Some(stored) = inner.reuse_stream_frame(stream_id, sequence, now, self.options.budget_bytes) {
+        return Ok(stored);
       }
     }
-    inner.next += 1;
-    // The process ID keeps references from a restarted Runner from colliding.
-    let id = format!("cap-{}-{}", std::process::id(), inner.next);
-    inner.entries.insert(
-      id.clone(),
-      Entry {
-        blob: key,
-        last_used: now,
+    // NOTICE: the copy and the preview run outside the store lock, as in
+    // `insert_at`; they take milliseconds for a desktop frame.
+    let capture = Arc::new(frame.to_capture()?);
+    let thumbhash = capture_thumbhash(&capture.image);
+    let mut inner = self.inner.lock().expect("capture store lock");
+    inner.expire(now, self.options.idle);
+    // A concurrent read of the same frame may have stored it meanwhile; keep
+    // one reference per frame.
+    if let Some(stored) = inner.reuse_stream_frame(stream_id, sequence, now, self.options.budget_bytes) {
+      return Ok(stored);
+    }
+    inner.next_stream_frame += 1;
+    let key = BlobKey::StreamFrame(inner.next_stream_frame);
+    inner.add_blob(key, Arc::clone(&capture), thumbhash.clone(), now);
+    let id = inner.reference(key, now);
+    inner.stream_frames.insert(
+      stream_id.to_owned(),
+      StreamFrameSlot {
+        source_sequence: sequence,
+        capture_id: id.clone(),
       },
     );
     inner.fit(self.options.budget_bytes, Some(key));
-    StoredCapture { id, thumbhash }
+    Ok(StoredStreamFrame {
+      capture,
+      stored: StoredCapture { id, thumbhash },
+    })
   }
 
   /// Returns a stored capture and marks it used, or `None` once it was
@@ -445,7 +494,7 @@ fn preview_rgba(image: &image::RgbaImage, width: u32, height: u32) -> image::Rgb
 
 /// A content hash over pixels and every metadata field, so equal keys mean
 /// interchangeable captures.
-fn content_key(capture: &auv_driver::Capture) -> BlobKey {
+fn content_key(capture: &auv_driver::Capture) -> [u8; 32] {
   let mut hasher = blake3::Hasher::new();
   hasher.update(&capture.image.width().to_le_bytes());
   hasher.update(&capture.image.height().to_le_bytes());
@@ -458,6 +507,59 @@ fn content_key(capture: &auv_driver::Capture) -> BlobKey {
 }
 
 impl Inner {
+  fn add_blob(&mut self, key: BlobKey, capture: Arc<auv_driver::Capture>, thumbhash: Vec<u8>, now: Instant) {
+    let pixels = Pixels::Hot(capture);
+    let bytes = pixels.bytes();
+    self.total_bytes += bytes;
+    self.blobs.insert(
+      key,
+      Blob {
+        thumbhash,
+        pixels,
+        holders: 0,
+        last_used: now,
+        recognitions: HashMap::new(),
+        images: HashMap::new(),
+        bytes,
+      },
+    );
+  }
+
+  /// Issues a new reference to a stored blob.
+  fn reference(&mut self, key: BlobKey, now: Instant) -> String {
+    let blob = self.blobs.get_mut(&key).expect("referenced capture blob exists");
+    blob.holders += 1;
+    blob.last_used = now;
+    self.next += 1;
+    // The process ID keeps references from a restarted Runner from colliding.
+    let id = format!("cap-{}-{}", std::process::id(), self.next);
+    self.entries.insert(
+      id.clone(),
+      Entry {
+        blob: key,
+        last_used: now,
+      },
+    );
+    id
+  }
+
+  /// The stored reference of a stream's frame, marked used, when that frame
+  /// is the stream's newest stored one and its pixels are still held. Packed
+  /// pixels are unpacked, as on any read, and the store is then fitted to
+  /// `budget`.
+  fn reuse_stream_frame(&mut self, stream_id: &str, source_sequence: u64, now: Instant, budget: usize) -> Option<StoredStreamFrame> {
+    let slot = self.stream_frames.get(stream_id).filter(|slot| slot.source_sequence == source_sequence)?;
+    let id = slot.capture_id.clone();
+    let key = self.touch(&id, now)?;
+    let capture = self.unpack(&key)?;
+    let thumbhash = self.blobs.get(&key)?.thumbhash.clone();
+    self.fit(budget, Some(key));
+    Some(StoredStreamFrame {
+      capture,
+      stored: StoredCapture { id, thumbhash },
+    })
+  }
+
   /// Marks an entry and its blob used; returns the blob key.
   fn touch(&mut self, id: &str, now: Instant) -> Option<BlobKey> {
     let entry = self.entries.get_mut(id)?;
@@ -567,6 +669,9 @@ impl Inner {
     let Some(entry) = self.entries.remove(id) else {
       return;
     };
+    if matches!(entry.blob, BlobKey::StreamFrame(_)) {
+      self.stream_frames.retain(|_, slot| slot.capture_id != id);
+    }
     let Some(blob) = self.blobs.get_mut(&entry.blob) else {
       return;
     };
