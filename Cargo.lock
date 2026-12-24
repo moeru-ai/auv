@@ -825,6 +825,7 @@ dependencies = [
  "wayland-protocols 0.32.13",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "wayland-server",
  "xkbcommon",
  "zbus 5.19.0",
 ]
@@ -7689,6 +7690,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client 0.31.15",
  "wayland-scanner 0.31.11",
+ "wayland-server",
 ]
 
 [[package]]
