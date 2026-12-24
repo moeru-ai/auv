@@ -4,6 +4,22 @@ pub(crate) mod dl;
 pub(crate) mod eis;
 #[cfg(target_os = "linux")]
 pub(crate) mod keymap;
+// TODO(nvenc-sys-other-arch): `nvenc_sys` layouts were produced from the
+// header only for x86_64 and aarch64, the Linux architectures NVIDIA ships
+// NVENC drivers for (see `nvenc_sys.rs`); other architectures report
+// `Unsupported`. Produce a target's numbers from the header the same way
+// before adding it here (32-bit targets differ; other 64-bit ones are
+// unchecked).
+#[cfg(all(
+  target_os = "linux",
+  any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod nvenc;
+#[cfg(all(
+  target_os = "linux",
+  any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod nvenc_sys;
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]
