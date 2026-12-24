@@ -1,9 +1,9 @@
-//! `CaptureStreamService`: resident stream leases, frame subscriptions, and
-//! captures answered from a stream.
+//! `CaptureStreamService`: resident stream leases, frame and video
+//! subscriptions, and captures answered from a stream.
 //!
-//! TODO(capture-stream-video), TODO(capture-stream-recording),
-//! TODO(capture-stream-recognition): the remaining stream consumers land in
-//! their own approved slices; no placeholder RPCs are exposed here.
+//! TODO(capture-stream-recording), TODO(capture-stream-recognition): the
+//! remaining stream consumers land in their own approved slices; no
+//! placeholder RPCs are exposed here.
 
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -23,6 +23,7 @@ use super::capture_store::CaptureStore;
 use super::capture_stream::{
   ExplicitLeases, Lease, Slot, SlotState, StreamAnswer, StreamCapture, StreamDriver, StreamOptions, StreamTarget, Streams, stream_fallback,
 };
+use super::stream_video::{self, Encoders, VideoItem, VideoProfile};
 
 const DEFAULT_MAX_FPS: u32 = 60;
 const MAX_FPS: u32 = 120;
@@ -32,12 +33,17 @@ const MAX_FPS: u32 = 120;
 /// abandoned lease does not hold an OS stream for a whole session.
 const MAX_LEASE_IDLE: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_LEASE_IDLE: Duration = Duration::from_secs(60);
+/// NOTICE(stream-video-viewer-queue): ~1.5 s at 60 fps, enough to replay a
+/// GOP cache of up to 1 s to a late joiner; a viewer further behind skips to
+/// the next key frame.
+const VIEWER_QUEUE: usize = 90;
 
 #[derive(Clone)]
 pub(super) struct Service {
   streams: Streams,
   leases: ExplicitLeases,
   captures: CaptureStore,
+  encoders: Encoders,
   /// Stops the lease expiry task on shutdown.
   expiry: CancellationToken,
 }
@@ -47,6 +53,7 @@ impl Service {
   /// expiry task.
   pub(super) fn new(driver: Arc<dyn StreamDriver>, options: StreamOptions, captures: CaptureStore) -> Self {
     let service = Self {
+      encoders: Encoders::new(Arc::clone(&driver)),
       streams: Streams::new(driver, options),
       leases: ExplicitLeases::default(),
       captures,
@@ -60,6 +67,7 @@ impl Service {
 
   pub(super) async fn shutdown(&self) {
     self.expiry.cancel();
+    self.encoders.shutdown().await;
     self.leases.clear();
     self.streams.shutdown().await;
   }
@@ -229,6 +237,7 @@ async fn store_stream_capture(captures: &CaptureStore, capture: StreamCapture) -
 }
 
 type FrameEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeFramesResponse, Status>> + Send>>;
+type VideoEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeVideoResponse, Status>> + Send>>;
 
 /// What a subscription loop does with each new frame.
 enum Next {
@@ -289,6 +298,7 @@ impl SlotReader {
 #[tonic::async_trait]
 impl CaptureStreamService for Service {
   type SubscribeFramesStream = FrameEvents;
+  type SubscribeVideoStream = VideoEvents;
 
   async fn open_capture_stream(
     &self,
@@ -402,6 +412,84 @@ impl CaptureStreamService for Service {
           tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
         }
       }
+      drop(lease);
+    });
+    Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+  }
+
+  async fn subscribe_video(&self, request: Request<proto::SubscribeVideoRequest>) -> Result<Response<Self::SubscribeVideoStream>, Status> {
+    use proto::subscribe_video_response::Event;
+
+    let request = request.into_inner();
+    let profile = VideoProfile::from_proto(request.video)?;
+    let lease = self.lease_for(request.stream, request.profile).await?;
+    let encoder = self.encoders.get_or_start(lease.stream(), profile)?;
+    let mut subscription = encoder.subscribe(VIEWER_QUEUE);
+    drop(encoder);
+    // A few messages of transport buffer; the subscription queue absorbs the
+    // rest and skips to the next key frame when the viewer falls behind.
+    let (sender, receiver) = mpsc::channel(4);
+    tokio::spawn(async move {
+      let mut slot = lease.stream().subscribe();
+      let mut last_state = slot.borrow_and_update().state.clone();
+      let status = proto::SubscribeVideoResponse {
+        event: Some(Event::Status(lease.stream().status())),
+      };
+      if sender.send(Ok(status)).await.is_err() {
+        return;
+      }
+      // Chunk timestamps start at 0 for each subscription.
+      let mut base_ns = None;
+      loop {
+        let event = tokio::select! {
+          _ = sender.closed() => break,
+          changed = slot.changed() => {
+            if changed.is_err() {
+              break;
+            }
+            let state = slot.borrow_and_update().state.clone();
+            // The first frame of an opening stream is announced by the
+            // video itself.
+            let first_frame = last_state == SlotState::Opening && state == SlotState::Live;
+            let changed = state != last_state && !first_frame;
+            last_state = state;
+            if !changed {
+              continue;
+            }
+            let status = lease.stream().status();
+            let lost = status.state == proto::StreamState::Lost as i32;
+            if sender.send(Ok(proto::SubscribeVideoResponse { event: Some(Event::Status(status)) })).await.is_err() || lost {
+              break;
+            }
+            continue;
+          }
+          item = subscription.items.recv() => match item {
+            None => break,
+            Some(VideoItem::Format(format)) => Event::Config(stream_video::format_to_proto(&format)),
+            Some(VideoItem::Gap { dropped, cause, detail }) => Event::Gap(stream_video::gap_to_proto(dropped, cause, detail)),
+            Some(VideoItem::Chunk(chunk)) => {
+              let time = chunk.time.source_time_ns.unwrap_or(chunk.time.arrival_time_ns);
+              let base = *base_ns.get_or_insert(time);
+              Event::Chunk(proto::VideoChunk {
+                key: chunk.key,
+                timestamp_us: (time - base) / 1000,
+                data: chunk.data.clone(),
+                time: Some(frame_time_to_proto(chunk.time)),
+                encoded_time_ns: chunk.encoded_time_ns,
+                sent_time_ns: auv_driver::host_monotonic_ns(),
+              })
+            }
+            Some(VideoItem::Failed(status)) => {
+              let _ = sender.send(Err(status)).await;
+              break;
+            }
+          },
+        };
+        if sender.send(Ok(proto::SubscribeVideoResponse { event: Some(event) })).await.is_err() {
+          break;
+        }
+      }
+      drop(subscription);
       drop(lease);
     });
     Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
