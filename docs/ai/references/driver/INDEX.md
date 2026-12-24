@@ -7,9 +7,11 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **94**
+Count: **95**
 
 - [`2026-12-25-macos-capture-stream.md`](2026-12-25-macos-capture-stream.md): macOS ScreenCaptureKit window and display streams on one native path: display frame geometry (bounds, screen origin, backing scale, `PresentTarget` times), the logical-stream `contentScale` fix, deferrals, live fps and frame-age evidence on a three-display Mac, and the MCP lease end-to-end run on a throwaway merge.
+
+- [`2026-12-24-scheduled-input-design.md`](2026-12-24-scheduled-input-design.md): pending design (provisional names) for input with deadlines: atomic input reports on the host monotonic clock shared with capture `FrameTime`, driver-owned schedules with lateness/coalescing policy, bounded evidence, `RunInputSchedule` RPC, per-backend mapping and slice plan.
 
 - [`2026-12-24-linux-window-capture-stream.md`](2026-12-24-linux-window-capture-stream.md): Linux window capture streams: Sway 1.12+ only, bound from the AT-SPI window's pid and title to the Sway view's toplevel identifier, captured over `ext-image-copy-capture-v1` into SHM frames; GNOME, KDE and other compositors `Unsupported` with markers; live fps and frame-age evidence.
 
