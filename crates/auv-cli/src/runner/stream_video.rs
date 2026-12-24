@@ -449,6 +449,7 @@ pub(super) struct Encoder {
   stream: Arc<LiveStream>,
   tap: u64,
   queue: Arc<FrameQueue>,
+  dropped_frames: Arc<AtomicU64>,
   state: Arc<Mutex<State>>,
   next_subscriber: AtomicU64,
 }
@@ -470,6 +471,12 @@ pub(super) struct Subscription {
   id: u64,
 }
 
+impl Subscription {
+  pub(super) fn encoder(&self) -> &Arc<Encoder> {
+    &self.encoder
+  }
+}
+
 impl Drop for Subscription {
   fn drop(&mut self) {
     lock(&self.encoder.state).subscribers.retain(|subscriber| subscriber.id != self.id);
@@ -477,6 +484,11 @@ impl Drop for Subscription {
 }
 
 impl Encoder {
+  /// Source frames dropped before encoding because the encoder fell behind.
+  pub(super) fn dropped_frames(&self) -> u64 {
+    self.dropped_frames.load(Ordering::Relaxed)
+  }
+
   /// Adds a subscriber with a queue of `capacity` items. It starts with the
   /// cached GOP when that is short enough, and otherwise forces a key frame.
   pub(super) fn subscribe(self: &Arc<Self>, capacity: usize) -> Subscription {
@@ -544,7 +556,7 @@ fn start(driver: &Arc<dyn StreamDriver>, stream: &Arc<LiveStream>, profile: Vide
     queue: Arc::clone(&queue),
     state: Arc::clone(&state),
     force_key,
-    dropped_frames,
+    dropped_frames: Arc::clone(&dropped_frames),
     profile,
     frame_rate: stream.max_fps(),
     stream_id: stream.id().to_string(),
@@ -561,6 +573,7 @@ fn start(driver: &Arc<dyn StreamDriver>, stream: &Arc<LiveStream>, profile: Vide
     stream: Arc::clone(stream),
     tap,
     queue,
+    dropped_frames,
     state,
     next_subscriber: AtomicU64::new(1),
   });
@@ -574,9 +587,8 @@ struct Worker {
   queue: Arc<FrameQueue>,
   state: Arc<Mutex<State>>,
   force_key: Arc<AtomicBool>,
-  /// Source frames the queue dropped because the encoder fell behind.
-  /// TODO(capture-stream-recording): stream recordings report this count;
-  /// live viewers see only chunk gaps, and the Runner log gets the total.
+  /// Source frames the queue dropped because the encoder fell behind. Stream
+  /// recordings report it; live viewers see only chunk gaps.
   dropped_frames: Arc<AtomicU64>,
   profile: VideoProfile,
   frame_rate: u32,

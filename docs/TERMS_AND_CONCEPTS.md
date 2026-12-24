@@ -1753,6 +1753,20 @@ read once. It is not a supported capability yet; backends land per platform
   joiner replays the cached chunks since the last key chunk when they span
   at most 1 s, otherwise it forces a key frame. The video is a viewer
   payload; it is not a capture and carries no `CaptureRef`.
+- **Stream recording** (*provisional*; not run recording): a capture
+  stream recorded as H.264 in fragmented MP4 **segments**
+  (`StartStreamRecording`, `StopStreamRecording`, `GetStreamRecording`).
+  The recording is one more subscriber of the shared stream encoder and
+  holds a stream lease until it stops. A segment closes at the first key
+  frame after its duration (60 s by default), so it starts with an IDR; its
+  media time 0 is a host monotonic `base_time_ns`. Each closed segment
+  becomes a trace artifact of the calling Run (`video/mp4`, purpose
+  `auv.stream_recording.segment`); without a traced Run the file stays on the
+  Runner host and the segment reports its `runner_path`. An append-only
+  journal and an OS lock per recording let the next Runner truncate an
+  interrupted segment to its last complete fragment.
+  `TODO(stream-recording-recovered-artifacts)`: recovered segments stay on
+  the Runner host.
 - The Background Session **frame stream** (see above) is a session-private
   read of one window; a capture stream is shared across commands, Runs and
   consumers.

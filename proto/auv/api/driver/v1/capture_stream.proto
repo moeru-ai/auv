@@ -18,10 +18,10 @@ import "google/protobuf/duration.proto";
 //
 // SubscribeVideo is the one exception to "no pixels": it carries encoded
 // H.264 access units for a live viewer, not raw frames.
-// TODO(capture-stream-recording): Start/Stop/GetStreamRecording (fragmented
-// MP4 trace artifacts) land with the stream recording slice. They are named
+// Stream recordings (Start/Stop/GetStreamRecording) are named
 // `StreamRecording`, not `Recording`, so they do not collide with run
-// recording.
+// recording: a stream recording is H.264 video of a capture stream, written
+// as fragmented MP4 segments that become trace artifacts of the calling Run.
 // TODO(capture-stream-recognition): in-Runner recognition on stream frames
 // needs an owner decision on whether it belongs in the core lane.
 service CaptureStreamService {
@@ -72,6 +72,37 @@ service CaptureStreamService {
       name: "captureStream.subscribeVideo"
       title: "Subscribe to stream video"
       description: "Streams a window or display capture stream as natively encoded H.264 access units for a live viewer, each with its frame's timestamps. A viewer that falls behind skips to the next key frame."
+    };
+  }
+  // Records the stream into fragmented MP4 segments, each emitted as a trace
+  // artifact of the calling Run when it closes. The recording shares the
+  // stream's encoder with viewers of the same VideoProfile and holds a lease
+  // on the stream until it stops.
+  rpc StartStreamRecording(StartStreamRecordingRequest) returns (StartStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.startStreamRecording"
+      title: "Start a stream recording"
+      description: "Starts recording a window or display capture stream as H.264 in fragmented MP4 segments. Each closed segment becomes a trace artifact of the calling Run. Captures of the target keep coming from the same stream while it records."
+    };
+  }
+  rpc StopStreamRecording(StopStreamRecordingRequest) returns (StopStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.stopStreamRecording"
+      title: "Stop a stream recording"
+      description: "Stops a stream recording, closes its last segment at the newest frame and returns every segment with its artifact reference."
+    };
+  }
+  rpc GetStreamRecording(GetStreamRecordingRequest) returns (GetStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_READ_ONLY;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.getStreamRecording"
+      title: "Get a stream recording"
+      description: "Reports the segments a running or stopped stream recording has closed so far, and its frame counts."
     };
   }
 }
@@ -286,4 +317,79 @@ message VideoGap {
   // The cause that started the gap.
   VideoGapCause cause = 2;
   string detail = 3;
+}
+
+// ---- stream recording ----
+
+message StartStreamRecordingRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  // Absence means the viewer profile, so a viewer and the recording share
+  // one encoder.
+  VideoProfile video = 3;
+  // A segment closes at the first key frame after this long, at least 1 s.
+  // Absence means 60 s.
+  google.protobuf.Duration segment_duration = 4;
+}
+
+message StartStreamRecordingResponse {
+  string stream_recording_id = 1;
+  CaptureStreamRef stream = 2;
+}
+
+message StopStreamRecordingRequest {
+  string stream_recording_id = 1;
+}
+
+message StopStreamRecordingResponse {
+  StreamRecording recording = 1;
+}
+
+message GetStreamRecordingRequest {
+  string stream_recording_id = 1;
+}
+
+message GetStreamRecordingResponse {
+  StreamRecording recording = 1;
+}
+
+// A recording of one capture stream. A stopped recording stays readable for
+// a while after it ends; the Runner keeps a bounded number of them.
+message StreamRecording {
+  string stream_recording_id = 1;
+  CaptureStreamRef stream = 2;
+  bool running = 3;
+  repeated StreamRecordingSegment segments = 4;
+  // Chunks written over every segment.
+  uint64 frames = 5;
+  // Source frames the encoder dropped before encoding, plus chunks the
+  // recording skipped (a gap, or chunks before a segment's first key frame).
+  uint64 dropped_frames = 6;
+  // Bytes written over every segment, including the open one.
+  uint64 byte_length = 7;
+  // Media time recorded so far.
+  google.protobuf.Duration duration = 8;
+  // Set when the recording ended on an error (encoder failure, lost stream,
+  // write failure).
+  string error = 9;
+}
+
+// One closed fragmented MP4 segment. It starts with a key frame; its media
+// time 0 is `base_time_ns` on the FrameTime host monotonic clock.
+message StreamRecordingSegment {
+  uint32 index = 1;
+  // `auv://runs/{run}/artifacts/{id}` when the recording belongs to a traced
+  // Run; empty otherwise.
+  string artifact_uri = 2;
+  // Fallback when no traced Run holds the segment (a Runner started without
+  // a trace store, or an artifact that could not be stored): the segment
+  // file on the Runner host. Empty when `artifact_uri` is set.
+  string runner_path = 3;
+  uint64 byte_length = 4;
+  int64 base_time_ns = 5;
+  uint64 first_sequence = 6;
+  uint64 last_sequence = 7;
+  uint64 frames = 8;
+  google.protobuf.Duration duration = 9;
 }
