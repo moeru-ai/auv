@@ -3,6 +3,7 @@ import type { MethodPresentation } from '@auv-js/sdk'
 import type { AxNode, Backend, CapturedFrame, DisplayInfo } from './backend/types'
 import type { DisplayHandle, FrameHandle, InputHandle, TextHandle, WindowHandle } from './handles'
 import type { RevealedImage } from './preview'
+import type { LiveVideoState } from './runtime/live-video'
 import type { LogLevel, RunOutcome, WireValue } from './runtime/protocol'
 import type { Point, Rect } from './script-api/api'
 import type { TimingSnapshot } from './stepper/timing'
@@ -63,6 +64,11 @@ export interface LiveFrame extends RevealedImage {
   capturedAt: number
 }
 
+export type LiveSource = 'displays' | 'window'
+
+// Declared before the store: `readLiveSource` runs while the store is created.
+const LIVE_SOURCE_KEY = 'auv-playground:live-source'
+
 export interface LogEntry {
   at: number
   id: number
@@ -118,6 +124,14 @@ export interface PlaygroundState {
   inspectorTab: InspectorTab
   live: boolean
   liveFrames: Record<string, LiveFrame>
+  /**
+   * What the live view shows: display captures polled as JPEG, or one
+   * window's encoded video. With `window`, connecting a device takes no
+   * display snapshots, so the canvas never shows desktops nobody asked for.
+   */
+  liveSource: LiveSource
+  /** The live window video, while one plays. */
+  liveVideo: LiveVideoState | null
   logs: LogEntry[]
   /** `draw()` overlays of the current run. */
   marks: Mark[]
@@ -207,6 +221,8 @@ export const usePlayground = create<PlaygroundState>(() => ({
   inspectorTab: 'handle',
   live: false,
   liveFrames: {},
+  liveSource: readLiveSource(),
+  liveVideo: null,
   logs: [],
   marks: [],
   pauses: [],
@@ -393,4 +409,22 @@ export const actions = {
     set({ breakpoints })
     return breakpoints
   },
+}
+
+/** Remembers the live source across reloads. */
+export function setLiveSource(source: LiveSource): void {
+  try {
+    localStorage.setItem(LIVE_SOURCE_KEY, source)
+  }
+  catch {}
+  usePlayground.setState({ liveSource: source })
+}
+
+function readLiveSource(): LiveSource {
+  try {
+    return localStorage.getItem(LIVE_SOURCE_KEY) === 'window' ? 'window' : 'displays'
+  }
+  catch {
+    return 'displays'
+  }
 }

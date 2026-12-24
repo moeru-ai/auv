@@ -1,4 +1,4 @@
-import type { DescribedRpcMethod } from '@auv-js/sdk'
+import type { DescribedRpcMethod, RunnerClient } from '@auv-js/sdk'
 
 import type { TextMatch } from '../handles'
 import type { BridgeTarget } from '../runtime/sdk-bridge'
@@ -37,6 +37,13 @@ export interface Backend extends RunBackend {
   captureDisplay: (displayId?: string, options?: { logical?: boolean }) => Promise<CapturedFrame>
   dispose: () => Promise<void>
   listDisplays: () => Promise<DisplayInfo[]>
+  /** Windows the live window video can show, when the backend has streams. */
+  listWindows?: () => Promise<WindowInfo[]>
+  /**
+   * A window's or display's hardware-encoded live video (`SubscribeVideo`),
+   * when the backend has capture streams. Ends when `signal` aborts.
+   */
+  subscribeVideo?: (source: VideoSource, signal: AbortSignal) => Promise<AsyncIterable<VideoEvent>>
 }
 
 /** A capture the backend holds: its reference plus logical placement, without pixels. */
@@ -99,6 +106,19 @@ export interface TextSearchResult {
   capture?: CapturedFrame
   matches: TextMatch[]
   text?: string
+}
+
+/** One `SubscribeVideo` message: a status, a config, a chunk or a gap. */
+export type VideoEvent = Awaited<ReturnType<RunnerClient['captureStreams']['subscribeVideo']>> extends AsyncIterable<infer E> ? E : never
+
+/**
+ * What a live video shows. Linux hosts stream displays only: a portal window
+ * source cannot be bound to a window reference
+ * (`TODO(linux-window-source-target-binding)` in `auv-driver-linux`).
+ */
+export interface VideoSource {
+  id: string
+  kind: 'display' | 'window'
 }
 
 export interface WindowInfo {

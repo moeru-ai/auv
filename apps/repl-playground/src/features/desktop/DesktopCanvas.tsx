@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { confidenceAlpha } from '../../ocr'
 import { paintRevealed } from '../../preview'
+import { liveVideo } from '../../runtime/live-video'
 import { nowMs, usePlayground } from '../../store'
 import { callAt, callsUpTo, cursorSeq, latestFramesAt, pickAxNode } from '../../timeline'
 import { flight, flightDuration, viewFor } from './camera'
@@ -116,6 +117,17 @@ export function DesktopCanvas() {
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       ctx.drawImage(base, 0, 0)
       ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.tx, dpr * v.ty)
+      // The live window video changes every frame, so it is drawn over the
+      // cached base instead of invalidating it.
+      const video = liveVideo.frame()
+      if (video && state.liveVideo && !scene.timeTravel) {
+        const b = state.liveVideo.bounds
+        ctx.imageSmoothingQuality = quality
+        ctx.drawImage(video, b.x, b.y, b.width, b.height)
+        ctx.strokeStyle = COLORS.window
+        ctx.lineWidth = 1 / v.k
+        ctx.strokeRect(b.x, b.y, b.width, b.height)
+      }
       // Click ripples and camera flights keep animating until done.
       if (paintOverlays(ctx, state, scene, v.k) || camera || baseFading)
         invalidate()
@@ -127,6 +139,7 @@ export function DesktopCanvas() {
     invalidateRef.current = invalidate
     invalidate()
     const unsubscribe = usePlayground.subscribe(invalidate)
+    const unsubscribeVideo = liveVideo.onFrame(invalidate)
     const resize = new ResizeObserver(() => {
       if (autoFitRef.current)
         fittedRef.current = false
@@ -185,6 +198,7 @@ export function DesktopCanvas() {
     return () => {
       cancelAnimationFrame(raf)
       unsubscribe()
+      unsubscribeVideo()
       resize.disconnect()
       invalidateRef.current = undefined
       canvas.removeEventListener('wheel', onWheel)
@@ -198,6 +212,7 @@ export function DesktopCanvas() {
   return (
     <div className="bg-surface-0 h-full w-full relative overflow-hidden" style={{ backgroundImage: 'radial-gradient(circle, var(--c-line) 1px, transparent 1px)', backgroundSize: '22px 22px' }}>
       <canvas className="h-full w-full block cursor-grab touch-none active:cursor-grabbing" ref={canvasRef} />
+      <LiveVideoHud />
       {displays.length === 0 && (
         <div className="text-fg-subtle flex pointer-events-none items-center inset-0 justify-center absolute">
           Connect a device to see its displays
@@ -246,6 +261,30 @@ function label(ctx: CanvasRenderingContext2D, text: string, x: number, y: number
   ctx.font = `500 ${12 / k}px Inter, "Helvetica Neue", Arial, sans-serif`
   ctx.fillStyle = color
   ctx.fillText(text, x, y)
+}
+
+/** Live window video facts: what plays, how fast and how late. */
+function LiveVideoHud() {
+  const video = usePlayground(state => state.liveVideo)
+  if (!video)
+    return null
+  const stats = video.stats
+  return (
+    <div className="text-[11px] text-fg-muted font-mono px-2.5 py-1.5 rounded bg-surface-1/90 flex flex-col gap-0.5 pointer-events-none shadow left-3 top-3 absolute" data-testid="live-video-hud">
+      <span className="text-fg flex gap-1.5 items-center">
+        <span className={`rounded-full size-1.5 ${video.error ? 'bg-bad' : 'bg-good animate-pulse'}`} />
+        {`Live video · ${video.title}`}
+      </span>
+      {video.error && <span className="text-bad">{video.error}</span>}
+      {stats && (
+        <>
+          <span>{`${stats.fps.toFixed(1)} fps · ${(stats.kbps / 1000).toFixed(2)} Mbit/s · ${stats.size}`}</span>
+          <span>{`capture → shown p50 ${Number.isNaN(stats.latencyMs) ? '–' : stats.latencyMs.toFixed(1)} ms · gaps ${stats.gaps}`}</span>
+          <span className="max-w-90 truncate">{`${stats.codec} · ${stats.encoder}`}</span>
+        </>
+      )}
+    </div>
+  )
 }
 
 /**
