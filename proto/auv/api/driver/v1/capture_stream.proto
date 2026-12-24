@@ -22,8 +22,9 @@ import "google/protobuf/duration.proto";
 // `StreamRecording`, not `Recording`, so they do not collide with run
 // recording: a stream recording is H.264 video of a capture stream, written
 // as fragmented MP4 segments that become trace artifacts of the calling Run.
-// TODO(capture-stream-recognition): in-Runner recognition on stream frames
-// needs an owner decision on whether it belongs in the core lane.
+// NOTICE(capture-stream-recognition): SubscribeRecognition is a separate
+// lane the owner may drop; it runs detectors in the Runner that holds the
+// stream (owner decision 2026-10-22), so frames never leave the Runner.
 service CaptureStreamService {
   // Opens (or reuses) the target's stream and holds it with an explicit lease
   // until CloseCaptureStream or the lease idle timeout. While a stream is
@@ -103,6 +104,21 @@ service CaptureStreamService {
       name: "captureStream.getStreamRecording"
       title: "Get a stream recording"
       description: "Reports the segments a running or stopped stream recording has closed so far, and its frame counts."
+    };
+  }
+  // Runs object detectors inside this Runner on the stream's newest frame and
+  // streams their detections with that frame's timestamps. Frames that arrive
+  // while the detectors run are skipped, never queued, and the stream itself
+  // is never slowed. The call holds a lease on the stream for its lifetime.
+  // The first message is the stream status. Runners built without
+  // recognition answer UNIMPLEMENTED.
+  rpc SubscribeRecognition(SubscribeRecognitionRequest) returns (stream SubscribeRecognitionResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_READ_ONLY;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.subscribeRecognition"
+      title: "Subscribe to stream recognition"
+      description: "Runs ONNX object detectors in the Runner on the newest frame of a capture stream and streams the detections with that frame's timestamps, plus capture references on request. Frames are read by reference inside the Runner; no pixels leave it."
     };
   }
 }
@@ -392,4 +408,137 @@ message StreamRecordingSegment {
   uint64 last_sequence = 7;
   uint64 frames = 8;
   google.protobuf.Duration duration = 9;
+}
+
+// ---- recognition on stream frames ----
+
+// The execution provider a detector runs on.
+enum InferenceDevice {
+  // Read as CPU.
+  INFERENCE_DEVICE_UNSPECIFIED = 0;
+  INFERENCE_DEVICE_CPU = 1;
+  // Core ML (macOS).
+  INFERENCE_DEVICE_CORE_ML = 2;
+  // DirectML on adapter 0 (Windows).
+  INFERENCE_DEVICE_DIRECT_ML = 3;
+  // CUDA device 0 (Linux).
+  INFERENCE_DEVICE_CUDA = 4;
+  // TODO(capture-stream-recognition-devices): TensorRT and adapter or device
+  // indices follow when a consumer needs them.
+}
+
+// An Ultralytics YOLO detection model the Runner loads and runs. The Runner
+// reuses a loaded model for every subscription that asks for the same model
+// with the same options.
+message ObjectDetectorModel {
+  // Caller-defined identity of the detector in results; required and unique
+  // within one request.
+  string detector_id = 1;
+  // ONNX file on the Runner host.
+  // TODO(capture-stream-model-source): a Runner host path is a provisional
+  // model source; model references and uploads need an owner decision on who
+  // resolves them.
+  string runner_path = 2;
+  // Square model input size in pixels. Absence uses the backend default for
+  // the model.
+  optional uint32 input_size = 3;
+  // Absence means 0.25.
+  optional float confidence_threshold = 4;
+  // Absence means 0.45.
+  optional float iou_threshold = 5;
+  // Absence means 300.
+  optional uint32 max_detections = 6;
+  // The requested device. When it cannot run the model, the detector runs on
+  // the CPU and `DetectorResult.device_fallback` says why.
+  InferenceDevice device = 7;
+  // Empty selects the class labels embedded in the model.
+  repeated string class_names = 8;
+}
+
+message SubscribeRecognitionRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  // At least one.
+  repeated ObjectDetectorModel detectors = 3;
+  // Upper bound on recognized frames per second, at most 120; 0 recognizes
+  // as fast as the detectors finish.
+  uint32 max_fps = 4;
+  // Pins each recognized frame into the capture store and returns its
+  // reference with the result. Costs one CPU copy of the frame per result.
+  bool include_capture_ref = 5;
+}
+
+message SubscribeRecognitionResponse {
+  oneof event {
+    RecognitionResult result = 1;
+    StreamStatus status = 2;
+  }
+}
+
+// The detections of one stream frame: its timestamps and, on request, its
+// capture reference; never its pixels.
+message RecognitionResult {
+  CaptureStreamRef stream = 1;
+  // The frame the detections came from.
+  FrameTime time = 2;
+  auv.api.image.v1.PixelSize pixel_size = 3;
+  // One per requested detector, in request order.
+  repeated DetectorResult detectors = 4;
+  // Set when `include_capture_ref`; never pixels.
+  CapturedFrame capture = 5;
+  // Frames the latest-value slot replaced since the previous result.
+  uint64 skipped_since_last = 6;
+  RecognitionTiming timing = 7;
+}
+
+message DetectorResult {
+  string detector_id = 1;
+  repeated ObjectDetection detections = 2;
+  // Wall time of this detector on this frame.
+  google.protobuf.Duration elapsed = 3;
+  // The device the detector ran on.
+  InferenceDevice device = 4;
+  // Set when `device` is not the requested device.
+  InferenceDeviceFallback device_fallback = 5;
+}
+
+// Why a detector runs on the CPU instead of its requested device.
+message InferenceDeviceFallback {
+  InferenceDevice requested = 1;
+  InferenceDeviceFallbackCause cause = 2;
+  // Human-readable detail.
+  string detail = 3;
+}
+
+// The layer at which a requested device was refused.
+enum InferenceDeviceFallbackCause {
+  INFERENCE_DEVICE_FALLBACK_CAUSE_UNSPECIFIED = 0;
+  // This Runner build has no execution provider for the device.
+  INFERENCE_DEVICE_FALLBACK_CAUSE_NOT_BUILT = 1;
+  // TODO(stream-recognition-gpu-providers): "provider unavailable" (built but
+  // not registrable here) and "warm-up failed" (for example no GPU memory)
+  // land with the GPU providers.
+}
+
+message ObjectDetection {
+  uint32 class_id = 1;
+  string label = 2;
+  float confidence = 3;
+  // Box corners in frame pixel coordinates, the space of
+  // `RecognitionResult.pixel_size`.
+  float x1 = 4;
+  float y1 = 5;
+  float x2 = 6;
+  float y2 = 7;
+}
+
+// Host monotonic times of one recognition, on the clock of `FrameTime`.
+message RecognitionTiming {
+  // The recognizer took the frame from the latest-value slot.
+  int64 started_ns = 1;
+  // The frame's pixels were in CPU memory as the detectors' input.
+  int64 pixels_ready_ns = 2;
+  // Every detector finished.
+  int64 finished_ns = 3;
 }

@@ -26,8 +26,17 @@ default = []
 # TODO(turbojpeg-release): release builds and CI do not enable this yet; the
 # owner decides whether Linux and macOS releases take the CMake/NASM build.
 turbojpeg = ["dep:turbojpeg"]
+# Runner-side object detection on capture stream frames
+# (`SubscribeRecognition`). Off by default: it links ONNX Runtime into the
+# `auv` binary. Without it the Runner answers UNIMPLEMENTED.
+# TODO(stream-recognition-gpu-providers): Core ML, DirectML and CUDA features
+# need an `ultralytics-inference` that builds against the pinned `ort`; until
+# then every detector runs on the CPU and reports the fallback.
+stream-recognition = ["dep:auv-inference-common", "dep:auv-task-object-detection"]
 
 [dependencies]
+auv-inference-common = { version = "0.0.44", path = "../auv-inference-common", optional = true }
+auv-task-object-detection = { version = "0.0.44", path = "../auv-task-object-detection", features = ["ultralytics"], optional = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 auv = { package = "auv-core", version = "0.0.44", path = "../auv" }
 auv-auto-loop = { version = "0.0.44", path = "../auv-auto-loop" }

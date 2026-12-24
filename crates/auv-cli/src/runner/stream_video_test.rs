@@ -7,7 +7,7 @@ use tonic::{Code, Request};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamOptions, StreamTarget, Streams};
-use super::super::capture_stream_fake::{FakeDriver, frame, unused_recordings_root};
+use super::super::capture_stream_fake::{FakeDriver, FakeLoader, frame, unused_recordings_root};
 use super::super::capture_stream_service::Service;
 use super::*;
 
@@ -22,6 +22,7 @@ fn service_with(driver: &Arc<FakeDriver>) -> Service {
     StreamOptions::default(),
     CaptureStore::new(CaptureStoreOptions::default()),
     unused_recordings_root(),
+    Arc::new(FakeLoader::default()),
   )
 }
 

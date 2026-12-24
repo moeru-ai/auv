@@ -1,18 +1,22 @@
 //! Test doubles for the Runner capture stream modules: a fake driver session
 //! that records stream opens and stops, hands tests the frame sinks, and opens
-//! a synchronous fake H.264 encoder.
+//! a synchronous fake H.264 encoder; and a fake detector loader for stream
+//! recognition.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use auv_api_proto::auv::api::driver::v1 as proto;
 use auv_driver::{
   CaptureStream, CaptureStreamCapability, EncodedChunk, EncodedSink, EncoderInfo, FramePixels, FrameSink, FrameTime, SourceTimeKind,
   StreamConfig, StreamFrame, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
 };
 use tokio::sync::watch;
+use tonic::Status;
 
 use super::capture_stream::StreamDriver;
+use super::stream_recognition::{DetectorDevice, DetectorLoader, FrameDetector};
 
 /// The OS boundary: a fake driver session that records opens and stops and
 /// hands tests the sinks.
@@ -310,4 +314,68 @@ impl VideoEncoder for FakeEncoder {
 /// behind.
 pub(super) fn unused_recordings_root() -> std::path::PathBuf {
   std::env::temp_dir().join(format!("auv-test-unused-recordings-{}", uuid::Uuid::now_v7()))
+}
+
+// ---- recognition ----
+
+/// Reports one detection labelled with the frame's red channel (its
+/// sequence) and spanning the whole frame, so tests see which frame's pixels
+/// it read.
+pub(super) struct FrameDetectorFake {
+  /// When set, each detection waits until the test sends on the gate.
+  pub(super) gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+  /// Detections that have started, including ones held at the gate.
+  pub(super) entered: watch::Sender<usize>,
+}
+
+impl FrameDetectorFake {
+  pub(super) fn new(gate: Option<std::sync::mpsc::Receiver<()>>) -> Self {
+    Self {
+      gate: gate.map(Mutex::new),
+      entered: watch::channel(0).0,
+    }
+  }
+}
+
+impl FrameDetector for FrameDetectorFake {
+  fn detect(&self, frame: &image::RgbImage) -> Result<Vec<proto::ObjectDetection>, String> {
+    self.entered.send_modify(|entered| *entered += 1);
+    if let Some(gate) = &self.gate {
+      gate.lock().unwrap().recv().map_err(|_| "the test dropped the gate".to_string())?;
+    }
+    Ok(vec![proto::ObjectDetection {
+      class_id: 1,
+      label: format!("red-{}", frame.get_pixel(0, 0)[0]),
+      confidence: 0.9,
+      x1: 0.0,
+      y1: 0.0,
+      x2: frame.width() as f32,
+      y2: frame.height() as f32,
+    }])
+  }
+}
+
+/// Loads one shared fake detector for every spec; a spec asking for CUDA is
+/// answered as the real loader answers a build without the CUDA provider.
+#[derive(Default)]
+pub(super) struct FakeLoader {
+  pub(super) detector: Option<Arc<FrameDetectorFake>>,
+  pub(super) loads: AtomicUsize,
+}
+
+impl DetectorLoader for FakeLoader {
+  fn load(&self, spec: &proto::ObjectDetectorModel) -> Result<(Arc<dyn FrameDetector>, DetectorDevice), Status> {
+    self.loads.fetch_add(1, Ordering::SeqCst);
+    let detector = self.detector.clone().unwrap_or_else(|| Arc::new(FrameDetectorFake::new(None)));
+    let fallback = (spec.device == proto::InferenceDevice::Cuda as i32).then(|| proto::InferenceDeviceFallback {
+      requested: proto::InferenceDevice::Cuda as i32,
+      cause: proto::InferenceDeviceFallbackCause::NotBuilt as i32,
+      detail: "no CUDA provider".to_string(),
+    });
+    let device = DetectorDevice {
+      device: proto::InferenceDevice::Cpu,
+      fallback,
+    };
+    Ok((detector, device))
+  }
 }

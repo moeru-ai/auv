@@ -1,8 +1,6 @@
-//! `CaptureStreamService`: resident stream leases, frame and video
-//! subscriptions, stream recordings, and captures answered from a stream.
-//!
-//! TODO(capture-stream-recognition): in-Runner recognition lands in its own
-//! approved slice; no placeholder RPC is exposed here.
+//! `CaptureStreamService`: resident stream leases, frame, video and
+//! recognition subscriptions, stream recordings, and captures answered from a
+//! stream.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,6 +19,7 @@ use super::capture_store::CaptureStore;
 use super::capture_stream::{
   ExplicitLeases, Lease, Slot, SlotState, StreamCapture, StreamDriver, StreamOptions, StreamTarget, Streams, stream_fallback,
 };
+use super::stream_recognition::{self, DetectorLoader, Detectors};
 use super::stream_recording::{self, Recordings};
 use super::stream_video::{self, Encoders, VideoItem, VideoProfile};
 
@@ -39,6 +38,7 @@ pub(super) struct Service {
   captures: CaptureStore,
   encoders: Encoders,
   recordings: Recordings,
+  detectors: Arc<dyn DetectorLoader>,
   /// Stops the lease expiry task on shutdown.
   expiry: CancellationToken,
 }
@@ -55,6 +55,7 @@ impl Service {
     options: StreamOptions,
     captures: CaptureStore,
     recordings_root: std::path::PathBuf,
+    detectors: Arc<dyn DetectorLoader>,
   ) -> Self {
     let service = Self {
       encoders: Encoders::new(Arc::clone(&driver)),
@@ -62,6 +63,7 @@ impl Service {
       streams: Streams::new(driver, options),
       leases: ExplicitLeases::default(),
       captures,
+      detectors,
       expiry: CancellationToken::new(),
     };
     let leases = service.leases.clone();
@@ -216,6 +218,7 @@ async fn store_stream_capture(captures: &CaptureStore, capture: StreamCapture) -
 
 type FrameEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeFramesResponse, Status>> + Send>>;
 type VideoEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeVideoResponse, Status>> + Send>>;
+type RecognitionEvents = Pin<Box<dyn Stream<Item = Result<proto::SubscribeRecognitionResponse, Status>> + Send>>;
 
 /// What a subscription loop does with each new frame.
 enum Next {
@@ -277,6 +280,7 @@ impl SlotReader {
 impl CaptureStreamService for Service {
   type SubscribeFramesStream = FrameEvents;
   type SubscribeVideoStream = VideoEvents;
+  type SubscribeRecognitionStream = RecognitionEvents;
 
   async fn open_capture_stream(
     &self,
@@ -521,6 +525,114 @@ impl CaptureStreamService for Service {
       recording: Some(recording),
     }))
   }
+
+  /// One recognition worker per subscription reads the stream's latest-value
+  /// slot. The stream's sink never waits on it: frames that arrive while the
+  /// detectors run replace each other in the slot and are counted as
+  /// skipped.
+  ///
+  /// TODO(stream-recognition-shared-worker): two subscriptions with the same
+  /// detectors on one stream each run them; sharing one worker and fanning
+  /// out its results waits for a consumer that subscribes twice.
+  async fn subscribe_recognition(
+    &self,
+    request: Request<proto::SubscribeRecognitionRequest>,
+  ) -> Result<Response<Self::SubscribeRecognitionStream>, Status> {
+    use proto::subscribe_recognition_response::Event;
+
+    let request = request.into_inner();
+    let interval = decimation(request.max_fps)?;
+    let detectors = stream_recognition::load_detectors(&self.detectors, request.detectors).await?;
+    let lease = self.lease_for(request.stream, request.profile).await?;
+    let include_capture_ref = request.include_capture_ref;
+    let captures = self.captures.clone();
+    let (sender, receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+      let mut reader = SlotReader::new(&lease);
+      let status = proto::SubscribeRecognitionResponse {
+        event: Some(Event::Status(lease.stream().status())),
+      };
+      if sender.send(Ok(status)).await.is_err() {
+        return;
+      }
+      loop {
+        let next = tokio::select! {
+          _ = sender.closed() => break,
+          next = reader.next(&lease) => next,
+        };
+        let (frame, skipped) = match next {
+          Next::End => break,
+          Next::Status(status) => {
+            let lost = status.state == proto::StreamState::Lost as i32;
+            let event = proto::SubscribeRecognitionResponse {
+              event: Some(Event::Status(status)),
+            };
+            if sender.send(Ok(event)).await.is_err() || lost {
+              break;
+            }
+            continue;
+          }
+          Next::Frame(frame, skipped) => (frame, skipped),
+        };
+        let started = tokio::time::Instant::now();
+        let event = recognize_frame(lease.stream().id(), &detectors, frame, skipped, include_capture_ref, &captures).await.map(|result| {
+          proto::SubscribeRecognitionResponse {
+            event: Some(Event::Result(result)),
+          }
+        });
+        let failed = event.is_err();
+        if sender.send(event).await.is_err() || failed {
+          break;
+        }
+        if let Some(interval) = interval {
+          tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
+        }
+      }
+      drop(lease);
+    });
+    Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+  }
+}
+
+/// Runs the subscription's detectors on one stream frame off the Runner
+/// runtime, and pins the frame into the capture store when asked.
+async fn recognize_frame(
+  stream_id: &str,
+  detectors: &Arc<Detectors>,
+  frame: Arc<auv_driver::StreamFrame>,
+  skipped: u64,
+  include_capture_ref: bool,
+  captures: &CaptureStore,
+) -> Result<proto::RecognitionResult, Status> {
+  let (worker_frame, worker_detectors) = (Arc::clone(&frame), Arc::clone(detectors));
+  // Inference blocks for milliseconds per frame; keep it off the Runner
+  // runtime.
+  let (results, timing) = tokio::task::spawn_blocking(move || stream_recognition::recognize(&worker_frame, &worker_detectors))
+    .await
+    .map_err(|error| Status::internal(format!("recognition task failed: {error}")))??;
+  let capture = if include_capture_ref {
+    let capture = StreamCapture {
+      stream_id: stream_id.to_string(),
+      frame: Arc::clone(&frame),
+    };
+    Some(store_stream_capture(captures, capture).await?)
+  } else {
+    None
+  };
+  Ok(proto::RecognitionResult {
+    stream: Some(proto::CaptureStreamRef {
+      stream_id: stream_id.to_string(),
+    }),
+    time: Some(frame_time_to_proto(frame.time)),
+    pixel_size: Some(auv_api_proto::auv::api::image::v1::PixelSize {
+      width: frame.pixel_size.width,
+      height: frame.pixel_size.height,
+    }),
+    detectors: results,
+    capture,
+    skipped_since_last: skipped,
+    timing: Some(timing),
+  })
 }
 
 #[cfg(test)]

@@ -9,14 +9,19 @@ use tonic::{Code, Request, Status};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamDriver, StreamOptions};
-use super::super::capture_stream_fake::{FakeDriver, SequencePixels, frame, unused_recordings_root};
+use super::super::capture_stream_fake::{FakeDriver, FakeLoader, FrameDetectorFake, SequencePixels, frame, unused_recordings_root};
+use super::super::stream_recognition::DetectorLoader;
 use super::*;
 
 const WINDOW_ID: &str = "4242";
 
 fn service_with(driver: &Arc<FakeDriver>, options: StreamOptions) -> (Service, CaptureStore) {
+  service_with_loader(driver, options, Arc::new(FakeLoader::default()))
+}
+
+fn service_with_loader(driver: &Arc<FakeDriver>, options: StreamOptions, detectors: Arc<dyn DetectorLoader>) -> (Service, CaptureStore) {
   let captures = CaptureStore::new(CaptureStoreOptions::default());
-  let service = Service::new(Arc::clone(driver) as Arc<dyn StreamDriver>, options, captures.clone(), unused_recordings_root());
+  let service = Service::new(Arc::clone(driver) as Arc<dyn StreamDriver>, options, captures.clone(), unused_recordings_root(), detectors);
   (service, captures)
 }
 
@@ -889,4 +894,192 @@ async fn capture_display_without_a_display_stream_skips_resolving_the_display() 
   assert_eq!(cause(&fallback), proto::StreamFallbackCause::NoStream);
   assert_eq!(fallback.detail, "no capture stream is open for this display");
   assert_eq!(driver.display_resolutions.load(Ordering::SeqCst), 0);
+}
+
+// ---- recognition ----
+
+fn detector(id: &str) -> proto::ObjectDetectorModel {
+  proto::ObjectDetectorModel {
+    detector_id: id.to_string(),
+    runner_path: "model.onnx".to_string(),
+    ..Default::default()
+  }
+}
+
+async fn subscribe_recognition(service: &Service, request: proto::SubscribeRecognitionRequest) -> Result<RecognitionEvents, Status> {
+  service.subscribe_recognition(Request::new(request)).await.map(|response| response.into_inner())
+}
+
+fn recognition_request(detectors: Vec<proto::ObjectDetectorModel>) -> proto::SubscribeRecognitionRequest {
+  proto::SubscribeRecognitionRequest {
+    stream: Some(window_target()),
+    detectors,
+    ..Default::default()
+  }
+}
+
+async fn next_result(events: &mut RecognitionEvents) -> proto::RecognitionResult {
+  loop {
+    let event =
+      tokio::time::timeout(Duration::from_secs(2), events.next()).await.expect("a recognition event").expect("stream open").unwrap();
+    if let Some(proto::subscribe_recognition_response::Event::Result(result)) = event.event {
+      return result;
+    }
+  }
+}
+
+#[tokio::test]
+async fn recognition_runs_every_detector_on_the_newest_frame_inside_the_runner() {
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with(&driver, quick_linger());
+  let mut events = subscribe_recognition(&service, recognition_request(vec![detector("entities"), detector("ui")])).await.unwrap();
+
+  let first = events.next().await.unwrap().unwrap();
+  assert!(matches!(first.event, Some(proto::subscribe_recognition_response::Event::Status(_))), "status first, got {first:?}");
+  driver.deliver(9, Duration::ZERO);
+  let result = next_result(&mut events).await;
+
+  let time = result.time.expect("the source frame time");
+  assert_eq!(time.source_sequence, 9);
+  assert_eq!(time.source_kind, proto::SourceTimeKind::Composite as i32);
+  assert!(result.stream.is_some());
+  assert_eq!(result.pixel_size.map(|size| (size.width, size.height)), Some((8, 4)));
+  assert_eq!(result.detectors.iter().map(|detector| detector.detector_id.as_str()).collect::<Vec<_>>(), ["entities", "ui"]);
+  for detector in &result.detectors {
+    // The detectors read the frame's own pixels, by reference in the Runner.
+    assert_eq!(detector.detections[0].label, "red-9");
+    assert_eq!((detector.detections[0].x2, detector.detections[0].y2), (8.0, 4.0));
+    assert_eq!(detector.device, proto::InferenceDevice::Cpu as i32);
+    assert!(detector.device_fallback.is_none());
+  }
+  assert!(result.capture.is_none(), "capture references are opt-in");
+  let timing = result.timing.expect("timing");
+  assert!(timing.started_ns <= timing.pixels_ready_ns && timing.pixels_ready_ns <= timing.finished_ns);
+}
+
+#[tokio::test]
+async fn recognition_results_can_carry_a_capture_reference_not_pixels() {
+  let driver = Arc::new(FakeDriver::default());
+  let (service, captures) = service_with(&driver, quick_linger());
+  let mut events = subscribe_recognition(
+    &service,
+    proto::SubscribeRecognitionRequest {
+      include_capture_ref: true,
+      ..recognition_request(vec![detector("entities")])
+    },
+  )
+  .await
+  .unwrap();
+  driver.deliver(4, Duration::ZERO);
+
+  let result = next_result(&mut events).await;
+
+  let capture = result.capture.expect("a capture reference");
+  assert_eq!(capture.source, proto::CaptureSource::Stream as i32);
+  assert_eq!(capture.frame_time, result.time, "the reference is the recognized frame");
+  let stored = captures.get(&capture.r#ref.unwrap().capture_id).expect("the frame is in the capture store");
+  assert_eq!(stored.image.get_pixel(0, 0)[0], 4);
+}
+
+// The recognition worker reads the latest-value slot: frames that arrive while
+// the detectors run replace each other there. The stream's sink never waits on
+// the detectors (the `deliver` calls below return while a detection is held
+// at the gate), and the next result is the newest frame with the skip count.
+#[tokio::test]
+async fn a_slow_detector_skips_to_the_newest_frame_without_blocking_the_stream() {
+  let (release, gate) = std::sync::mpsc::channel();
+  let fake = Arc::new(FrameDetectorFake::new(Some(gate)));
+  let loader = Arc::new(FakeLoader {
+    detector: Some(Arc::clone(&fake)),
+    ..FakeLoader::default()
+  });
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with_loader(&driver, quick_linger(), loader);
+  let mut events = subscribe_recognition(&service, recognition_request(vec![detector("slow")])).await.unwrap();
+  driver.deliver(1, Duration::ZERO);
+  fake.entered.subscribe().wait_for(|entered| *entered >= 1).await.unwrap();
+
+  for sequence in 2..=4 {
+    driver.deliver(sequence, Duration::ZERO);
+  }
+  release.send(()).unwrap();
+  let first = next_result(&mut events).await;
+  release.send(()).unwrap();
+  let second = next_result(&mut events).await;
+
+  assert_eq!(first.time.unwrap().source_sequence, 1);
+  assert_eq!(second.time.unwrap().source_sequence, 4);
+  assert_eq!(second.skipped_since_last, 2);
+  assert_eq!(second.detectors[0].detections[0].label, "red-4");
+}
+
+#[tokio::test]
+async fn recognition_results_name_the_device_each_detector_ran_on() {
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with(&driver, quick_linger());
+  let cuda = proto::ObjectDetectorModel {
+    device: proto::InferenceDevice::Cuda as i32,
+    ..detector("cuda")
+  };
+  let mut events = subscribe_recognition(&service, recognition_request(vec![detector("cpu"), cuda])).await.unwrap();
+  driver.deliver(1, Duration::ZERO);
+
+  let result = next_result(&mut events).await;
+
+  assert_eq!(result.detectors[0].device, proto::InferenceDevice::Cpu as i32);
+  assert!(result.detectors[0].device_fallback.is_none());
+  assert_eq!(result.detectors[1].device, proto::InferenceDevice::Cpu as i32);
+  let fallback = result.detectors[1].device_fallback.as_ref().expect("the CUDA request fell back");
+  assert_eq!(fallback.requested, proto::InferenceDevice::Cuda as i32);
+  assert_eq!(fallback.cause, proto::InferenceDeviceFallbackCause::NotBuilt as i32);
+}
+
+#[tokio::test]
+async fn recognition_rejects_missing_or_duplicate_detectors_before_opening_a_stream() {
+  let loader = Arc::new(FakeLoader::default());
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with_loader(&driver, quick_linger(), Arc::clone(&loader) as Arc<dyn DetectorLoader>);
+
+  for detectors in [
+    vec![],
+    vec![detector("")],
+    vec![detector("a"), detector("a")],
+  ] {
+    let error = subscribe_recognition(&service, recognition_request(detectors)).await.err().expect("invalid detectors");
+    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+  }
+
+  assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
+  assert_eq!(driver.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recognition_rejects_a_frame_rate_above_the_cap() {
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with(&driver, quick_linger());
+
+  let error = subscribe_recognition(
+    &service,
+    proto::SubscribeRecognitionRequest {
+      max_fps: 121,
+      ..recognition_request(vec![detector("a")])
+    },
+  )
+  .await
+  .err()
+  .expect("max_fps above the cap");
+
+  assert_eq!(error.code(), Code::InvalidArgument);
+}
+
+#[cfg(not(feature = "stream-recognition"))]
+#[tokio::test]
+async fn recognition_is_unimplemented_without_the_feature() {
+  let driver = Arc::new(FakeDriver::default());
+  let (service, _) = service_with_loader(&driver, quick_linger(), super::super::stream_recognition::default_loader());
+
+  let error = subscribe_recognition(&service, recognition_request(vec![detector("a")])).await.err().expect("no recognition");
+
+  assert_eq!(error.code(), Code::Unimplemented);
+  assert_eq!(driver.opened.load(Ordering::SeqCst), 0);
 }

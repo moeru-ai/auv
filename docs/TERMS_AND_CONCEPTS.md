@@ -1770,6 +1770,14 @@ read once. It is not a supported capability yet; backends land per platform
   interrupted segment to its last complete fragment.
   `TODO(stream-recording-recovered-artifacts)`: recovered segments stay on
   the Runner host.
+- **Stream recognition** (separate lane; the owner may drop it):
+  `SubscribeRecognition` runs object detectors inside the Runner that holds
+  the stream, on frames read from the latest-value slot, so pixels never
+  cross Runners. Each result carries the source frame time and, on request,
+  a `CaptureRef`; never pixels. Detectors load through
+  `auv-task-object-detection` (`DetectorCache`), which reports the device a
+  detector really runs on and why it fell back to the CPU. Only the CPU
+  provider builds today (`TODO(stream-recognition-gpu-providers)`).
 - The Background Session **frame stream** (see above) is a session-private
   read of one window; a capture stream is shared across commands, Runs and
   consumers.

@@ -8,6 +8,7 @@ mod capture_stream_service;
 mod local_driver;
 mod recent_frames;
 mod recording;
+mod stream_recognition;
 mod stream_recording;
 mod stream_video;
 

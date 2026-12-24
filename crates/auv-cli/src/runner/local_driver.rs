@@ -2844,6 +2844,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     // them. A Runner started by hand (no daemon state root) uses the temp
     // directory.
     std::env::var_os(super::STATE_ROOT_ENV).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("auv-runner-state")),
+    super::stream_recognition::default_loader(),
   );
   let display = DisplayServiceServer::new(LocalDisplayService {
     session: session.clone(),

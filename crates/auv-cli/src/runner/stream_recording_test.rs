@@ -8,7 +8,7 @@ use tonic::{Code, Request};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamDriver, StreamOptions};
-use super::super::capture_stream_fake::{FAKE_SPS, FakeDriver};
+use super::super::capture_stream_fake::{FAKE_SPS, FakeDriver, FakeLoader};
 use super::super::capture_stream_service::Service;
 use super::*;
 
@@ -268,6 +268,7 @@ fn service_recording_into(driver: &Arc<FakeDriver>, root: &Path) -> Service {
     StreamOptions::default(),
     CaptureStore::new(CaptureStoreOptions::default()),
     root.to_path_buf(),
+    Arc::new(FakeLoader::default()),
   )
 }
 
