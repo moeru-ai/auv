@@ -3,7 +3,9 @@
 A latency probe that drives one desktop with a FlashCUA model worker through
 the AUV SDK. It is an eval harness, not an AUV feature: the package is private
 and never published. A run of this probe is a live measurement, not a support
-claim.
+claim. Numbers measured with an earlier version of this probe, and their
+limits, are in
+[`docs/ai/references/driver/2026-12-24-flashcua-paired-probe-evidence.md`](../../docs/ai/references/driver/2026-12-24-flashcua-paired-probe-evidence.md).
 
 Each step of an episode:
 
