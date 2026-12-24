@@ -9,14 +9,14 @@ use tonic::{Code, Request, Status};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamAnswer, StreamDriver, StreamOptions};
-use super::super::capture_stream_fake::{FakeDriver, frame};
+use super::super::capture_stream_fake::{FakeDriver, frame, unused_recordings_root};
 use super::*;
 
 const WINDOW_ID: &str = "4242";
 
 fn service_with(driver: &Arc<FakeDriver>, options: StreamOptions) -> (Service, CaptureStore) {
   let captures = CaptureStore::new(CaptureStoreOptions::default());
-  let service = Service::new(Arc::clone(driver) as Arc<dyn StreamDriver>, options, captures.clone());
+  let service = Service::new(Arc::clone(driver) as Arc<dyn StreamDriver>, options, captures.clone(), unused_recordings_root());
   (service, captures)
 }
 
