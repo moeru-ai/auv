@@ -130,22 +130,25 @@ impl Driver for LinuxDriver {
 }
 
 impl CaptureStreamCapability for LinuxDriverSession {
-  /// Window capture streams are not supported on Linux.
+  /// Streams `window`'s own content where the compositor can name its
+  /// toplevel without a picker: on Sway 1.12 or newer, the Sway view of the
+  /// window's process and title is captured over `ext-image-copy-capture-v1`
+  /// (`linux.ext-image-copy-capture.stream.shm` in each frame's `backend`).
+  /// GNOME, KDE and other compositors return `Unsupported` with the reason;
+  /// stream the window's display there.
   ///
-  /// TODO(linux-window-source-target-binding): an XDG portal window source is
-  /// chosen in the compositor's picker and its stream carries no window
-  /// identity, so nothing proves it shows this AT-SPI window (GNOME), and
-  /// xdg-desktop-portal-wlr offers a window source only with
-  /// ext-image-copy-capture. Stream the window's display instead. Revisit when
-  /// a source can be opened for a given window id (for example
-  /// `ext-image-capture-source-v1` foreign toplevels, or a mutter window id
-  /// that maps to the AT-SPI window) and an owner approves that binding.
+  /// NOTICE: window streams never use the portal, so `CaptureBackend`
+  /// (which selects the display capture mechanism) does not apply to them.
   fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
-    let _ = (window, config, sink);
-    Err(DriverError::unsupported_with_recovery(
-      "window capture stream on Linux",
-      "a portal window source cannot be bound to a window reference; stream its display",
-    ))
+    #[cfg(target_os = "linux")]
+    {
+      crate::capture::open_window_stream(window, config, sink)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+      let _ = (window, config, sink);
+      Err(DriverError::unsupported("window capture stream outside Linux"))
+    }
   }
 
   /// Streams the portal ScreenCast monitor that contains `display`, as

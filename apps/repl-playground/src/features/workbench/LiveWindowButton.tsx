@@ -10,8 +10,8 @@ import { usePlayground } from '../../store'
 /**
  * Activity bar entry for the live video: pick a display or a window to watch
  * its encoded stream on the canvas, or stop the one playing. Linux hosts
- * stream displays only (`TODO(linux-window-source-target-binding)`); their
- * window entries fail with the Runner's reason.
+ * stream windows on Sway only (`auv-driver-linux` `capture/window_stream.rs`);
+ * elsewhere their window entries fail with the Runner's reason.
  */
 export function LiveWindowButton() {
   const backend = usePlayground(state => state.backend)

@@ -8,8 +8,9 @@ exclude = [
   # NOTICE: Vendored, not first-party; mirrors ruff.toml extend-exclude.
   ".cursor",
   "crates/*/vendor",
-  # TODO: This fixture needs PyGObject stubs, which no Pixi environment
-  # provides yet. Include it when a Linux fixture environment is approved;
-  # Ruff still covers it.
+  # TODO: These fixtures need PyGObject stubs, which no Pixi environment
+  # provides yet. Include them when a Linux fixture environment is approved;
+  # Ruff still covers them.
+  "crates/auv-driver-linux/tests/fixtures/capture_stream_window.py",
   "crates/auv-driver-linux/tests/fixtures/held_mouse_receiver.py",
 ]

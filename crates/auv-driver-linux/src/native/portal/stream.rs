@@ -40,7 +40,7 @@ use spa::pod::Pod;
 
 use super::egl::{DmabufLayout, DmabufPlane, GpuCopier};
 use super::format::{DMABUF_FORMATS, FormatModifier, buffers_param, dmabuf_enum_format, format_modifier, meta_param, shm_enum_format};
-use super::frame_layout::{FrameLayout, PixelRect};
+use super::frame_layout::{FrameLayout, PixelRect, ShmPixels};
 use crate::error::backend;
 
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -545,22 +545,6 @@ impl CaptureStream for Subscription {
 impl Drop for Subscription {
   fn drop(&mut self) {
     let _ = CaptureStream::stop(self);
-  }
-}
-
-/// CPU pixels of an SHM frame: packed rows of the content rectangle.
-struct ShmPixels {
-  bytes: Vec<u8>,
-  layout: FrameLayout,
-}
-
-impl FramePixels for ShmPixels {
-  fn to_rgba(&self) -> DriverResult<image::RgbaImage> {
-    self.layout.convert(&self.bytes)
-  }
-
-  fn as_any(&self) -> &dyn std::any::Any {
-    self
   }
 }
 
@@ -1240,9 +1224,10 @@ impl Worker {
         }
         // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data.data`.
         let source = unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
-        match FrameLayout::new(self.format, chunk.offset, chunk.stride, source.len()).and_then(|layout| layout.copy_region(source, content))
+        match FrameLayout::new(self.format, chunk.offset, chunk.stride, source.len())
+          .and_then(|layout| ShmPixels::copy(&layout, source, content))
         {
-          Ok((bytes, layout)) => (Arc::new(ShmPixels { bytes, layout }), SHM_BACKEND),
+          Ok(pixels) => (Arc::new(pixels), SHM_BACKEND),
           Err(error) => return BufferContent::Failed(error.to_string()),
         }
       }

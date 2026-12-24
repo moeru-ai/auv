@@ -9,6 +9,12 @@ pub(crate) mod nvenc;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod nvenc_sys;
 #[cfg(target_os = "linux")]
+mod shm_buffer;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod sway_ipc;
+#[cfg(target_os = "linux")]
+pub(crate) mod toplevel_capture;
+#[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_virtual;

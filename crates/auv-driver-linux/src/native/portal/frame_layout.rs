@@ -1,6 +1,8 @@
 //! Geometry and RGBA conversion of one raw video frame inside a mapped
-//! PipeWire SHM buffer.
+//! shared-memory buffer: a PipeWire SHM buffer, or a `wl_shm` buffer an
+//! ext-image-copy-capture session filled (`native::toplevel_capture`).
 
+use auv_driver_common::FramePixels;
 use auv_driver_common::error::DriverResult;
 use pipewire::spa;
 use spa::param::video::VideoFormat;
@@ -9,16 +11,16 @@ use crate::error::backend;
 
 /// A pixel region inside one frame buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PixelRect {
-  pub(super) x: u32,
-  pub(super) y: u32,
-  pub(super) width: u32,
-  pub(super) height: u32,
+pub(in crate::native) struct PixelRect {
+  pub(in crate::native) x: u32,
+  pub(in crate::native) y: u32,
+  pub(in crate::native) width: u32,
+  pub(in crate::native) height: u32,
 }
 
 /// Validated geometry of one frame inside a mapped buffer.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FrameLayout {
+pub(in crate::native) struct FrameLayout {
   offset: usize,
   stride: usize,
   width: usize,
@@ -30,25 +32,37 @@ pub(super) struct FrameLayout {
 impl FrameLayout {
   pub(super) fn new(format: spa::param::video::VideoInfoRaw, offset: u32, stride: i32, available: usize) -> DriverResult<Self> {
     let size = format.size();
-    if size.width == 0 || size.height == 0 {
-      return Err(backend("PipeWire stream reported empty video size"));
+    Self::from_parts(format.format(), size.width, size.height, offset, stride, available)
+  }
+
+  /// A frame of `width`x`height` pixels in `video_format`, starting `offset`
+  /// bytes into a buffer of `available` bytes with rows `stride` bytes apart.
+  pub(in crate::native) fn from_parts(
+    video_format: VideoFormat,
+    width: u32,
+    height: u32,
+    offset: u32,
+    stride: i32,
+    available: usize,
+  ) -> DriverResult<Self> {
+    if width == 0 || height == 0 {
+      return Err(backend("the frame has an empty video size"));
     }
-    let video_format = format.format();
     let bytes_per_pixel = pipewire_bytes_per_pixel(video_format)?;
     if stride <= 0 {
-      return Err(backend(format!("unsupported PipeWire frame stride {stride}")));
+      return Err(backend(format!("unsupported frame stride {stride}")));
     }
     let layout = Self {
-      offset: usize::try_from(offset).map_err(|error| backend(format!("invalid PipeWire frame offset: {error}")))?,
-      stride: usize::try_from(stride).map_err(|error| backend(format!("invalid PipeWire frame stride: {error}")))?,
-      width: usize::try_from(size.width).map_err(|error| backend(format!("invalid PipeWire frame width: {error}")))?,
-      height: usize::try_from(size.height).map_err(|error| backend(format!("invalid PipeWire frame height: {error}")))?,
+      offset: usize::try_from(offset).map_err(|error| backend(format!("invalid frame offset: {error}")))?,
+      stride: usize::try_from(stride).map_err(|error| backend(format!("invalid frame stride: {error}")))?,
+      width: usize::try_from(width).map_err(|error| backend(format!("invalid frame width: {error}")))?,
+      height: usize::try_from(height).map_err(|error| backend(format!("invalid frame height: {error}")))?,
       bytes_per_pixel,
       format: video_format,
     };
     let required = layout.checked_end()?;
     if required > available {
-      return Err(backend(format!("PipeWire frame buffer is too small: need {required} bytes, have {available}")));
+      return Err(backend(format!("frame buffer is too small: need {required} bytes, have {available}")));
     }
     Ok(layout)
   }
@@ -72,7 +86,7 @@ impl FrameLayout {
 
   /// Copies the rows of `region` into packed bytes and returns them with
   /// their layout (no padding, offset 0).
-  pub(super) fn copy_region(&self, source: &[u8], region: PixelRect) -> DriverResult<(Vec<u8>, FrameLayout)> {
+  pub(in crate::native) fn copy_region(&self, source: &[u8], region: PixelRect) -> DriverResult<(Vec<u8>, FrameLayout)> {
     let (x, y, width, height) = (region.x as usize, region.y as usize, region.width as usize, region.height as usize);
     if width == 0 || height == 0 || x + width > self.width || y + height > self.height {
       return Err(backend(format!("crop {region:?} is outside the {}x{} frame", self.width, self.height)));
@@ -98,7 +112,7 @@ impl FrameLayout {
     ))
   }
 
-  pub(super) fn convert(&self, source: &[u8]) -> DriverResult<image::RgbaImage> {
+  pub(in crate::native) fn convert(&self, source: &[u8]) -> DriverResult<image::RgbaImage> {
     let image_len = self
       .width
       .checked_mul(self.height)
@@ -139,6 +153,31 @@ impl FrameLayout {
       rgba,
     )
     .ok_or_else(|| backend("failed to build RGBA image from PipeWire frame"))
+  }
+}
+
+/// CPU pixels of an SHM frame: packed rows of the content rectangle, copied
+/// out of the shared buffer so it can go back to the producer at once.
+pub(in crate::native) struct ShmPixels {
+  bytes: Vec<u8>,
+  layout: FrameLayout,
+}
+
+impl ShmPixels {
+  /// Copies `region` of the frame `layout` describes out of `source`.
+  pub(in crate::native) fn copy(layout: &FrameLayout, source: &[u8], region: PixelRect) -> DriverResult<Self> {
+    let (bytes, layout) = layout.copy_region(source, region)?;
+    Ok(Self { bytes, layout })
+  }
+}
+
+impl FramePixels for ShmPixels {
+  fn to_rgba(&self) -> DriverResult<image::RgbaImage> {
+    self.layout.convert(&self.bytes)
+  }
+
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
   }
 }
 

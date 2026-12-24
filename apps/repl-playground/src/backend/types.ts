@@ -112,9 +112,9 @@ export interface TextSearchResult {
 export type VideoEvent = Awaited<ReturnType<RunnerClient['captureStreams']['subscribeVideo']>> extends AsyncIterable<infer E> ? E : never
 
 /**
- * What a live video shows. Linux hosts stream displays only: a portal window
- * source cannot be bound to a window reference
- * (`TODO(linux-window-source-target-binding)` in `auv-driver-linux`).
+ * What a live video shows. Linux hosts stream windows on Sway only: other
+ * desktops cannot bind a window reference to a capture source without a
+ * picker (`capture/window_stream.rs` in `auv-driver-linux`).
  */
 export interface VideoSource {
   id: string
