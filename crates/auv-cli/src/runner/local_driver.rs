@@ -2635,6 +2635,23 @@ pub(super) fn stored_capture_to_proto(captures: &CaptureStore, capture: auv_driv
   frame
 }
 
+/// Stores a capture stream frame (see `CaptureStore::insert_stream_frame`)
+/// and returns its metadata, reference and preview. The stream fields
+/// (`source`, `frame_time`, `stream`) are the caller's.
+pub(super) fn stored_stream_frame_to_proto(
+  captures: &CaptureStore,
+  stream_id: &str,
+  frame: &auv_driver::StreamFrame,
+) -> auv_driver::DriverResult<proto::CapturedFrame> {
+  let stored = captures.insert_stream_frame(stream_id, frame)?;
+  let mut captured = capture_metadata_to_proto(&stored.capture);
+  captured.thumbhash = stored.stored.thumbhash;
+  captured.r#ref = Some(proto::CaptureRef {
+    capture_id: stored.stored.id,
+  });
+  Ok(captured)
+}
+
 fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFrame {
   proto::CapturedFrame {
     origin: capture.origin.clone().map(position_to_proto),

@@ -1733,9 +1733,12 @@ read once. It is not a supported capability yet; backends land per platform
   and returned as a `CapturedFrame` with `source = STREAM`, its frame time
   and stream identity. Otherwise the capture is one-shot and
   `stream_fallback` names the cause (no stream, target unresolved, no frame
-  yet, stale frame, suspended, lost, read failed).
-  `TODO(capture-stream-pinned-frames)`: the copy happens at capture time;
-  this is not a zero-copy claim.
+  yet, stale frame, suspended, lost, read failed). The store knows a stream
+  frame by its stream and source sequence: reading the same frame again
+  returns the same `CaptureRef` without copying or hashing it. Stream frames
+  do not share storage with identical one-shot captures.
+  `TODO(capture-stream-pinned-frames)`: the copy happens at the first read
+  of each frame; this is not a zero-copy claim.
 - An **encoded stream** (*provisional*) is the output of a native platform
   encoder opened through `VideoEncoderCapability`: H.264 access units
   (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An

@@ -207,7 +207,7 @@ impl CaptureStream for FakeStream {
 }
 
 /// 8x4 pixels whose red channel is the frame's sequence.
-struct SequencePixels(u8);
+pub(super) struct SequencePixels(pub(super) u8);
 
 impl FramePixels for SequencePixels {
   fn to_rgba(&self) -> auv_driver::DriverResult<image::RgbaImage> {
