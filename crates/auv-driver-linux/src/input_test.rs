@@ -203,3 +203,33 @@ fn non_ascii_text_is_typed_through_the_clipboard() {
   let result = typed_through_paste(keyboard_result());
   assert!(!result.attempts[0].succeeded);
 }
+
+#[test]
+fn click_result_records_the_waits_the_click_schedule_used() {
+  let uinput = InputTiming::for_backend(InputBackend::Uinput);
+
+  let with_modifiers = click_result(uinput, true);
+  assert_eq!(
+    with_modifiers.applied_timing,
+    Some(AppliedInputTiming {
+      pointer_settle_ms: 20,
+      button_hold_ms: 34,
+      modifier_settle_ms: 40,
+    })
+  );
+  assert_eq!(with_modifiers.selected_path, pointer_result().selected_path);
+  assert_eq!(with_modifiers.mouse_disturbance, DisturbanceLevel::Temporary);
+
+  // Without modifiers the schedule has no modifier transition to settle after.
+  let plain = click_result(uinput, false).applied_timing.expect("click timing");
+  assert_eq!(plain.modifier_settle_ms, 0);
+
+  let zero = click_result(InputTiming::ZERO, true).applied_timing.expect("click timing");
+  assert_eq!(zero, AppliedInputTiming::default());
+}
+
+#[test]
+fn actions_without_configurable_waits_report_no_timing() {
+  assert_eq!(pointer_result().applied_timing, None);
+  assert_eq!(keyboard_result().applied_timing, None);
+}

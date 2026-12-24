@@ -188,6 +188,37 @@ async fn input_action_publishes_through_typed_driver_contract() {
   assert_eq!(recorded, expected);
 }
 
+// The run record must show which configurable waits an action used, so the
+// recorded artifact carries the driver's `applied_timing` in milliseconds.
+#[tokio::test]
+async fn input_action_artifact_records_applied_timing() {
+  let store = Arc::new(MemoryTracingStore::new());
+  let dispatch = configure().tracing_store(store.clone()).build().expect("memory dispatch");
+  let root = dispatcher::with_default(&dispatch, || Context::root(RunId::new()));
+  let mut expected = InputActionResult::single_success(InputDeliveryPath::ForegroundSystemEvents);
+  expected.applied_timing = Some(auv_driver::AppliedInputTiming {
+    pointer_settle_ms: 0,
+    button_hold_ms: 34,
+    modifier_settle_ms: 0,
+  });
+  let future = root.in_scope(|| async { emit_input_action_result(&expected) });
+  root.instrument(future).await;
+  dispatch.flush().await.expect("flush input action telemetry");
+
+  let records = store.records();
+  let metadata = records
+    .iter()
+    .find_map(|record| match record {
+      TraceRecord::Artifact { metadata, .. } if metadata.purpose().as_str() == INPUT_ACTION_RESULT_PURPOSE => Some(metadata),
+      _ => None,
+    })
+    .expect("input action artifact");
+  let bytes = store.artifact(metadata.uri()).expect("input action artifact body");
+  let recorded: serde_json::Value = serde_json::from_slice(&bytes).expect("input action JSON");
+  assert_eq!(recorded["applied_timing"], serde_json::json!({"pointer_settle_ms": 0, "button_hold_ms": 34, "modifier_settle_ms": 0}));
+  assert_eq!(serde_json::from_value::<InputActionResult>(recorded).expect("typed input action payload"), expected);
+}
+
 #[tokio::test]
 async fn invalid_input_artifact_does_not_change_the_typed_call_or_reexecute_driver_input() {
   let invalid = InputActionResult {
@@ -199,6 +230,7 @@ async fn invalid_input_artifact_does_not_change_the_typed_call_or_reexecute_driv
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::None,
     clipboard_disturbance: auv_driver::DisturbanceLevel::None,
+    applied_timing: None,
   };
   let store = Arc::new(MemoryTracingStore::new());
   let dispatch = configure().tracing_store(store.clone()).build().expect("memory dispatch");
@@ -224,6 +256,7 @@ async fn input_action_emission_short_circuits_without_run_context() {
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::None,
     clipboard_disturbance: auv_driver::DisturbanceLevel::None,
+    applied_timing: None,
   };
 
   emit_input_action_result(&invalid);
@@ -240,6 +273,7 @@ fn input_action_artifact_enforces_domain_and_four_mibibyte_bounds() {
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::None,
     clipboard_disturbance: auv_driver::DisturbanceLevel::None,
+    applied_timing: None,
   };
   let domain_error = input_action_result_artifact(&invalid).err().expect("mismatched successful attempt must fail");
   assert!(domain_error.contains("successful input attempt must match selected_path"));
@@ -254,6 +288,7 @@ fn input_action_artifact_enforces_domain_and_four_mibibyte_bounds() {
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::None,
     clipboard_disturbance: auv_driver::DisturbanceLevel::None,
+    applied_timing: None,
   };
   let size_error = input_action_result_artifact(&oversized).err().expect("oversized input action must fail");
   assert!(size_error.contains("4194304-byte limit"));
@@ -342,6 +377,7 @@ fn input_action_output_reports_explicit_domain_values() {
     mouse_disturbance: auv_driver::DisturbanceLevel::None,
     focus_disturbance: auv_driver::DisturbanceLevel::Foreground,
     clipboard_disturbance: auv_driver::DisturbanceLevel::Temporary,
+    applied_timing: None,
   };
 
   let output = input_action_output(&result).expect("input result should serialize");

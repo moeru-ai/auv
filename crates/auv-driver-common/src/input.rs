@@ -630,6 +630,36 @@ pub struct InputActionResult {
   pub mouse_disturbance: DisturbanceLevel,
   pub focus_disturbance: DisturbanceLevel,
   pub clipboard_disturbance: DisturbanceLevel,
+  /// The configurable waits the driver inserted while delivering this action.
+  ///
+  /// NOTICE(input-timing-evidence): only drivers with configurable input
+  /// timing report this. Today that is Linux clicks (`LinuxInputTiming`).
+  /// macOS and Windows waits are fixed delivery constants, and actions without
+  /// configurable waits (moves, scrolls, keys, AX actions) insert none, so they
+  /// report `None`. Records written before this field existed read as `None`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub applied_timing: Option<AppliedInputTiming>,
+}
+
+/// Configurable waits one input action used, in whole milliseconds.
+///
+/// A wait is the per-event value the driver's schedule applied; `0` means the
+/// schedule skipped it (configured as zero, or no event it follows, such as
+/// `modifier_settle_ms` on a click without modifiers). The request (click
+/// count, modifiers) tells how often each wait ran.
+///
+/// TODO(input-timing-evidence-device-ready): the Linux uinput `device_ready`
+/// wait runs once when the input session opens, not per action, so it is not
+/// recorded here; `auv doctor` reports it. Add it when a consumer needs to
+/// attribute session-open latency to the action that opened the session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedInputTiming {
+  /// After the pointer moved, before the first modifier or button press.
+  pub pointer_settle_ms: u64,
+  /// Between each successful button press and its release.
+  pub button_hold_ms: u64,
+  /// After each modifier press and release.
+  pub modifier_settle_ms: u64,
 }
 
 impl InputActionResult {
@@ -641,6 +671,7 @@ impl InputActionResult {
       mouse_disturbance: DisturbanceLevel::None,
       focus_disturbance: DisturbanceLevel::None,
       clipboard_disturbance: DisturbanceLevel::None,
+      applied_timing: None,
     }
   }
 

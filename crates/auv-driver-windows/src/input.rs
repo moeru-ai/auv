@@ -489,6 +489,7 @@ pub fn paste_text(options: PasteTextOptions) -> DriverResult<InputActionResult> 
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Unknown,
     clipboard_disturbance: DisturbanceLevel::Temporary,
+    applied_timing: None,
   })
 }
 
@@ -526,6 +527,10 @@ fn foreground_result(
     mouse_disturbance,
     focus_disturbance,
     clipboard_disturbance,
+    // NOTICE(input-timing-evidence): Windows `SendInput` delivery has no
+    // configurable timing, so there is no effective timing to record. Report
+    // one when Windows timing becomes configurable.
+    applied_timing: None,
   }
 }
 

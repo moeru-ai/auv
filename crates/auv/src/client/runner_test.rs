@@ -160,6 +160,7 @@ fn fixture_action(path: proto::InputDeliveryPath) -> proto::InputActionResult {
     mouse_disturbance: proto::DisturbanceLevel::None as i32,
     focus_disturbance: proto::DisturbanceLevel::None as i32,
     clipboard_disturbance: proto::DisturbanceLevel::None as i32,
+    applied_timing: None,
   }
 }
 
@@ -532,6 +533,7 @@ fn input_action_projection_preserves_typed_delivery_evidence() {
     mouse_disturbance: proto::DisturbanceLevel::None as i32,
     focus_disturbance: proto::DisturbanceLevel::Foreground as i32,
     clipboard_disturbance: proto::DisturbanceLevel::None as i32,
+    applied_timing: None,
   })
   .expect("valid protobuf delivery evidence");
 
@@ -666,6 +668,7 @@ fn accessibility_mapper_preserves_ax_identity_and_delivery_evidence() {
         mouse_disturbance: proto::DisturbanceLevel::None as i32,
         focus_disturbance: proto::DisturbanceLevel::Temporary as i32,
         clipboard_disturbance: proto::DisturbanceLevel::None as i32,
+        applied_timing: None,
       }),
     }),
   })

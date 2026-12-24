@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{
-  Click, ClickOptions, DisturbanceLevel, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy, InputPreparationLease, Scroll,
-  ScrollDeliveryCandidate, ScrollDeliveryStrategy, ScrollOptions, WindowClickStrategy,
+  AppliedInputTiming, Click, ClickOptions, DisturbanceLevel, InputActionResult, InputAttempt, InputDeliveryPath, InputPolicy,
+  InputPreparationLease, Scroll, ScrollDeliveryCandidate, ScrollDeliveryStrategy, ScrollOptions, WindowClickStrategy,
 };
 
 #[test]
@@ -48,6 +48,7 @@ fn fallback_reason_is_derived_from_attempts_and_not_duplicated_on_the_wire() {
     mouse_disturbance: DisturbanceLevel::Temporary,
     focus_disturbance: DisturbanceLevel::Foreground,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   };
 
   assert_eq!(result.fallback_reason(), Some("background delivery failed"));
@@ -63,6 +64,7 @@ fn input_action_result_rejects_success_on_a_path_other_than_the_selected_path() 
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::None,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   };
 
   assert_eq!(result.validate(), Err("successful input attempt must match selected_path".to_string()));
@@ -261,4 +263,27 @@ fn omitted_click_button_defaults_to_left_and_unknown_button_is_rejected() {
   assert_eq!(serde_json::from_value::<ClickOptions>(request.clone()).unwrap().button, crate::MouseButton::Left);
   request["button"] = serde_json::json!("back");
   assert!(serde_json::from_value::<ClickOptions>(request).is_err());
+}
+
+#[test]
+fn input_action_result_records_applied_timing_in_milliseconds() {
+  let mut result = InputActionResult::single_success(InputDeliveryPath::ForegroundSystemEvents);
+  assert!(serde_json::to_value(&result).unwrap().get("applied_timing").is_none());
+
+  result.applied_timing = Some(AppliedInputTiming {
+    pointer_settle_ms: 20,
+    button_hold_ms: 34,
+    modifier_settle_ms: 0,
+  });
+  let encoded = serde_json::to_value(&result).unwrap();
+  assert_eq!(encoded["applied_timing"], serde_json::json!({"pointer_settle_ms": 20, "button_hold_ms": 34, "modifier_settle_ms": 0}));
+  assert_eq!(serde_json::from_value::<InputActionResult>(encoded).unwrap(), result);
+}
+
+#[test]
+fn input_action_record_without_applied_timing_reads_as_none() {
+  let mut record = serde_json::to_value(InputActionResult::single_success(InputDeliveryPath::AxPress)).unwrap();
+  record.as_object_mut().unwrap().remove("applied_timing");
+  let decoded: InputActionResult = serde_json::from_value(record).unwrap();
+  assert_eq!(decoded.applied_timing, None);
 }

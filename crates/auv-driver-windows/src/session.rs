@@ -346,6 +346,7 @@ impl WindowApi<'_> {
                 mouse_disturbance: DisturbanceLevel::None,
                 focus_disturbance: DisturbanceLevel::None,
                 clipboard_disturbance: DisturbanceLevel::None,
+                applied_timing: None,
               });
             }
             Err(error) => attempts.push(InputAttempt::failure(InputDeliveryPath::WindowTargetedWheel, error.to_string())),

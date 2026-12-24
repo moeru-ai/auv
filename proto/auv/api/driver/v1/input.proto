@@ -335,6 +335,22 @@ message InputActionResult {
   // A post-action readback confirmed this action's requested effect. Dispatch
   // success alone must leave this false. This does not verify a whole workflow.
   bool verified = 6;
+  // The configurable waits the driver inserted while delivering this action.
+  // Absent when the driver has no configurable timing (macOS, Windows) or the
+  // action inserts no configurable wait (moves, scrolls, keys, AX actions).
+  AppliedInputTiming applied_timing = 7;
+}
+
+// Wire projection of auv_driver::AppliedInputTiming: the per-event waits one
+// action's delivery schedule used, in whole milliseconds. A zero wait was
+// skipped (configured as zero, or no event it follows).
+message AppliedInputTiming {
+  // After the pointer moved, before the first modifier or button press.
+  google.protobuf.Duration pointer_settle = 1;
+  // Between each successful button press and its release.
+  google.protobuf.Duration button_hold = 2;
+  // After each modifier press and release.
+  google.protobuf.Duration modifier_settle = 3;
 }
 
 // One failed native input action, packed in google.rpc.Status.details as Any.

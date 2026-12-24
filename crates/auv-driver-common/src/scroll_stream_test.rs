@@ -26,6 +26,7 @@ impl WindowInput for RecordingInput {
       mouse_disturbance: DisturbanceLevel::None,
       focus_disturbance: DisturbanceLevel::None,
       clipboard_disturbance: DisturbanceLevel::None,
+      applied_timing: None,
     })
   }
 

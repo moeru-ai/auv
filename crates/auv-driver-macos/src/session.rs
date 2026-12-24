@@ -590,6 +590,7 @@ impl WindowApi<'_> {
         mouse_disturbance: DisturbanceLevel::Temporary,
         focus_disturbance: DisturbanceLevel::Foreground,
         clipboard_disturbance: DisturbanceLevel::None,
+        applied_timing: None,
       });
     }
 
@@ -661,6 +662,7 @@ impl WindowApi<'_> {
               mouse_disturbance: DisturbanceLevel::None,
               focus_disturbance: DisturbanceLevel::None,
               clipboard_disturbance: DisturbanceLevel::None,
+              applied_timing: None,
             });
           }
           Err(error) => {
@@ -689,6 +691,7 @@ impl WindowApi<'_> {
             mouse_disturbance: result.mouse_disturbance,
             focus_disturbance: result.focus_disturbance,
             clipboard_disturbance: result.clipboard_disturbance,
+            applied_timing: result.applied_timing,
           });
         }
       }
@@ -1100,6 +1103,7 @@ impl InputApi<'_> {
       mouse_disturbance: DisturbanceLevel::Temporary,
       focus_disturbance: DisturbanceLevel::Unknown,
       clipboard_disturbance: DisturbanceLevel::None,
+      applied_timing: None,
     })
   }
 
@@ -1868,6 +1872,11 @@ fn foreground_system_events_result(
     mouse_disturbance,
     focus_disturbance,
     clipboard_disturbance,
+    // NOTICE(input-timing-evidence): macOS input waits (such as the click
+    // hold) are fixed delivery constants, not a configurable timing, so there
+    // is no effective timing to record. Report one when macOS timing becomes
+    // configurable.
+    applied_timing: None,
   }
 }
 
@@ -2937,6 +2946,7 @@ fn paste_text_impl(options: PasteTextOptions, target: Option<(i64, i64)>) -> Dri
       mouse_disturbance: DisturbanceLevel::None,
       focus_disturbance: DisturbanceLevel::Unknown,
       clipboard_disturbance: DisturbanceLevel::Temporary,
+      applied_timing: None,
     }),
     (Err(action_error), Ok(())) => Err(action_error),
     (Ok(()), Err(restore_error)) => Err(backend(format!("pasted text but failed to restore clipboard: {restore_error}"))),
@@ -2979,6 +2989,8 @@ impl auv_driver_common::mouse_input::MouseBackend for PointerBackend {
     Ok(pointer_delivery_result())
   }
 }
+/// NOTICE(input-timing-evidence): `applied_timing` stays `None`; macOS pointer
+/// waits are fixed, see `foreground_system_events_result`.
 fn pointer_delivery_result() -> InputActionResult {
   let mut result = InputActionResult::single_success(InputDeliveryPath::ForegroundSystemEvents);
   result.mouse_disturbance = DisturbanceLevel::Temporary;
