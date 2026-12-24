@@ -1,9 +1,9 @@
 # Scheduled input: input with deadlines (design)
 
 Date: 2026-12-24. Classification: design only (owner-approved design task).
-Status: **pending owner review**. No code has landed. Every type, field, RPC
-and artifact name here is **provisional** until the owner accepts this design.
-This design approves none of the slices in it. Each slice still needs owner approval.
+Status: **accepted by the owner on 2026-12-24**, with the decisions below. No
+code has landed. The owner approved implementing the slices in §11 in order;
+each slice still lands as its own reviewed PR.
 
 Base: `origin/main` f6bf5ea8 (#509). File:line citations refer to that commit
 unless they name an open PR branch.
@@ -18,6 +18,28 @@ Related:
   #547 (`I1-linux-click-plan`), #548 (`I3-uinput-session-keymap`),
   #549 (`I2-linux-input-timing`), #551 (`I4-input-timing-evidence`),
   #553 (`I5-uinput-output-layout`).
+
+## Decisions (2026-12-24)
+
+Owner answers to §12:
+
+| Question | Decision |
+| --- | --- |
+| Q1 roundtrip policy | **Flush-only inside schedules**, with a blocking confirmation only at start and end (§7.1). Rationale accepted: like many remote-desktop implementations, AUV tracks the low-latency position it commands and draws its own cursor from it. Owner left the details to the implementer: one-shot calls keep their roundtrip until the own-cursor drawing exists for them (separate slice). |
+| Q3 lateness | **Configurable.** `edge_budget` and `on_exceeded` are per-schedule options. Defaults stay `4 ms` + `DeliverLate`. Replays may choose `Abort`. |
+| Q5 MCP / invoke | **Yes.** Slice 10 (finite `input.runSchedule` over invoke and MCP) is in scope. |
+| Q7 G4 off-output | **Option C:** `Clamp` by default in schedules, `Reject` stays for one-shot calls. |
+| Q7 G6 holds | **Option A:** schedule-scoped concurrent holds. |
+| Q10 realtime | Owner unsure. Implementer decision: **off by default.** A schedule can request `SCHED_FIFO` (via rtkit where present). Refusal is not an error: the schedule runs at normal priority, and the result records which priority applied. |
+| Q11 names | **Accepted:** `InputReport`, `InputEdge`, `InputSchedule`, `ScheduleTiming`, `RunInputSchedule`, `auv.driver.input_schedule_log`. |
+
+The owner was not asked Q2, Q4, Q6, Q8 or Q9. These implementer calls stay open to owner change:
+
+- Q2: bare `i64` `*_ns` on the host monotonic clock, as in `FrameTime`.
+- Q4: `host_now_ns` in `Accepted`. No separate clock RPC.
+- Q6: uinput's quick-release holdback is reported as a backend limit, with no validation rejects.
+- Q8: verify the unit in the macOS slice before setting `CGEventSetTimestamp`.
+- Q9: injected-event tagging is deferred.
 
 ## 1. Problem
 
@@ -607,7 +629,7 @@ multi-hold), flush-only one-shot calls (ref-linux §4 item 4), a capture
 `Freshness::After(t)` option, and a `TODO(logical-mouse-state)` read RPC fed by
 schedule positions.
 
-## 12. Open questions (owner)
+## 12. Open questions (owner) — answered, see "Decisions (2026-12-24)" at the top
 
 1. **Q1 Roundtrip policy.** Do you confirm that schedules are flush-only
    inside, with confirmation only at start and end? Do you confirm the rationale
