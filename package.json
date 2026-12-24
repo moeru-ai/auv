@@ -11,8 +11,8 @@
     "generate:proto": "cd proto && buf generate --template buf.gen.yaml",
     "lint:fix": "moeru-lint --fix . && pnpm --filter @auv-js/repl-playground lint:fix",
     "lint": "moeru-lint . && pnpm --filter @auv-js/repl-playground lint",
-    "test:run": "pnpm --filter @auv-js/api-client --filter \"./js/packages/*\" --filter @auv-js/repl-playground --if-present test:run",
-    "typecheck": "pnpm --filter @auv-js/api-client --filter \"./js/packages/*\" --filter @auv-js/repl-playground --filter @auv-js/docs-website --if-present typecheck",
+    "test:run": "pnpm --filter @auv-js/api-client --filter \"./js/packages/*\" --filter @auv-js/repl-playground --filter @auv-evals/flashcua --if-present test:run",
+    "typecheck": "pnpm --filter @auv-js/api-client --filter \"./js/packages/*\" --filter @auv-js/repl-playground --filter @auv-js/docs-website --filter @auv-evals/flashcua --if-present typecheck",
     "up": "taze -w -r -I && pnpm prune && pnpm dedupe",
     "nolyfill": "pnpm dlx nolyfill"
   },
