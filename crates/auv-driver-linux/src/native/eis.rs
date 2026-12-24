@@ -585,20 +585,7 @@ fn flush_command(converter: &EiEventConverter) -> DriverResult<()> {
 }
 
 fn frame(device: &Device, converter: &EiEventConverter) {
-  device.device().frame(converter.connection().serial(), now_micros());
-}
-
-fn now_micros() -> u64 {
-  let mut time = libc::timespec {
-    tv_sec: 0,
-    tv_nsec: 0,
-  };
-  // SAFETY: `time` points to valid writable memory and CLOCK_MONOTONIC is a
-  // process-wide clock with no additional initialization.
-  unsafe {
-    libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
-  }
-  (time.tv_sec as u64).saturating_mul(1_000_000) + (time.tv_nsec as u64) / 1_000
+  device.device().frame(converter.connection().serial(), super::monotonic_micros());
 }
 
 fn button_code(button: MouseButton) -> u32 {
@@ -738,15 +725,6 @@ mod tests {
     assert!(!region_contains(&region, Point::new(900.0, 799.0)));
     assert!(!region_contains(&region, Point::new(899.0, 800.0)));
     assert!(!region_contains(&region, Point::new(99.9, 200.0)));
-  }
-
-  #[test]
-  fn frame_timestamps_use_monotonic_microseconds() {
-    let before = now_micros();
-    std::thread::sleep(Duration::from_millis(2));
-    let after = now_micros();
-    assert!(after > before);
-    assert!(after - before >= 1_000);
   }
 
   fn handshake_converter() -> (ei::Context, EiEventConverter) {

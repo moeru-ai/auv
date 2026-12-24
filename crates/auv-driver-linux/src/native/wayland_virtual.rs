@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use auv_driver_common::error::DriverResult;
 use auv_driver_common::geometry::{Point, Rect};
@@ -102,7 +102,6 @@ pub(crate) struct InputSession {
   held_keys: HashSet<KeyCode>,
   held_buttons: Vec<(u32, usize)>,
   wheel_remainder: (f64, f64),
-  started_at: Instant,
 }
 
 // `wayland_client::Connection` and proxies are Send; `xkb::State` is only accessed
@@ -206,12 +205,7 @@ impl InputSession {
       held_keys: HashSet::new(),
       held_buttons: Vec::new(),
       wheel_remainder: (0.0, 0.0),
-      started_at: Instant::now(),
     })
-  }
-
-  fn time_ms(&self) -> u32 {
-    self.started_at.elapsed().as_millis() as u32
   }
 
   fn roundtrip(&mut self) -> DriverResult<()> {
@@ -222,7 +216,7 @@ impl InputSession {
   pub fn move_to(&mut self, point: Point) -> DriverResult<()> {
     let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
     let (index, x, y) = map_point_to_output(&rects, point)?;
-    let time = self.time_ms();
+    let time = event_time_ms();
     let pointer = &self.pointers[index].pointer;
     pointer.motion_absolute(time, x, y, EXTENT, EXTENT);
     pointer.frame();
@@ -245,7 +239,7 @@ impl InputSession {
     } else {
       return Ok(());
     };
-    let time = self.time_ms();
+    let time = event_time_ms();
     let pointer = &self.pointers[index].pointer;
     pointer.button(
       time,
@@ -298,7 +292,7 @@ impl InputSession {
     let (notches, remainder) = crate::native::wheel_notches(self.wheel_remainder, scroll)?;
     let rects: Vec<Rect> = self.pointers.iter().map(|target| target.rect).collect();
     let (index, x, y) = map_point_to_output(&rects, point)?;
-    let time = self.time_ms();
+    let time = event_time_ms();
     let pointer = &self.pointers[index].pointer;
     pointer.motion_absolute(time, x, y, EXTENT, EXTENT);
     if notches != (0, 0) {
@@ -322,7 +316,7 @@ impl InputSession {
     if !update_held_key(&mut self.held_keys, key, down) {
       return Ok(());
     }
-    let time = self.time_ms();
+    let time = event_time_ms();
     self.keyboard.key(time, u32::from(key.0), if down { 1 } else { 0 });
     // XKB evdev keycodes are offset by +8; modifiers must be synced explicitly or chords are ignored.
     let changed = self.xkb_state.update_key(
@@ -363,7 +357,7 @@ impl InputSession {
 
 impl Drop for InputSession {
   fn drop(&mut self) {
-    let time = self.time_ms();
+    let time = event_time_ms();
     while let Some((code, index)) = self.held_buttons.pop() {
       let pointer = &self.pointers[index].pointer;
       pointer.button(time, code, wl_pointer::ButtonState::Released);
@@ -455,9 +449,52 @@ fn map_point_to_output(rects: &[Rect], point: Point) -> DriverResult<(usize, u32
   Ok((index, (nx * f64::from(EXTENT)).round() as u32, (ny * f64::from(EXTENT)).round() as u32))
 }
 
+/// Timestamp for virtual pointer and keyboard requests, in `CLOCK_MONOTONIC`
+/// milliseconds truncated to `u32`.
+///
+/// NOTICE(wayland-virtual-input-clock): the protocol XML only says "timestamp
+/// with millisecond granularity", but wlroots forwards the value verbatim
+/// (`types/wlr_virtual_pointer_v1.c`, `types/wlr_virtual_keyboard_v1.c`:
+/// `.time_msec = time`) into the same seat event stream that its libinput
+/// backend feeds with `usec_to_msec(libinput_event_*_get_time_usec())`
+/// (`backend/libinput/pointer.c`, `keyboard.c`), and libinput selects
+/// `CLOCK_MONOTONIC` for evdev devices (`src/evdev.c`:
+/// `libevdev_set_clock_id(device->evdev, CLOCK_MONOTONIC)`). A
+/// session-relative base made clients on the same seat see time jump back by
+/// about 1.7e9 ms between AUV and physical devices. The `u32` truncation wraps
+/// every ~49.7 days, the same as wlroots' own `usec_to_msec`; clients compare
+/// these times with wrapping arithmetic.
+fn event_time_ms() -> u32 {
+  (super::monotonic_micros() / 1_000) as u32
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn event_time_ms_uses_clock_monotonic_milliseconds() {
+    // ROOT CAUSE:
+    //
+    // If an input session had been open for a while, its virtual pointer and
+    // keyboard events carried milliseconds since the session opened, while
+    // libinput devices on the same seat carried CLOCK_MONOTONIC milliseconds.
+    //
+    // Before the fix, osu!lazer saw button times near 147,660 ms next to
+    // menu-driver times near 1,685,385,662 ms on the same seat.
+    // The fix keeps every event time on CLOCK_MONOTONIC milliseconds.
+    let mut now = libc::timespec {
+      tv_sec: 0,
+      tv_nsec: 0,
+    };
+    // SAFETY: `now` points to valid writable memory.
+    unsafe {
+      libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+    }
+    let expected = ((now.tv_sec as u64) * 1_000 + (now.tv_nsec as u64) / 1_000_000) as u32;
+    let stamped = event_time_ms();
+    assert!(stamped.wrapping_sub(expected) < 50, "stamped {stamped} ms, CLOCK_MONOTONIC {expected} ms");
+  }
 
   #[test]
   fn maps_points_across_dual_outputs_with_boundary_clamping() {

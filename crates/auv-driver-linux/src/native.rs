@@ -91,6 +91,23 @@ fn wheel_steps(remainder: (f64, f64), scroll: Scroll, steps_per_pixel: f64) -> D
   Ok(((x.trunc() as i32, y.trunc() as i32), (x.fract(), y.fract())))
 }
 
+/// Reads `CLOCK_MONOTONIC` in microseconds, the clock domain Linux input
+/// stacks stamp events in (libinput selects it for evdev devices, and EIS
+/// frame timestamps use it).
+#[cfg(target_os = "linux")]
+pub(crate) fn monotonic_micros() -> u64 {
+  let mut time = libc::timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+  };
+  // SAFETY: `time` points to valid writable memory and CLOCK_MONOTONIC is a
+  // process-wide clock with no additional initialization.
+  unsafe {
+    libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
+  }
+  (time.tv_sec as u64).saturating_mul(1_000_000) + (time.tv_nsec as u64) / 1_000
+}
+
 #[cfg(test)]
 mod wheel_tests {
   use super::*;
@@ -119,6 +136,22 @@ mod wheel_tests {
     let (units, remainder) = wheel_hi_res_units((0.0, 0.0), Scroll::new(0.0, 0.6)).unwrap();
     assert_eq!(units, (0, 0));
     assert_eq!(wheel_hi_res_units(remainder, Scroll::new(0.0, 0.6)).unwrap().0, (0, 1));
+  }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod clock_tests {
+  use std::time::Duration;
+
+  use super::*;
+
+  #[test]
+  fn frame_timestamps_use_monotonic_microseconds() {
+    let before = monotonic_micros();
+    std::thread::sleep(Duration::from_millis(2));
+    let after = monotonic_micros();
+    assert!(after > before);
+    assert!(after - before >= 1_000);
   }
 }
 
