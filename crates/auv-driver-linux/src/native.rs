@@ -34,6 +34,10 @@ pub(crate) mod openh264;
 mod openh264_sys;
 #[cfg(target_os = "linux")]
 mod shm_buffer;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod sway_ipc;
+#[cfg(target_os = "linux")]
+pub(crate) mod toplevel_capture;
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]

@@ -173,22 +173,27 @@ impl auv_driver_common::FrameSink for IgnoredSink {
   fn resumed(&self) {}
 }
 
-// A portal window source cannot be bound to a WindowRef
-// (TODO(linux-window-source-target-binding)), so a window stream must fail
-// with a typed Unsupported before any portal request, never stream another
-// window or the whole monitor.
+// A portal window source cannot be bound to a WindowRef, so outside Sway a
+// window stream must fail with a typed Unsupported before any portal
+// request, never stream another window or the whole monitor. Inside Sway the
+// sample window's id is not an AT-SPI reference and cannot be bound either.
 #[test]
-fn window_streams_are_unsupported_on_linux() {
+fn window_streams_never_open_for_a_window_they_cannot_bind() {
   use auv_driver_common::CaptureStreamCapability as _;
 
   let error =
     match session().open_window_stream(&sample_window(), auv_driver_common::StreamConfig::default(), std::sync::Arc::new(IgnoredSink)) {
-      Ok(_) => panic!("a Linux window stream must not open"),
+      Ok(_) => panic!("a window stream must not open for an unbound window"),
       Err(error) => error,
     };
 
-  assert!(matches!(error, auv_driver_common::DriverError::Unsupported { .. }), "{error:?}");
-  assert!(error.to_string().contains("stream its display"), "{error}");
+  if std::env::var_os("SWAYSOCK").is_some() {
+    assert!(matches!(error, auv_driver_common::DriverError::InvalidInput { .. }), "{error:?}");
+  } else {
+    assert!(matches!(error, auv_driver_common::DriverError::Unsupported { .. }), "{error:?}");
+    #[cfg(target_os = "linux")]
+    assert!(error.to_string().contains("stream the window's display"), "{error}");
+  }
 }
 
 // An explicitly selected wlr-screencopy backend must not be bypassed by the
