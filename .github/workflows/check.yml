@@ -97,7 +97,16 @@ jobs:
             libxkbcommon-dev \
             libegl-dev \
             libleptonica-dev \
-            libtesseract-dev
+            libtesseract-dev \
+            cmake \
+            nasm
+      # The `turbojpeg` test step below builds libjpeg-turbo; x86_64 needs NASM.
+      - name: Install NASM for TurboJPEG (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       # NOTICE(windows-rust-1.99): Rust 1.100 made Cargo's build-dir layout v2
       # the default (rust-lang/cargo#17354), and Cargo has no switch back. The
       # `copy-dylibs` step of `ort-sys` 2.0.0-rc.13, which
@@ -133,6 +142,9 @@ jobs:
       # Every workspace member, not only the `auv-cli` default member. Tests
       # that drive real input or desktops are `#[ignore]`d and run explicitly.
       - run: cargo test --workspace --locked --no-fail-fast
+      # Release builds encode JPEG through libjpeg-turbo; the workspace run
+      # above covers the default Rust encoder.
+      - run: cargo test --locked --package auv-cli --features turbojpeg runner::local_driver
       - run: cargo run --quiet -- invoke --help
       - run: git diff --check
 
