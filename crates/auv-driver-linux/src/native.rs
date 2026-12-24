@@ -4,6 +4,10 @@ pub(crate) mod dl;
 pub(crate) mod eis;
 #[cfg(target_os = "linux")]
 pub(crate) mod keymap;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod nvenc;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod nvenc_sys;
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]

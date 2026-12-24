@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use auv_driver_common::display::Display;
 use auv_driver_common::window::Window;
 use auv_driver_common::{
-  CaptureStream, CaptureStreamCapability, Driver, DriverDescriptor, DriverError, DriverResult, DriverSession, FrameSink, StreamConfig,
+  CaptureStream, CaptureStreamCapability, Driver, DriverDescriptor, DriverError, DriverResult, DriverSession, EncodedSink, FrameSink,
+  StreamConfig, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
 };
 
 use crate::descriptor::{LinuxDriverDescriptor, linux_driver_descriptor};
@@ -166,9 +167,26 @@ impl CaptureStreamCapability for LinuxDriverSession {
   }
 }
 
-// TODO(capture-stream-platforms): native encoders land with each platform's
-// stream slice.
-impl auv_driver_common::VideoEncoderCapability for LinuxDriverSession {}
+impl VideoEncoderCapability for LinuxDriverSession {
+  /// Opens an NVENC H.264 encoder for this session's display stream frames.
+  /// Hosts without the NVIDIA driver libraries or an NVIDIA GPU get
+  /// `Unsupported`.
+  ///
+  /// NOTICE(nvenc-sys-subset): the NVENC struct layouts were checked against
+  /// the header on x86_64 only, so other architectures report `Unsupported`.
+  /// TODO(linux-openh264-fallback) covers hosts without NVENC.
+  fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+      Ok(Box::new(crate::native::nvenc::NvencEncoder::open(config, sink)?))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+      let _ = (config, sink);
+      Err(DriverError::unsupported("NVENC video encoding outside x86_64 Linux"))
+    }
+  }
+}
 
 impl DriverSession for LinuxDriverSession {
   fn descriptor(&self) -> DriverDescriptor {
