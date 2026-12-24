@@ -558,6 +558,7 @@ dependencies = [
  "auv-media-macos",
  "auv-scan",
  "auv-tracing",
+ "auv-video",
  "axum",
  "base64 0.22.1",
  "blake3",

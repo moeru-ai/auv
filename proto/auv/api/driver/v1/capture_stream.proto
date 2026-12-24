@@ -16,8 +16,8 @@ import "google/protobuf/duration.proto";
 // never travel through this service: a frame carries at most a CaptureRef,
 // fetched with CaptureService.GetCaptureImage.
 //
-// TODO(capture-stream-video): SubscribeVideo (H.264 for a live viewer) lands
-// with the stream encoder slice.
+// SubscribeVideo is the one exception to "no pixels": it carries encoded
+// H.264 access units for a live viewer, not raw frames.
 // TODO(capture-stream-recording): Start/Stop/GetStreamRecording (fragmented
 // MP4 trace artifacts) land with the stream recording slice. They are named
 // `StreamRecording`, not `Recording`, so they do not collide with run
@@ -56,6 +56,22 @@ service CaptureStreamService {
       name: "captureStream.subscribeFrames"
       title: "Subscribe to stream frames"
       description: "Streams the timestamps of each new frame of a capture stream, newest first when the caller falls behind, with capture references on request. Never sends pixels."
+    };
+  }
+  // Streams the stream's frames encoded as H.264 for a live viewer. One
+  // Runner-owned encoder serves every subscriber of the same stream and
+  // VideoProfile. The call holds a lease on the stream for its lifetime. The
+  // first message is the stream status; a VideoConfig precedes the first
+  // chunk and every format change. A subscriber that falls behind gets a
+  // VideoGap and resumes at the next key chunk. Fails with UNIMPLEMENTED where
+  // the Runner's platform has no native encoder.
+  rpc SubscribeVideo(SubscribeVideoRequest) returns (stream SubscribeVideoResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.subscribeVideo"
+      title: "Subscribe to stream video"
+      description: "Streams a window or display capture stream as natively encoded H.264 access units for a live viewer, each with its frame's timestamps. A viewer that falls behind skips to the next key frame."
     };
   }
 }
@@ -168,4 +184,107 @@ message StreamFrame {
   // Diagnostic: host monotonic ns when the Runner handed this message to the
   // transport.
   int64 sent_time_ns = 6;
+}
+
+// ---- encoded video ----
+
+// The codec of an encoded stream.
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  // TODO(capture-stream-video-codecs): HEVC (macOS above 4K) and AV1 are
+  // deferred until a consumer needs them.
+}
+
+// How the Runner encodes a stream. One encoder serves every subscriber of
+// the same stream and profile, so viewers asking for the defaults share it.
+message VideoProfile {
+  // Absence means H.264.
+  VideoCodec codec = 1;
+  // Largest coded size, 16..=4096 per side. The stream is scaled down to
+  // fit, keeping its aspect ratio, and never enlarged. Absence means
+  // 1920x1080.
+  auv.api.image.v1.PixelSize max_size = 2;
+  // 100..=100000. Absence means 8000 kbps.
+  optional uint32 target_bitrate_kbps = 3;
+  // Longest distance between key frames, 100 ms..=60 s. Absence means 2 s.
+  google.protobuf.Duration keyframe_interval = 4;
+}
+
+message SubscribeVideoRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  VideoProfile video = 3;
+}
+
+message SubscribeVideoResponse {
+  oneof event {
+    StreamStatus status = 1;
+    VideoConfig config = 2;
+    VideoChunk chunk = 3;
+    VideoGap gap = 4;
+  }
+}
+
+// Describes the chunks that follow; sent before the first chunk and again
+// when the coded format changes.
+message VideoConfig {
+  VideoCodec codec = 1;
+  // WebCodecs / RFC 6381 codec string, e.g. "avc1.64002a".
+  string codec_string = 2;
+  uint32 coded_width = 3;
+  uint32 coded_height = 4;
+  // Platform encoder identity, e.g.
+  // "videotoolbox.com.apple.videotoolbox.videoencoder.ave.avc".
+  string encoder = 5;
+  bool hardware = 6;
+  uint32 target_bitrate_kbps = 7;
+  // The host monotonic clock of FrameTime against the Unix clock, read back
+  // to back, so a viewer on the same host can place chunk times on its own
+  // clock.
+  ClockAnchor clock = 8;
+  // Why the platform did not give its preferred hardware low-latency
+  // encoder; empty when it did.
+  string encoder_fallback_reason = 9;
+}
+
+message ClockAnchor {
+  int64 host_monotonic_ns = 1;
+  int64 unix_time_ns = 2;
+}
+
+// One encoded access unit. Chunks are Annex B (start codes); key chunks
+// start with their SPS and PPS, so WebCodecs needs no `description`.
+message VideoChunk {
+  bool key = 1;
+  // Microseconds since the first chunk this subscription received.
+  int64 timestamp_us = 2;
+  bytes data = 3;
+  // The source frame's times.
+  FrameTime time = 4;
+  // Diagnostic: host monotonic ns when the encoder returned the chunk.
+  int64 encoded_time_ns = 5;
+  // Diagnostic: host monotonic ns when the Runner handed this message to the
+  // transport.
+  int64 sent_time_ns = 6;
+}
+
+// Why a subscriber did not receive every chunk.
+enum VideoGapCause {
+  VIDEO_GAP_CAUSE_UNSPECIFIED = 0;
+  // The subscriber read slower than the encoder produced; its queue filled.
+  VIDEO_GAP_CAUSE_SUBSCRIBER_BEHIND = 1;
+  // The platform encoder failed a frame, so the chunks after it until the
+  // next key chunk would not decode.
+  VIDEO_GAP_CAUSE_ENCODER_ERROR = 2;
+}
+
+// Chunks this subscriber missed. The next chunk is a key chunk.
+message VideoGap {
+  // Chunks (or failed frames) skipped since the last delivered chunk.
+  uint64 dropped_chunks = 1;
+  // The cause that started the gap.
+  VideoGapCause cause = 2;
+  string detail = 3;
 }
