@@ -293,6 +293,8 @@ struct Inner {
   newest: Option<StoredFrame>,
   /// Frame number the previous read returned.
   delivered: u64,
+  /// When the pool was last recreated, until a frame at the new size is stored.
+  recreated_at: Option<Instant>,
 }
 
 // SAFETY: the D3D11 device and the textures made from it are free-threaded. The immediate context
@@ -389,6 +391,7 @@ impl Shared {
                 .Recreate(&self.pool.d3d.winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, BUFFERS, content)
                 .map_err(|error| format!("Recreate failed: {error}"))?;
               inner.size = content;
+              inner.recreated_at = Some(Instant::now());
               self.recreates.fetch_add(1, Ordering::Relaxed);
               return Ok(());
             }
@@ -438,6 +441,7 @@ impl Shared {
       source_time_ns,
       arrival_time_ns,
     });
+    inner.recreated_at = None;
     self.frames.fetch_add(1, Ordering::Release);
     drop(inner);
     self.wake_owner();
@@ -494,6 +498,7 @@ impl FrameStream {
         size,
         newest: None,
         delivered: 0,
+        recreated_at: None,
       }),
       first_frame: Condvar::new(),
       follow,
@@ -556,6 +561,18 @@ impl FrameStream {
   /// Frame pools recreated in place after a size change; always 0 outside a resident stream.
   pub(crate) fn recreates(&self) -> u64 {
     self.shared.recreates.load(Ordering::Relaxed)
+  }
+
+  /// When the pool was recreated, if no frame at the new size has been stored since.
+  ///
+  /// NOTICE: the frame that triggers `Recreate` is dropped, and so are frames rendered before it
+  /// (`frame_fit` returns `Stale`). A window that painted its new size before the recreate and
+  /// then stays still makes the compositor send nothing more, so the stream would hold no frame
+  /// at the new size. Measured live on Windows 11 (`a_resident_stream_follows_a_resize_in_place`,
+  /// 4 of 4 runs). The owner reopens the session when this stays set: a new session always
+  /// delivers a first frame.
+  pub(crate) fn unanswered_recreate(&self) -> Option<Instant> {
+    lock(&self.shared.inner).recreated_at
   }
 
   /// Whether the stream can still deliver frames, and why not.

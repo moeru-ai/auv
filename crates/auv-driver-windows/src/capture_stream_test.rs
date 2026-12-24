@@ -442,6 +442,15 @@ mod live {
     assert_eq!(recorder.calls_from_other_threads.load(Ordering::Relaxed), 0, "the sink was called from two threads");
   }
 
+  // ROOT CAUSE:
+  //
+  // If a still window was resized, no frame at the new size ever arrived, because the frame that
+  // triggered `Recreate` was dropped, the window's repaint had been rendered into the old pool and
+  // was dropped as stale, and the compositor sends nothing for a window that does not change.
+  //
+  // Before the fix, the stream kept its old size forever (4 of 4 live runs on Windows 11).
+  // The fix keeps the recreate for windows that keep drawing and reopens the session when a
+  // recreated pool gets no frame within `RECREATE_GRACE`, so this still fixture may reopen once.
   #[test]
   #[ignore = "needs an interactive desktop: opens a window and a WGC capture session"]
   fn a_resident_stream_follows_a_resize_in_place() {
@@ -457,15 +466,18 @@ mod live {
     }
     let grown =
       pump_until(Duration::from_secs(3), || recorder.frames().last().is_some_and(|frame| frame.pixel_size.width > first.pixel_size.width));
+    // The counters are refreshed on the stream thread's tick, after the frame.
+    pump_until(Duration::from_secs(1), || stream.counters().recreates >= 1);
     let counters = stream.counters();
     stream.stop().unwrap();
 
     println!("first {:?}, counters {counters:?}", first.pixel_size);
     assert!(grown, "no frame at the new size arrived");
     assert!(!recorder.any(|event| matches!(event, Event::Interrupted(StreamInterruption::Lost { .. }))));
-    // The border did not change, so the pool was recreated in place and the session kept.
+    // The border did not change, so the pool was recreated in place first. A still window then
+    // gets at most one fallback reopen.
     assert!(counters.recreates >= 1, "{counters:?}");
-    assert_eq!(counters.reopens, 0, "{counters:?}");
+    assert!(counters.reopens <= 1, "{counters:?}");
     let last = recorder.frames().pop().unwrap();
     assert_eq!(center_rgb(&last), [255, 0, 0]);
     assert!(
