@@ -212,6 +212,11 @@ mod native {
   const TICK: Duration = Duration::from_millis(100);
   /// Reopen attempts in a row before a stream that keeps failing to reopen is lost.
   const REOPEN_ATTEMPTS: u32 = 5;
+  /// How long a recreated pool may wait for a frame at its new size before the session reopens
+  /// (see `FrameStream::unanswered_recreate`). NOTICE: a moving or animating window answers within
+  /// a frame or two; a still one never does, so the wait only bounds how long a still window's
+  /// stream shows its old size.
+  const RECREATE_GRACE: Duration = Duration::from_millis(250);
 
   /// The last `GUID_CONSOLE_DISPLAY_STATE` value, or `u32::MAX` before the first callback.
   static DISPLAY_STATE: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -460,6 +465,11 @@ mod native {
         Some(Err(StreamError::Failed(message))) => sighting.failure = Some(message),
         Some(Err(StreamError::Resized)) => needs_reopen = true,
         Some(Err(StreamError::NoFrame) | Ok(())) | None => {}
+      }
+      if let Some(recreated_at) = self.stream.as_ref().and_then(FrameStream::unanswered_recreate)
+        && recreated_at.elapsed() >= RECREATE_GRACE
+      {
+        needs_reopen = true;
       }
       let condition = condition(&sighting);
       // A minimized window has no size to reopen at; wait until it comes back.
