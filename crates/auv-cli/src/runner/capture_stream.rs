@@ -23,6 +23,7 @@ use auv_driver::{
   VideoEncoderCapability,
 };
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 /// What a capture stream records.
@@ -741,6 +742,15 @@ struct ExplicitLease {
   lease: Lease,
   idle_timeout: Duration,
   last_used: tokio::time::Instant,
+  /// Cancelled when the lease ends (closed, expired or cleared), so a
+  /// consumer that lives under it, such as a stream recording, stops too.
+  ended: CancellationToken,
+}
+
+impl Drop for ExplicitLease {
+  fn drop(&mut self) {
+    self.ended.cancel();
+  }
 }
 
 impl ExplicitLease {
@@ -768,6 +778,7 @@ impl ExplicitLeases {
         lease,
         idle_timeout,
         last_used: tokio::time::Instant::now(),
+        ended: CancellationToken::new(),
       },
     );
     self.added.notify_one();
@@ -782,10 +793,23 @@ impl ExplicitLeases {
 
   /// A new lease on the stream `id` holds, renewing it.
   pub(super) fn share(&self, id: &str) -> Result<Lease, Status> {
+    self.share_until_ended(id).map(|(lease, _)| lease)
+  }
+
+  /// A new lease on the stream `id` holds, renewing it, and a token that is
+  /// cancelled when the explicit lease ends.
+  pub(super) fn share_until_ended(&self, id: &str) -> Result<(Lease, CancellationToken), Status> {
     let mut leases = self.lock();
     let lease = leases.get_mut(id).ok_or_else(|| Status::not_found(format!("capture stream lease {id} was not found")))?;
     lease.last_used = tokio::time::Instant::now();
-    Ok(lease.lease.share())
+    Ok((lease.lease.share(), lease.ended.clone()))
+  }
+
+  /// Renews the explicit lease `id`, if it still exists.
+  pub(super) fn renew(&self, id: &str) {
+    if let Some(lease) = self.lock().get_mut(id) {
+      lease.last_used = tokio::time::Instant::now();
+    }
   }
 
   /// Renews every explicit lease on `stream_id`; a capture from the stream
@@ -813,7 +837,7 @@ impl ExplicitLeases {
   }
 
   /// Expires leases at their deadlines until `cancel` fires.
-  pub(super) async fn run_expiry(&self, cancel: tokio_util::sync::CancellationToken) {
+  pub(super) async fn run_expiry(&self, cancel: CancellationToken) {
     loop {
       let next = self.expire(tokio::time::Instant::now());
       let sleep = async {

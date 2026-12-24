@@ -92,6 +92,18 @@ pub(super) async fn finish() {
   }
 }
 
+/// Flushes the Runner's trace store, when one is configured. Long-running
+/// producers (stream recording segments) call it after emitting, since no
+/// RPC end flushes for them.
+pub(super) async fn flush() {
+  let Some(recording) = RECORDING.get() else {
+    return;
+  };
+  if let Err(error) = recording.dispatch.flush().await {
+    tracing::warn!(%error, "Runner trace store reported failures");
+  }
+}
+
 /// Records `capture_id` from `captures` as evidence under the current RPC span.
 ///
 /// Call it in a handler right after the capture: the artifact keeps this time

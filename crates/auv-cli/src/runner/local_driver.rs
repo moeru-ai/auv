@@ -2824,6 +2824,11 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     std::sync::Arc::new(session.clone()),
     super::capture_stream::StreamOptions::default(),
     captures.clone(),
+    // Open stream recording segments live in the Runner state root, which
+    // outlives one Runner process, so the next Runner's recovery sweep finds
+    // them. A Runner started by hand (no daemon state root) uses the temp
+    // directory.
+    std::env::var_os(super::STATE_ROOT_ENV).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("auv-runner-state")),
   );
   let display = DisplayServiceServer::new(LocalDisplayService {
     session: session.clone(),

@@ -1,9 +1,8 @@
 //! `CaptureStreamService`: resident stream leases, frame and video
-//! subscriptions, and captures answered from a stream.
+//! subscriptions, stream recordings, and captures answered from a stream.
 //!
-//! TODO(capture-stream-recording), TODO(capture-stream-recognition): the
-//! remaining stream consumers land in their own approved slices; no
-//! placeholder RPCs are exposed here.
+//! TODO(capture-stream-recognition): in-Runner recognition lands in its own
+//! approved slice; no placeholder RPC is exposed here.
 
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -23,6 +22,7 @@ use super::capture_store::CaptureStore;
 use super::capture_stream::{
   ExplicitLeases, Lease, Slot, SlotState, StreamAnswer, StreamCapture, StreamDriver, StreamOptions, StreamTarget, Streams, stream_fallback,
 };
+use super::stream_recording::{self, RecordingLease, Recordings};
 use super::stream_video::{self, Encoders, VideoItem, VideoProfile};
 
 const DEFAULT_MAX_FPS: u32 = 60;
@@ -44,6 +44,7 @@ pub(super) struct Service {
   leases: ExplicitLeases,
   captures: CaptureStore,
   encoders: Encoders,
+  recordings: Recordings,
   /// Stops the lease expiry task on shutdown.
   expiry: CancellationToken,
 }
@@ -51,11 +52,22 @@ pub(super) struct Service {
 impl Service {
   /// Must be called inside the Runner's Tokio runtime: it starts the lease
   /// expiry task.
-  pub(super) fn new(driver: Arc<dyn StreamDriver>, options: StreamOptions, captures: CaptureStore) -> Self {
+  ///
+  /// Stream recordings write their open segments under `recordings_root`,
+  /// which must outlive one Runner process so the next Runner's recovery
+  /// sweep finds interrupted segments.
+  pub(super) fn new(
+    driver: Arc<dyn StreamDriver>,
+    options: StreamOptions,
+    captures: CaptureStore,
+    recordings_root: std::path::PathBuf,
+  ) -> Self {
+    let leases = ExplicitLeases::default();
     let service = Self {
       encoders: Encoders::new(Arc::clone(&driver)),
+      recordings: Recordings::new(recordings_root, leases.clone()),
       streams: Streams::new(driver, options),
-      leases: ExplicitLeases::default(),
+      leases,
       captures,
       expiry: CancellationToken::new(),
     };
@@ -67,6 +79,8 @@ impl Service {
 
   pub(super) async fn shutdown(&self) {
     self.expiry.cancel();
+    // Recordings first: they close their last segment from the encoder.
+    self.recordings.shutdown().await;
     self.encoders.shutdown().await;
     self.leases.clear();
     self.streams.shutdown().await;
@@ -493,6 +507,101 @@ impl CaptureStreamService for Service {
       drop(lease);
     });
     Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+  }
+
+  async fn start_stream_recording(
+    &self,
+    request: Request<proto::StartStreamRecordingRequest>,
+  ) -> Result<Response<proto::StartStreamRecordingResponse>, Status> {
+    let request = request.into_inner();
+    let profile = VideoProfile::from_proto(request.video)?;
+    let segment_duration = match request.segment_duration {
+      None => stream_recording::DEFAULT_SEGMENT,
+      Some(duration) => {
+        let duration = Duration::try_from(duration).map_err(|_| Status::invalid_argument("segment_duration must be non-negative"))?;
+        if duration < Duration::from_secs(1) {
+          return Err(Status::invalid_argument("segment_duration must be at least 1 s"));
+        }
+        if duration > stream_recording::MAX_SEGMENT {
+          return Err(Status::invalid_argument(format!("segment_duration must be at most {} s", stream_recording::MAX_SEGMENT.as_secs())));
+        }
+        duration
+      }
+    };
+    // Every recording lives under an explicit lease, so it stops when its
+    // client goes away.
+    let (lease, recording_lease) = match request.stream.and_then(|selector| selector.selector) {
+      Some(proto::stream_selector::Selector::Lease(lease)) => {
+        if request.idle_timeout.is_some() {
+          return Err(Status::invalid_argument(
+            "idle_timeout is set only when stream names a target; a recording on a lease ends with that lease",
+          ));
+        }
+        let (shared, ended) = self.leases.share_until_ended(&lease.lease_id)?;
+        let recording_lease = RecordingLease {
+          id: lease.lease_id,
+          ended,
+          owned: false,
+        };
+        (shared, recording_lease)
+      }
+      // NOTICE: like any explicit lease, the Runner-owned lease is also
+      // renewed by captures answered from its stream, so another client
+      // capturing the same target keeps an abandoned recording alive.
+      Some(proto::stream_selector::Selector::Target(target)) => {
+        let idle_timeout = lease_idle_timeout(request.idle_timeout)?;
+        let opened = self.open(target, request.profile).await?;
+        let id = self.leases.insert(opened, idle_timeout);
+        let (shared, ended) = self.leases.share_until_ended(&id)?;
+        (
+          shared,
+          RecordingLease {
+            id,
+            ended,
+            owned: true,
+          },
+        )
+      }
+      None => return Err(Status::invalid_argument("stream is required")),
+    };
+    let owned_lease = recording_lease.owned.then(|| recording_lease.id.clone());
+    let started = match self.encoders.get_or_start(lease.stream(), profile) {
+      Ok(encoder) => {
+        let subscription = encoder.subscribe(stream_recording::QUEUE);
+        drop(encoder);
+        self.recordings.start(lease, recording_lease, subscription, segment_duration).await
+      }
+      Err(status) => Err(status),
+    };
+    // A recording that did not start does not keep its Runner-owned lease.
+    if started.is_err()
+      && let Some(id) = owned_lease
+    {
+      self.leases.remove(&id);
+    }
+    Ok(Response::new(started?))
+  }
+
+  async fn stop_stream_recording(
+    &self,
+    request: Request<proto::StopStreamRecordingRequest>,
+  ) -> Result<Response<proto::StopStreamRecordingResponse>, Status> {
+    let recording = request.into_inner().recording.ok_or_else(|| Status::invalid_argument("recording is required"))?;
+    let recording = self.recordings.stop(&recording.stream_recording_id).await?;
+    Ok(Response::new(proto::StopStreamRecordingResponse {
+      recording: Some(recording),
+    }))
+  }
+
+  async fn get_stream_recording(
+    &self,
+    request: Request<proto::GetStreamRecordingRequest>,
+  ) -> Result<Response<proto::GetStreamRecordingResponse>, Status> {
+    let recording = request.into_inner().recording.ok_or_else(|| Status::invalid_argument("recording is required"))?;
+    let recording = self.recordings.get(&recording.stream_recording_id)?;
+    Ok(Response::new(proto::GetStreamRecordingResponse {
+      recording: Some(recording),
+    }))
   }
 }
 

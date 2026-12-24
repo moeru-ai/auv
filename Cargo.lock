@@ -567,6 +567,7 @@ dependencies = [
  "clap",
  "directories",
  "futures-core",
+ "futures-util",
  "http-body",
  "image",
  "objc2-core-foundation",
