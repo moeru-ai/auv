@@ -1735,9 +1735,12 @@ read once. It is not a supported capability yet; backends land per platform
   the target was open but could not answer, `stream_fallback` names the
   cause (target unresolved, no frame yet, stale frame, suspended, lost, read
   failed). No open stream is the ordinary one-shot case and sets no
-  `stream_fallback`.
-  `TODO(capture-stream-pinned-frames)`: the copy happens at capture time;
-  this is not a zero-copy claim.
+  `stream_fallback`. The store knows a stream
+  frame by its stream and source sequence: reading the same frame again
+  returns the same `CaptureRef` without copying or hashing it. Stream frames
+  do not share storage with identical one-shot captures.
+  `TODO(capture-stream-pinned-frames)`: the copy happens at the first read
+  of each frame; this is not a zero-copy claim.
 - An **encoded stream** (*provisional*) is the output of a native platform
   encoder opened through `VideoEncoderCapability`: H.264 access units
   (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An
