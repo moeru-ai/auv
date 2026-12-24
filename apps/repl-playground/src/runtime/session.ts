@@ -5,6 +5,7 @@ import type { Backend, RunBackend } from '../backend/types'
 import type { Rect } from '../script-api/api'
 import type { BindSite, StepSite } from '../stepper/compile'
 import type { BindEvent, Mark, StepEvent } from '../store'
+import type { LiveVideoSource } from './live-video'
 import type { ExecWorkerApi, HostApi, LanguageWorkerApi, ResumeMode } from './protocol'
 
 import { camelCaseName } from '@auv-js/sdk'
@@ -16,7 +17,8 @@ import { RecordingBackend, ReplayBackend } from '../backend/replay'
 import { boundsOf } from '../handles'
 import { decodeThumbHash } from '../preview'
 import { StepTimer } from '../stepper/timing'
-import { actions, nowMs, usePlayground } from '../store'
+import { actions, nowMs, setLiveSource, usePlayground } from '../store'
+import { liveVideo } from './live-video'
 import { CallScope, decodeBitmap, recordRpcResources } from './rpc-resources'
 import { SDK_PORT_MESSAGE, serveBridge } from './sdk-bridge'
 
@@ -207,12 +209,20 @@ class ExecSession {
     this.#exec.setBreakpoints(lines)
   }
 
-  /** Polls display captures into the canvas while live mode is on. */
+  /**
+   * Polls display captures into the canvas while live mode is on.
+   *
+   * NOTICE(playground-live-jpeg): one JPEG per display every `intervalMs`
+   * after the previous tick finished; the window video
+   * (`setLiveVideo`) is the stream-based live view.
+   */
   setLive(live: boolean, intervalMs = 900): void {
     usePlayground.setState({ live })
     window.clearTimeout(this.#liveTimer)
     if (!live)
       return
+    liveVideo.stop()
+    setLiveSource('displays')
     const tick = async () => {
       const { backend, displays, live: stillLive } = usePlayground.getState()
       if (!stillLive || !backend)
@@ -229,6 +239,22 @@ class ExecSession {
         this.#liveTimer = window.setTimeout(() => void tick(), intervalMs)
     }
     void tick()
+  }
+
+  /** Plays one window's or display's encoded live video on the canvas, or stops it. */
+  setLiveVideo(source: LiveVideoSource | null): void {
+    if (!source) {
+      liveVideo.stop()
+      return
+    }
+    const backend = usePlayground.getState().backend
+    if (!backend)
+      return
+    this.setLive(false)
+    // NOTICE(playground-live-source): `window` means "stream video, no
+    // display snapshots on connect"; a display video keeps that meaning.
+    setLiveSource('window')
+    void liveVideo.start(backend, source)
   }
 
   stop(): void {
@@ -381,11 +407,15 @@ export const session = new ExecSession()
  */
 export async function activateBackend(backend: Backend | null): Promise<void> {
   session.setLive(false)
+  liveVideo.stop()
   usePlayground.setState({ axTree: null, backend, displays: [], liveFrames: {} })
   if (!backend)
     return
   const displays = await backend.listDisplays()
   usePlayground.setState({ displays })
+  // A window-video viewer asked to see windows, not desktops.
+  if (usePlayground.getState().liveSource === 'window')
+    return
   // One snapshot per display so the canvas is not empty before live mode.
   for (const display of displays) {
     void captureLiveFrame(backend, display.id)
@@ -400,6 +430,9 @@ export async function activateBackend(backend: Backend | null): Promise<void> {
  * once; later captures replace the previous pixels when they load.
  */
 async function captureLiveFrame(backend: Backend, displayId: string): Promise<void> {
+  // A window-video viewer never captures displays, whichever path asks.
+  if (usePlayground.getState().liveSource === 'window')
+    return
   const frame = await backend.captureDisplay(displayId, { logical: true })
   const capturedAt = Date.now()
   const shown = usePlayground.getState().liveFrames[displayId]
