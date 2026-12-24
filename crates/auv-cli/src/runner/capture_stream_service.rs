@@ -206,19 +206,20 @@ fn frame_time_to_proto(time: FrameTime) -> proto::FrameTime {
   }
 }
 
-/// Copies a stream frame to CPU pixels and stores it as an ordinary capture.
+/// Stores a stream frame as an ordinary capture. The first read of a frame
+/// copies it to CPU pixels; a repeated read of the same frame returns the
+/// same `CaptureRef` without copying again.
 ///
 /// TODO(capture-stream-pinned-frames): the design keeps the frame's surface
-/// pinned and copies pixels only on first use. This slice copies at capture
-/// time (BGRA to RGBA), so the capture store, its dedupe and
-/// `GetCaptureImage` stay unchanged.
+/// pinned and copies pixels only on first use. This slice copies on the first
+/// read of each frame (BGRA to RGBA), so `GetCaptureImage` stays unchanged.
 async fn store_stream_capture(captures: &CaptureStore, capture: StreamCapture) -> Result<proto::CapturedFrame, Status> {
   let StreamCapture { stream_id, frame } = capture;
   let time = frame.time;
   let captures = captures.clone();
   tokio::task::spawn_blocking(move || {
-    let pixels = frame.to_capture().map_err(super::local_driver::driver_status)?;
-    let mut stored = super::local_driver::stored_capture_to_proto(&captures, pixels);
+    let mut stored =
+      super::local_driver::stored_stream_frame_to_proto(&captures, &stream_id, &frame).map_err(super::local_driver::driver_status)?;
     stored.source = proto::CaptureSource::Stream as i32;
     stored.frame_time = Some(frame_time_to_proto(time));
     stored.stream = Some(proto::CaptureStreamRef { stream_id });

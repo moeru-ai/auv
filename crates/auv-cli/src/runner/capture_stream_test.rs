@@ -1,15 +1,15 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auv_api_proto::auv::api::driver::v1 as proto;
-use auv_driver::StreamInterruption;
+use auv_driver::{FramePixels, StreamFrame, StreamInterruption};
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Request, Status};
 
 use super::super::capture_store::{CaptureStore, CaptureStoreOptions};
 use super::super::capture_stream::{StreamAnswer, StreamDriver, StreamOptions};
-use super::super::capture_stream_fake::{FakeDriver, frame, unused_recordings_root};
+use super::super::capture_stream_fake::{FakeDriver, SequencePixels, frame, unused_recordings_root};
 use super::*;
 
 const WINDOW_ID: &str = "4242";
@@ -264,6 +264,121 @@ async fn capture_window_returns_the_newest_fresh_stream_frame() {
   assert!(!capture.thumbhash.is_empty());
   let stored = captures.get(&capture.r#ref.unwrap().capture_id).unwrap();
   assert_eq!(stored.backend, "fake.stream");
+}
+
+/// Stream pixels that count their CPU copies.
+struct CountedPixels {
+  value: u8,
+  copies: Arc<AtomicUsize>,
+}
+
+impl FramePixels for CountedPixels {
+  fn to_rgba(&self) -> auv_driver::DriverResult<image::RgbaImage> {
+    self.copies.fetch_add(1, Ordering::Relaxed);
+    SequencePixels(self.value).to_rgba()
+  }
+
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
+  }
+}
+
+fn counted_frame(sequence: u64, copies: &Arc<AtomicUsize>) -> Arc<StreamFrame> {
+  Arc::new(StreamFrame {
+    pixels: Arc::new(CountedPixels {
+      value: sequence as u8,
+      copies: Arc::clone(copies),
+    }),
+    ..frame(sequence, 42)
+  })
+}
+
+async fn store_frame(captures: &CaptureStore, stream_id: &str, frame: &Arc<StreamFrame>) -> proto::CapturedFrame {
+  store_stream_capture(
+    captures,
+    StreamCapture {
+      stream_id: stream_id.to_string(),
+      frame: Arc::clone(frame),
+    },
+  )
+  .await
+  .unwrap()
+}
+
+fn capture_id(captured: &proto::CapturedFrame) -> &str {
+  &captured.r#ref.as_ref().unwrap().capture_id
+}
+
+// ROOT CAUSE:
+//
+// If a caller polled a stream faster than it delivered frames, every capture
+// read the same frame again, because the store only knew content hashes.
+//
+// Before the fix, each read copied the OS surface to RGBA and hashed the
+// whole frame to find it already stored.
+// The fix keys stream frames by stream and source sequence, so a repeated
+// read returns the stored reference without a copy or a hash.
+#[tokio::test]
+async fn repeated_stream_capture_returns_the_same_ref_without_copying_pixels() {
+  let captures = CaptureStore::new(CaptureStoreOptions::default());
+  let copies = Arc::new(AtomicUsize::new(0));
+  let first_frame = counted_frame(3, &copies);
+
+  let first = store_frame(&captures, "stream-a", &first_frame).await;
+  // Another `Arc` of the same delivered frame, as a later slot read returns.
+  let again = store_frame(&captures, "stream-a", &Arc::new((*first_frame).clone())).await;
+
+  assert_eq!(copies.load(Ordering::Relaxed), 1);
+  assert_eq!(first, again);
+  assert!(!first.thumbhash.is_empty());
+
+  let next = store_frame(&captures, "stream-a", &counted_frame(4, &copies)).await;
+
+  assert_eq!(copies.load(Ordering::Relaxed), 2);
+  assert_ne!(capture_id(&next), capture_id(&first));
+  assert_eq!(captures.get(capture_id(&next)).unwrap().image.get_pixel(0, 0).0[0], 4);
+  // The earlier reference still names the earlier frame.
+  assert_eq!(captures.get(capture_id(&first)).unwrap().image.get_pixel(0, 0).0[0], 3);
+}
+
+#[tokio::test]
+async fn alternating_streams_each_reuse_their_newest_frame() {
+  let captures = CaptureStore::new(CaptureStoreOptions::default());
+  let copies = Arc::new(AtomicUsize::new(0));
+  let frame_a = counted_frame(1, &copies);
+  let frame_b = counted_frame(1, &copies);
+
+  let a = store_frame(&captures, "stream-a", &frame_a).await;
+  let b = store_frame(&captures, "stream-b", &frame_b).await;
+  let a_again = store_frame(&captures, "stream-a", &frame_a).await;
+  let b_again = store_frame(&captures, "stream-b", &frame_b).await;
+
+  // Sequences are stream-local: equal sequences of two streams are two frames.
+  assert_ne!(capture_id(&a), capture_id(&b));
+  assert_eq!(capture_id(&a), capture_id(&a_again));
+  assert_eq!(capture_id(&b), capture_id(&b_again));
+  assert_eq!(copies.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn an_evicted_stream_frame_is_copied_again_under_a_new_ref() {
+  // Room for one 8x4 RGBA frame.
+  let captures = CaptureStore::new(CaptureStoreOptions {
+    budget_bytes: 8 * 4 * 4,
+    ..CaptureStoreOptions::default()
+  });
+  let copies = Arc::new(AtomicUsize::new(0));
+  let stream_frame = counted_frame(3, &copies);
+  let first = store_frame(&captures, "stream-a", &stream_frame).await;
+
+  // An unrelated capture evicts the frame while its stream still holds it.
+  captures.insert(frame(9, 43).to_capture().unwrap());
+  assert!(captures.get(capture_id(&first)).is_none());
+  let restored = store_frame(&captures, "stream-a", &stream_frame).await;
+
+  assert_eq!(copies.load(Ordering::Relaxed), 2);
+  assert_ne!(capture_id(&restored), capture_id(&first));
+  assert!(captures.get(capture_id(&restored)).is_some());
 }
 
 #[tokio::test]
