@@ -80,6 +80,71 @@ impl Timeline {
   }
 }
 
+/// What an encoder MFT answered to one `ICodecAPI` property the pipeline sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PropertyAnswer<T> {
+  /// `ICodecAPI::IsSupported` returned S_OK.
+  pub(crate) supported: bool,
+  /// The property write.
+  pub(crate) set: Result<(), String>,
+  /// The value read back after the write, if the MFT reports one.
+  pub(crate) read_back: Option<T>,
+}
+
+/// What an encoder MFT answered to the settings `EncoderInfo::fallback_reason` reports on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EncoderSettings {
+  /// `CODECAPI_AVLowLatencyMode = true`.
+  pub(crate) low_latency: PropertyAnswer<bool>,
+  /// `CODECAPI_AVEncMPVDefaultBPictureCount = 0`.
+  pub(crate) b_frames_off: PropertyAnswer<u32>,
+}
+
+/// The `EncoderInfo::fallback_reason` of hardware MFT `name`: why it is not the preferred
+/// encoder, a hardware encoder in low-latency mode; `None` when it is. `settings` is `None` for
+/// an MFT without `ICodecAPI`, which cannot be put in low-latency mode.
+///
+/// The encoder is kept either way: without low-latency mode it works with more latency, and with
+/// B-frames `InFlight` keeps frames intact (`TODO(mf-encoder-b-frame-chunks)` for the chunk
+/// order).
+///
+/// NOTICE: B-frames are reported only when the MFT supports the property and refuses it or reads
+/// back B-frames. The NVIDIA MFT does not implement the property at all (`E_NOTIMPL`, see
+/// `configure_encoder`) and returns frames in submission order in low-latency mode, so an
+/// unsupported property says nothing about B-frames, and reporting it would flag the reference
+/// encoder on every open.
+pub(crate) fn fallback_reason(name: &str, settings: Option<&EncoderSettings>) -> Option<String> {
+  let Some(EncoderSettings {
+    low_latency,
+    b_frames_off,
+  }) = settings
+  else {
+    return Some(format!("hardware encoder without low-latency mode; {name} has no ICodecAPI"));
+  };
+  let mut lacks = Vec::new();
+  let mut details = Vec::new();
+  if let Err(error) = &low_latency.set {
+    lacks.push("without low-latency mode");
+    details.push(format!("{name} refused CODECAPI_AVLowLatencyMode: {error}"));
+  } else if low_latency.read_back == Some(false) {
+    lacks.push("without low-latency mode");
+    details.push(format!("{name} kept CODECAPI_AVLowLatencyMode off after it was set"));
+  }
+  if b_frames_off.supported {
+    if let Err(error) = &b_frames_off.set {
+      lacks.push("with B-frames");
+      details.push(format!("{name} refused CODECAPI_AVEncMPVDefaultBPictureCount = 0: {error}"));
+    } else if let Some(count) = b_frames_off.read_back.filter(|count| *count > 0) {
+      lacks.push("with B-frames");
+      details.push(format!("{name} kept {count} B-frames after CODECAPI_AVEncMPVDefaultBPictureCount = 0"));
+    }
+  }
+  if lacks.is_empty() {
+    return None;
+  }
+  Some(format!("hardware encoder {}; {}", lacks.join(" and "), details.join("; ")))
+}
+
 /// One submitted frame whose output has not come back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Submitted {
@@ -202,7 +267,7 @@ mod native {
 
   use super::super::native::{D3dContext, get_or_init_d3d_context};
   use super::super::stream::{FrameTexture, frame_texture};
-  use super::{InFlight, MAX_IN_FLIGHT, Timeline, check_coded_size, sample_duration_hns};
+  use super::{EncoderSettings, InFlight, MAX_IN_FLIGHT, PropertyAnswer, Timeline, check_coded_size, fallback_reason, sample_duration_hns};
   use crate::error::backend;
 
   /// How long `encode` waits for the MFT to ask for input. A hardware encoder asks within one
@@ -261,7 +326,7 @@ mod native {
     let Encoder {
       activate,
       transform,
-      info,
+      mut info,
     } = hardware_h264_encoder(adapter_luid(&d3d)?)?;
     // Shuts the activated MFT down if any step below fails; disarmed once the encoder owns it.
     let mut opened = ShutdownOnError(Some((activate.clone(), transform.clone())));
@@ -277,9 +342,8 @@ mod native {
       transform
         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
         .map_err(|error| backend(format!("the encoder refused the D3D11 device: {error}")))?;
-      if let Some(codec) = &codec {
-        configure_encoder(codec, &config);
-      }
+      let settings = codec.as_ref().map(|codec| configure_encoder(codec, &config));
+      info.fallback_reason = fallback_reason(&info.name, settings.as_ref());
       transform
         .SetOutputType(0, &h264_type(&config)?, 0)
         .map_err(|error| backend(format!("the encoder refused the H.264 output type: {error}")))?;
@@ -352,7 +416,8 @@ mod native {
   /// TODO(mf-encoder-software-fallback): a machine without a hardware H.264 MFT on the capture
   /// adapter (no GPU encoder, a WARP device, a remote session without the GPU) gets no stream
   /// video. The Microsoft software MFT is synchronous and reads CPU NV12, so it needs a second
-  /// submit loop; add it when a consumer needs video there.
+  /// submit loop; add it when a consumer needs video there, and report why in
+  /// `EncoderInfo::fallback_reason`.
   /// TODO(mf-encoder-cross-adapter): a device on one adapter and the only encoder on another
   /// would need a shared texture with an `IDXGIKeyedMutex` (`notes/ref-capture-win-mac.md` §2.6).
   /// Add it when a multi-GPU host shows that case.
@@ -410,6 +475,10 @@ mod native {
       info: EncoderInfo {
         name: format!("mediafoundation.{name}"),
         hardware,
+        // Set by `open_on` from the MFT's answers to the settings. Only hardware MFTs are
+        // opened; without one open fails instead of falling back to a software encoder
+        // (TODO(mf-encoder-software-fallback)).
+        fallback_reason: None,
       },
     })
   }
@@ -470,10 +539,12 @@ mod native {
 
   /// Latency, GOP and rate settings: low-latency mode, no B-frames, a key frame every
   /// `keyframe_interval_ms`, peak-constrained VBR at the target bitrate with 2x headroom for
-  /// scene changes.
+  /// scene changes. Returns what the MFT answered to low-latency mode and to no B-frames.
   ///
   /// NOTICE(mf-encoder-codec-api): `ICodecAPI` properties are optional per encoder; a property
-  /// the encoder refuses keeps its default, so each is set on its own and a failure is ignored.
+  /// the encoder refuses keeps its default, so each is set on its own and the encoder still
+  /// opens. A refused low-latency mode or B-frame setting is reported in
+  /// `EncoderInfo::fallback_reason` ([`fallback_reason`]); the others are ignored.
   /// No B-frames keeps latency down but is not load-bearing: `InFlight` keeps each NV12 target
   /// until the frame's own output, so frames stay intact if an MFT keeps B-frames. The NVIDIA MFT
   /// implements no `CODECAPI_AVEncMPVDefaultBPictureCount` (`IsSupported` and `GetValue` return
@@ -485,17 +556,39 @@ mod native {
   /// order, and `EncodedChunk` carries no decode time, so a muxer or a WebCodecs decoder would see
   /// presentation times going backwards. Add a decode time to the chunk contract when such an MFT
   /// is seen; no encoder AUV runs on produces B-frames today.
-  fn configure_encoder(codec: &ICodecAPI, config: &VideoEncoderConfig) {
+  fn configure_encoder(codec: &ICodecAPI, config: &VideoEncoderConfig) -> EncoderSettings {
     let bitrate = config.target_bitrate_kbps.saturating_mul(1000);
-    // SAFETY: plain property writes on a live encoder before streaming starts.
+    // SAFETY: plain property writes and reads on a live encoder before streaming starts.
     unsafe {
-      let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-      let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+      let low_latency = PropertyAnswer {
+        supported: supports(codec, &CODECAPI_AVLowLatencyMode),
+        set: codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)).map_err(|error| error.to_string()),
+        read_back: codec.GetValue(&CODECAPI_AVLowLatencyMode).ok().and_then(|value| bool::try_from(&value).ok()),
+      };
+      let b_frames_off = PropertyAnswer {
+        supported: supports(codec, &CODECAPI_AVEncMPVDefaultBPictureCount),
+        set: codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32)).map_err(|error| error.to_string()),
+        read_back: codec.GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount).ok().and_then(|value| u32::try_from(&value).ok()),
+      };
       let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.keyframe_interval_frames()));
       let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
       let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
       let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bitrate.saturating_mul(2)));
+      EncoderSettings {
+        low_latency,
+        b_frames_off,
+      }
     }
+  }
+
+  /// Whether the MFT supports codec property `api`.
+  ///
+  /// NOTICE: `ICodecAPI::IsSupported` answers S_OK or S_FALSE, and windows-rs' wrapper maps both
+  /// to `Ok` (`HRESULT::ok` accepts every success code), so the vtable entry is called to tell
+  /// them apart.
+  fn supports(codec: &ICodecAPI, api: &GUID) -> bool {
+    // SAFETY: a plain query on a live codec API with a valid GUID pointer.
+    unsafe { (Interface::vtable(codec).IsSupported)(Interface::as_raw(codec), api) == windows::core::HRESULT(0) }
   }
 
   /// The largest encoded frame an output buffer must hold when the MFT asks for caller-owned

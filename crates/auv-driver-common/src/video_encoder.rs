@@ -81,6 +81,12 @@ pub struct EncoderInfo {
   /// `videotoolbox.com.apple.videotoolbox.videoencoder.ave.avc`.
   pub name: String,
   pub hardware: bool,
+  /// Why the platform did not give the preferred encoder, a hardware encoder
+  /// in low-latency mode; `None` when it did. Mirrors
+  /// [`Capture::fallback_reason`](crate::Capture::fallback_reason): the
+  /// encoder still works, and viewers and recordings can show why it is not
+  /// the preferred one.
+  pub fallback_reason: Option<String>,
 }
 
 /// An open platform encoder. Dropping it stops the encoder.
