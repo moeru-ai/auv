@@ -20,11 +20,10 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Native libjpeg-turbo encoder for Runner JPEG image fetches. Off by default:
-# it needs a C toolchain and CMake, plus NASM on x86. See
+# Native libjpeg-turbo encoder for Runner JPEG image fetches. Off by default so
+# a local build needs no C toolchain, CMake or NASM (x86); release builds and CI
+# enable it. See
 # docs/ai/references/driver/2026-12-24-capture-jpeg-turbojpeg-build-note.md.
-# TODO(turbojpeg-release): release builds and CI do not enable this yet; the
-# owner decides whether Linux and macOS releases take the CMake/NASM build.
 turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]

@@ -1,7 +1,7 @@
 # Capture JPEG: optional TurboJPEG encoder
 
-Status: opt-in build feature of `auv-cli`, off by default. Release builds do
-not enable it yet (see "Open decision").
+Status: build feature of `auv-cli`, off by default for local builds. Release
+builds and CI enable it (see "Release and CI").
 
 ## What it changes
 
@@ -52,9 +52,15 @@ numbers rerun on this branch):
 - Linux Sway guest, changing Chromium page, together with stored pixel reuse:
   JPEG fetch stage 30.05 -> 7.28 ms P50; PSNR 48.004 -> 48.016 dB.
 
-## Open decision
+## Release and CI
 
-TODO(turbojpeg-release): enabling the feature in Linux and macOS release
-builds, and a CI job that builds and tests with `--features turbojpeg`, are
-deferred. Both add a CMake (and on x86 NASM) requirement to those jobs. The
-trigger is an owner decision on release enablement.
+Owner decision (2026-12-24): release builds use libjpeg-turbo.
+
+- `.github/workflows/release.yml` builds the `auv` binary with
+  `--features turbojpeg` on every target. The Linux job installs `cmake` and
+  `nasm` in its Debian container; the macOS and Windows x86_64 jobs add NASM
+  (the hosted images already ship CMake). Apple Silicon and Windows on Arm need
+  no NASM.
+- `.github/workflows/check.yml` keeps the workspace tests on the default Rust
+  encoder and adds a `cargo test -p auv-cli --features turbojpeg
+  runner::local_driver` step, so both encoders stay tested.
