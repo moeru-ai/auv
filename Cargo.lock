@@ -800,6 +800,7 @@ dependencies = [
  "ashpd 0.13.13",
  "async-io",
  "auv-driver-common",
+ "auv-video",
  "evdev",
  "fs2",
  "futures-lite",
