@@ -69,7 +69,8 @@ through the same stream texture pool, bind flags and `frame_texture` accessor.
 - The MFT is the first hardware H.264 encoder on the device's adapter
   (`MFTEnum2` + `MFT_ENUM_ADAPTER_LUID`). `EncoderInfo.hardware` comes from the
   MFT's registered flags. No software fallback yet
-  (`TODO(mf-encoder-software-fallback)`).
+  (`TODO(mf-encoder-software-fallback)`), so `EncoderInfo.fallback_reason` is
+  always `None`.
 - Settings: `CODECAPI_AVLowLatencyMode`, no B-frames, GOP from
   `VideoEncoderConfig::keyframe_interval_frames`, peak-constrained VBR with 2x
   headroom. Key chunks carry SPS/PPS (`auv_video::h264::prepend_parameter_sets`

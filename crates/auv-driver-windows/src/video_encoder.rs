@@ -347,7 +347,8 @@ mod native {
   /// TODO(mf-encoder-software-fallback): a machine without a hardware H.264 MFT on the capture
   /// adapter (no GPU encoder, a WARP device, a remote session without the GPU) gets no stream
   /// video. The Microsoft software MFT is synchronous and reads CPU NV12, so it needs a second
-  /// submit loop; add it when a consumer needs video there.
+  /// submit loop; add it when a consumer needs video there, and report why in
+  /// `EncoderInfo::fallback_reason`.
   /// TODO(mf-encoder-cross-adapter): a device on one adapter and the only encoder on another
   /// would need a shared texture with an `IDXGIKeyedMutex` (`notes/ref-capture-win-mac.md` §2.6).
   /// Add it when a multi-GPU host shows that case.
@@ -405,6 +406,9 @@ mod native {
       info: EncoderInfo {
         name: format!("mediafoundation.{name}"),
         hardware,
+        // Only hardware MFTs are opened; without one open fails instead of
+        // falling back (TODO(mf-encoder-software-fallback)).
+        fallback_reason: None,
       },
     })
   }
