@@ -1,0 +1,18 @@
+{
+  "name": "@auv-evals/flashcua",
+  "type": "module",
+  "private": true,
+  "description": "Paired FlashCUA latency probe over the AUV SDK. An eval harness; never published.",
+  "scripts": {
+    "probe": "tsx src/main.ts",
+    "test:run": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@auv-js/sdk": "workspace:*",
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:vitest"
+  }
+}
