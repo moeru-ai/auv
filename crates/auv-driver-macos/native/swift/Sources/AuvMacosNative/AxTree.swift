@@ -118,10 +118,10 @@ private func axBounds(_ element: AXUIElement) -> (Int64, Int64, Int64, Int64) {
   let point = axPointAttribute(element, kAXPositionAttribute as String) ?? .zero
   let size = axSizeAttribute(element, kAXSizeAttribute as String) ?? .zero
   return (
-    Int64(point.x.rounded()),
-    Int64(point.y.rounded()),
-    Int64(size.width.rounded()),
-    Int64(size.height.rounded())
+    safeRoundedInt64(point.x) ?? 0,
+    safeRoundedInt64(point.y) ?? 0,
+    safeRoundedInt64(size.width) ?? 0,
+    safeRoundedInt64(size.height) ?? 0
   )
 }
 
