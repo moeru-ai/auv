@@ -1689,6 +1689,107 @@ platforms.
   frames would no longer line up with the window's bounds), and the session replaces it on the
   next read.
 
+## Capture Stream
+
+Capture stream is a provisional term for a resident OS capture of one capture
+target (a Window or a Display) that pushes every new frame instead of being
+read once. It is not a supported capability yet; backends land per platform
+(`TODO(capture-stream-platforms)`). Every name below is *provisional*.
+
+- A driver only produces frames. A driver session that can stream implements
+  `CaptureStreamCapability` (`open_window_stream`, `open_display_stream`);
+  every method defaults to `Unsupported`, so a platform implements only the
+  targets it can stream.
+- The OS stream delivers to a **frame sink** (`FrameSink`) on a platform
+  thread: a new frame, `unchanged` (the OS said the content did not change),
+  `interrupted` (suspended, display off, lost) or `resumed`. A sink returns
+  quickly and never blocks on consumers.
+- A **stream frame** (`StreamFrame`) keeps its pixels in the surface the OS
+  handed out and copies CPU RGBA only on request (`to_capture`). Its
+  **frame time** (`FrameTime`) carries the OS source time and the arrival
+  time, both on the host monotonic clock (`host_monotonic_ns`). Ordering and
+  latency budgets use the arrival time, because some platforms stamp the
+  vblank a frame is meant for.
+- The Runner that opens a stream owns it: registry, leases, linger, and
+  fan-out to consumers. That ownership is not part of the driver contract.
+  `CaptureStreamService` (OpenCaptureStream, CloseCaptureStream,
+  SubscribeFrames) is its wire surface.
+- **Stream registry**: at most one stream per target identity and capture
+  resolution, shared by commands and subscriptions in one Runner; the
+  provisional cap is eight streams. An OS open runs outside the registry
+  lock: concurrent acquirers of the target wait on one *opening* entry, and
+  captures meanwhile fall back to one-shot.
+- **Stream lease**: a consumer's hold on a stream. Explicit leases
+  (`OpenCaptureStream`) expire after an idle timeout (60 s by default, at
+  most 1 h); streaming calls hold implicit leases for their lifetime. After
+  the last lease is released, a 10 s linger permits reuse.
+- **Latest-value slot**: the stream's newest frame, freshness and state.
+  Slow consumers skip replaced frames instead of blocking the producer;
+  frame subscriptions report the skip count, state changes and, on request,
+  a `CaptureRef`.
+- **Capture on stream**: window and display captures first consult a
+  matching open stream. A fresh frame (two frame intervals, at most 100 ms,
+  or the caller's `max_stream_frame_age`) is copied into the capture store
+  and returned as a `CapturedFrame` with `source = STREAM`, its frame time
+  and stream identity. Otherwise the capture is one-shot. When a stream of
+  the target was open but could not answer, `stream_fallback` names the
+  cause (target unresolved, no frame yet, stale frame, suspended, lost, read
+  failed). No open stream is the ordinary one-shot case and sets no
+  `stream_fallback`. The store knows a stream
+  frame by its stream and source sequence: reading the same frame again
+  returns the same `CaptureRef` without copying or hashing it. Stream frames
+  do not share storage with identical one-shot captures.
+  `TODO(capture-stream-pinned-frames)`: the copy happens at the first read
+  of each frame; this is not a zero-copy claim.
+- An **encoded stream** (*provisional*) is the output of a native platform
+  encoder opened through `VideoEncoderCapability`: H.264 access units
+  (`EncodedChunk`, Annex B) that keep the source frame's `FrameTime`. An
+  encoder accepts only frames of its own driver's streams, because it reads
+  the OS surface without a CPU copy. AUV does not link FFmpeg.
+- **Shared stream encoder**: the Runner opens at most one encoder per stream
+  and **video profile** (codec, largest coded size, bitrate, key frame
+  interval), shared by every `SubscribeVideo` subscriber of that pair. The
+  capture thread hands each new frame to the encoder through a **frame tap**
+  that never waits on subscribers; when the encoder falls behind, its small
+  frame queue keeps the newest frames. A frame whose coded size differs
+  from the encoder's (a resized window) reopens the encoder at the new
+  size, so a new `VideoConfig` and a key chunk follow. Each subscriber has
+  its own bounded
+  queue: one that falls behind receives a **video gap** (`VideoGap`, with a
+  cause: subscriber behind, or encoder error) and resumes at the next key
+  chunk, which the Runner forces when the natural one is far away. A late
+  joiner replays the cached chunks since the last key chunk when they span
+  at most 1 s, otherwise it forces a key frame; on a static stream the
+  encoder re-encodes its last frame, with that frame's own `FrameTime`, as
+  that key frame. The video is a viewer payload; it is not a capture and
+  carries no `CaptureRef`.
+- **Stream recording** (*provisional*; not run recording): a capture
+  stream recorded as H.264 in fragmented MP4 **segments**
+  (`StartStreamRecording`, `StopStreamRecording`, `GetStreamRecording`).
+  The recording is one more subscriber of the shared stream encoder and
+  holds a stream lease until it stops. It lives under an explicit stream
+  lease, so it ends when its client goes away: the lease the request names,
+  or one the Runner opens for a target (`idle_timeout`, 60 s by default) and
+  `GetStreamRecording` renews. When that lease is closed or expires, the
+  recording stops with an error. `TODO(stream-recording-budget)`: no
+  maximum duration, byte size, disk budget or retention. A segment closes at
+  the first key frame after its duration (60 s by default, 1 s to 1 h), so
+  it starts with an IDR; its media time 0 is a host monotonic
+  `base_time_ns`. A new `VideoConfig` (a resized source) also closes the
+  open segment, because one fMP4 segment carries one coded size; the next
+  segment starts at the new size with its key frame. Each closed segment
+  becomes a trace artifact of the calling Run (`video/mp4`, purpose
+  `auv.stream_recording.segment`); without a traced Run the file stays on the
+  Runner host and the segment's `location` is its `runner_path` instead of
+  an `artifact_uri`. Requests name a recording by `StreamRecordingRef`. An
+  append-only journal and an OS lock per recording let the next Runner
+  truncate an interrupted segment to its last complete fragment.
+  `TODO(stream-recording-recovered-artifacts)`: recovered segments stay on
+  the Runner host.
+- The Background Session **frame stream** (see above) is a session-private
+  read of one window; a capture stream is shared across commands, Runs and
+  consumers.
+
 ## Input Mode
 
 Input mode is a provisional term for the caller's allowed input disturbance

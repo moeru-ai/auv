@@ -111,12 +111,84 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
   return NativeImageCaptureResponse(image_width: Int64(image.width), image_height: Int64(image.height), window_x: 0, window_y: 0, window_width: 0, window_height: 0, rgba_bytes: nativeByteVec(rgba), error_message: nil, recovery_hint: nil)
 }
 
+/// A ScreenCaptureKit window capture target: the resolved `SCWindow`, its
+/// desktop-independent content filter, and a BGRA/sRGB configuration sized to
+/// the window in output pixels.
+///
+/// One-shot screenshots and resident streams share this setup so both size
+/// and filter a window the same way. Callers add mode-specific settings, such
+/// as frame interval or queue depth, to `configuration` before use.
+@available(macOS 14.0, *)
+struct WindowCaptureTarget {
+  let window: SCWindow
+  let filter: SCContentFilter
+  let configuration: SCStreamConfiguration
+}
+
+@available(macOS 14.0, *)
+enum WindowCaptureTargetError: Error {
+  /// `SCShareableContent` did not answer before the deadline.
+  case lookupTimedOut
+  case lookupFailed(Error)
+  case windowNotFound(UInt32)
+}
+
+/// Resolves `windowID` through `SCShareableContent` and builds its capture
+/// target. Blocks the calling thread until the lookup answers or `deadline`
+/// passes.
+// TODO(window-capture-child-windows): `includeChildWindows` (macOS 14.2+) is
+// not set here; setting it would change one-shot output (sheets, popovers,
+// menus). Resident streams set it in `prepare_window_stream`. Set it here too
+// once the owner decides one-shot captures should include child windows.
+@available(macOS 14.0, *)
+func resolveWindowCaptureTarget(
+  windowID: UInt32,
+  logical: Bool,
+  deadline: DispatchTime
+) -> Result<WindowCaptureTarget, WindowCaptureTargetError> {
+  let semaphore = DispatchSemaphore(value: 0)
+  var foundWindow: SCWindow?
+  var lookupError: Error?
+  SCShareableContent.getWithCompletionHandler { content, error in
+    lookupError = error
+    foundWindow = content?.windows.first { $0.windowID == windowID }
+    semaphore.signal()
+  }
+  if semaphore.wait(timeout: deadline) == .timedOut {
+    return .failure(.lookupTimedOut)
+  }
+  if let lookupError {
+    return .failure(.lookupFailed(lookupError))
+  }
+  guard let window = foundWindow else {
+    return .failure(.windowNotFound(windowID))
+  }
+
+  let filter = SCContentFilter(desktopIndependentWindow: window)
+  let configuration = SCStreamConfiguration()
+  // NOTICE(window-capture-pixel-scale): SCStreamConfiguration.width/height
+  // are output pixels, while SCWindow.frame is in points. Passing points
+  // captured Retina windows at 1x while display captures were 2x (measured
+  // 2026-10-07). `pointPixelScale` (macOS 14+) is the backing scale of the
+  // filtered content; see
+  // https://developer.apple.com/documentation/screencapturekit/scshareablecontentinfo.
+  let scale = logical ? 1.0 : CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
+  configuration.width = max(1, Int((window.frame.width * scale).rounded()))
+  configuration.height = max(1, Int((window.frame.height * scale).rounded()))
+  configuration.pixelFormat = kCVPixelFormatType_32BGRA
+  configuration.colorSpaceName = CGColorSpace.sRGB
+  configuration.showsCursor = false
+  return .success(WindowCaptureTarget(window: window, filter: filter, configuration: configuration))
+}
+
 private func nativeCaptureWindowForAuv(
   windowID: UInt32,
   logical: Bool,
   completion: @escaping (CGImage?, CGRect, Error?) -> Void
 ) -> DispatchTimeoutResult {
-  let semaphore = DispatchSemaphore(value: 0)
+  // NOTICE(window-capture-deadline): one 10s budget covers both the content
+  // lookup and the screenshot, as it did before the lookup was shared.
+  let deadline = DispatchTime.now() + .seconds(10)
 
   guard #available(macOS 14.0, *) else {
     completion(nil, .zero, NSError(
@@ -124,68 +196,54 @@ private func nativeCaptureWindowForAuv(
       code: 3,
       userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit screenshot capture requires macOS 14.0 or newer"]
     ))
-    semaphore.signal()
-    return semaphore.wait(timeout: .now() + .seconds(10))
+    return .success
   }
 
-  SCShareableContent.getWithCompletionHandler { content, error in
-    if let error {
-      completion(nil, .zero, error)
+  let target: WindowCaptureTarget
+  switch resolveWindowCaptureTarget(windowID: windowID, logical: logical, deadline: deadline) {
+  case .success(let resolved):
+    target = resolved
+  case .failure(.lookupTimedOut):
+    return .timedOut
+  case .failure(.lookupFailed(let error)):
+    completion(nil, .zero, error)
+    return .success
+  case .failure(.windowNotFound(let missing)):
+    completion(nil, .zero, NSError(
+      domain: "AuvMacosNative.Capture",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "window \(missing) not found"]
+    ))
+    return .success
+  }
+
+  let semaphore = DispatchSemaphore(value: 0)
+  SCScreenshotManager.captureSampleBuffer(
+    contentFilter: target.filter,
+    configuration: target.configuration
+  ) { sampleBuffer, captureError in
+    if let captureError {
+      completion(nil, .zero, captureError)
       semaphore.signal()
       return
     }
-    guard let window = content?.windows.first(where: { $0.windowID == windowID }) else {
+    guard
+      let sampleBuffer,
+      let image = nativeImageFromSampleBuffer(sampleBuffer)
+    else {
       completion(nil, .zero, NSError(
         domain: "AuvMacosNative.Capture",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "window \(windowID) not found"]
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "window capture returned no image sample"]
       ))
       semaphore.signal()
       return
     }
-
-    let filter = SCContentFilter(desktopIndependentWindow: window)
-    let config = SCStreamConfiguration()
-    // NOTICE(window-capture-pixel-scale): SCStreamConfiguration.width/height
-    // are output pixels, while SCWindow.frame is in points. Passing points
-    // captured Retina windows at 1x while display captures were 2x (measured
-    // 2026-10-07). `pointPixelScale` (macOS 14+) is the backing scale of the
-    // filtered content; see
-    // https://developer.apple.com/documentation/screencapturekit/scshareablecontentinfo.
-    let scale = logical ? 1.0 : CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
-    config.width = max(1, Int((window.frame.width * scale).rounded()))
-    config.height = max(1, Int((window.frame.height * scale).rounded()))
-    config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.colorSpaceName = CGColorSpace.sRGB
-    config.showsCursor = false
-
-    SCScreenshotManager.captureSampleBuffer(
-      contentFilter: filter,
-      configuration: config
-    ) { sampleBuffer, captureError in
-      if let captureError {
-        completion(nil, .zero, captureError)
-        semaphore.signal()
-        return
-      }
-      guard
-        let sampleBuffer,
-        let image = nativeImageFromSampleBuffer(sampleBuffer)
-      else {
-        completion(nil, .zero, NSError(
-          domain: "AuvMacosNative.Capture",
-          code: 2,
-          userInfo: [NSLocalizedDescriptionKey: "window capture returned no image sample"]
-        ))
-        semaphore.signal()
-        return
-      }
-      completion(image, window.frame, nil)
-      semaphore.signal()
-    }
+    completion(image, target.window.frame, nil)
+    semaphore.signal()
   }
 
-  return semaphore.wait(timeout: .now() + .seconds(10))
+  return semaphore.wait(timeout: deadline)
 }
 
 func nativeImageFromSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> CGImage? {

@@ -46,6 +46,13 @@ pub enum FrameUpdate {
   Fresh {
     image: image::RgbaImage,
     frame_number: u64,
+    /// The frame's `SystemRelativeTime` (the vblank the compositor targeted), in host
+    /// QueryPerformanceCounter nanoseconds. `None` when WGC did not report it.
+    source_time_ns: Option<i64>,
+    /// When the frame reached AUV's `FrameArrived` handler, on the same clock. The difference to
+    /// `source_time_ns` is the delivery latency; it can be negative when the target vblank is
+    /// still ahead.
+    arrival_time_ns: i64,
   },
   /// No frame has arrived since the previous read: the window looks as it did then. Nothing was
   /// copied.
@@ -105,8 +112,8 @@ mod native {
   use windows::Win32::Foundation::{HWND, POINT};
   use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
   use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
   };
   use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
   use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -180,6 +187,40 @@ mod native {
       Ok(mut lock) => *lock = None,
       Err(e) => *e.into_inner() = None,
     }
+    forget_device_sessions();
+  }
+
+  /// Resets the shared device, as [`reset_d3d_context`] does, only if it reports itself removed
+  /// (`GetDeviceRemovedReason` is not S_OK). Returns whether it reset it.
+  ///
+  /// A device-lost error message alone does not prove that the shared device is lost: the caller
+  /// may still hold a device that another stream or capture already replaced. Resetting then drops
+  /// the fresh device that everything else just reopened on, and an encoder opened on it refuses
+  /// their frames as coming from another device. Callers that saw the same loss reset it once
+  /// between them, because a replacement reports S_OK.
+  pub(crate) fn reset_d3d_context_if_lost() -> bool {
+    // SAFETY: a plain query on a live device.
+    let reset = take_lost(&D3D_CONTEXT, |d3d| is_device_lost_reason(unsafe { d3d.device.GetDeviceRemovedReason() }));
+    if reset {
+      forget_device_sessions();
+    }
+    reset
+  }
+
+  /// Empties `slot` if the value in it is lost, and keeps a value that is not. The check runs
+  /// under the write lock, so a value put in after the loss is never emptied by a caller that saw
+  /// the old one.
+  pub(super) fn take_lost<T>(slot: &RwLock<Option<T>>, is_lost: impl FnOnce(&T) -> bool) -> bool {
+    let mut value = slot.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !value.as_ref().is_some_and(is_lost) {
+      return false;
+    }
+    *value = None;
+    true
+  }
+
+  /// Drops the cached sessions and health samples, which live on the device being reset.
+  fn forget_device_sessions() {
     match ACTIVE_SESSION.lock() {
       Ok(mut session) => *session = None,
       Err(e) => *e.into_inner() = None,
@@ -252,27 +293,67 @@ mod native {
     Ok(arc)
   }
 
+  /// A device of its own, made exactly as the process device is, for encoder tests.
+  ///
+  /// It skips the input-desktop attach of [`get_or_init_d3d_context`]: a D3D11 device and Media
+  /// Foundation need no desktop, so the encoder tests also run from an SSH session (session 0).
+  #[cfg(test)]
+  pub(crate) fn create_test_d3d_context() -> DriverResult<Arc<D3dContext>> {
+    keep_mta_alive()?;
+    create_d3d_context().map(Arc::new)
+  }
+
   fn create_d3d_context() -> DriverResult<D3dContext> {
     unsafe {
       let mut d3d11_device: Option<ID3D11Device> = None;
       let mut d3d11_context: Option<ID3D11DeviceContext> = None;
       let mut feature_level = D3D_FEATURE_LEVEL_11_0;
 
-      D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        7,
-        Some(&mut d3d11_device),
-        Some(&mut feature_level),
-        Some(&mut d3d11_context),
-      )
-      .map_err(|e| backend(format!("D3D11CreateDevice failed: {e}")))?;
+      // Video support lets a Media Foundation hardware encoder convert frames with the D3D11
+      // video processor on this same device, so stream frames need no cross-device copy. A driver
+      // without it still captures, so retry without the flag; the stream encoder then refuses to
+      // open (`video_encoder.rs`).
+      let mut create = |flags| {
+        D3D11CreateDevice(
+          None,
+          D3D_DRIVER_TYPE_HARDWARE,
+          None,
+          flags,
+          Some(&[D3D_FEATURE_LEVEL_11_0]),
+          7,
+          Some(&mut d3d11_device),
+          Some(&mut feature_level),
+          Some(&mut d3d11_context),
+        )
+      };
+      create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+        .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+        .map_err(|e| backend(format!("D3D11CreateDevice failed: {e}")))?;
 
       let d3d_device = d3d11_device.ok_or_else(|| backend("D3D11 device was None"))?;
       let d3d_context = d3d11_context.ok_or_else(|| backend("D3D11 context was None"))?;
+
+      // NOTICE: the immediate context is used from threads that AUV does not schedule. WGC
+      // free-threaded frame pools call `FrameArrived` on their own thread-pool threads (AUV's copy
+      // there takes `D3dContext::context`'s mutex), and a Media Foundation encoder reached through
+      // `IMFDXGIDeviceManager` uses this device's immediate context on its own worker threads,
+      // where that mutex cannot reach. MF requires a multithread-protected device for that
+      // (`IMFDXGIDeviceManager::ResetDevice` documentation); D3D11 then serializes every
+      // immediate-context call internally. AUV's own calls still take the mutex, which also keeps
+      // `Map`/`Unmap` pairs together.
+      // `ID3D11Multithread` is the D3D11.4 form of `ID3D10Multithread` and is exposed by the
+      // immediate context, not the device:
+      // `https://learn.microsoft.com/windows/win32/api/d3d11_4/nn-d3d11_4-id3d11multithread`.
+      // Removal condition: encoders get their own device and frames cross devices through shared
+      // textures.
+      let multithread = d3d_context
+        .cast::<ID3D11Multithread>()
+        .map_err(|error| backend(format!("D3D11 immediate context has no multithread protection: {error}")))?;
+      // Set returns the previous setting; false is not a failure.
+      let _ = multithread.SetMultithreadProtected(true);
+      if !multithread.GetMultithreadProtected().as_bool() {
+        return Err(backend("D3D11 immediate context multithread protection could not be enabled"));
+      }
 
       let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| backend(format!("failed to cast ID3D11Device to IDXGIDevice: {e}")))?;
 
@@ -978,8 +1059,29 @@ mod native {
 #[path = "wgc_stream.rs"]
 mod stream;
 
+// The stream's frame clock and texture recycling rule, unit tested on every OS.
+#[path = "wgc_stream_policy.rs"]
+mod stream_policy;
+
 #[cfg(target_os = "windows")]
 pub use stream::FrameStream;
+// What a resident capture stream (`crate::capture_stream`) needs from the stream; the stream
+// itself depends only on its policy, so the two modules do not depend on each other.
+#[cfg(target_os = "windows")]
+pub(crate) use stream::NewestFrame;
+#[cfg(target_os = "windows")]
+pub(crate) use stream_policy::Wake;
+// Device-loss recovery for resident streams (`crate::capture_stream`).
+#[cfg(target_os = "windows")]
+pub(crate) use native::is_device_lost_error_msg;
+
+// Media Foundation H.264 encoding of resident stream frames, on the device the streams copy
+// frames into. Its frame timeline and in-flight bookkeeping are unit tested on every OS.
+#[path = "video_encoder.rs"]
+mod video_encoder;
+
+#[cfg(target_os = "windows")]
+pub(crate) use video_encoder::open as open_video_encoder;
 
 /// Captures a target window using Windows.Graphics.Capture.
 ///
@@ -1526,6 +1628,14 @@ pub fn reset_d3d_context() {
 #[cfg(not(target_os = "windows"))]
 pub fn reset_d3d_context() {}
 
+// Device-loss recovery for resident streams (`crate::capture_stream`): resets only a device that
+// reports itself removed.
+#[cfg(target_os = "windows")]
+pub(crate) use native::reset_d3d_context_if_lost;
+// The shared device itself, so live stream tests can tell whether it was replaced.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use native::get_or_init_d3d_context;
+
 #[cfg(all(test, target_os = "windows"))]
 pub fn health_cache_spawn_count() -> usize {
   native::with_health_state(|s| s.spawn_count)
@@ -1640,6 +1750,38 @@ mod tests {
     assert!(!native::is_d3d_context_initialized());
     let _ = prewarm_wgc().expect("prewarm after direct reset must succeed");
     assert!(native::is_d3d_context_initialized());
+  }
+
+  // ROOT CAUSE:
+  //
+  // If a stream saw a device-lost message, it reset the shared device whether or not that device
+  // was lost, and a minimized window's failed stream did so on every look, because the message
+  // alone was taken as proof.
+  //
+  // Before the fix, a healthy device that other streams and the encoder had just reopened on was
+  // dropped, every 100 ms.
+  // The fix resets only a device that reports itself removed, so one loss resets it once and a
+  // replacement survives every later caller that saw the same loss.
+  #[test]
+  fn only_a_removed_shared_device_is_reset_and_only_once_per_loss() {
+    struct Device {
+      removed: bool,
+    }
+    let slot = std::sync::RwLock::new(Some(Device { removed: false }));
+    assert!(!native::take_lost(&slot, |device| device.removed), "a healthy device was reset");
+    assert!(slot.read().unwrap().is_some());
+
+    slot.write().unwrap().as_mut().unwrap().removed = true;
+    assert!(native::take_lost(&slot, |device| device.removed), "a removed device was kept");
+    assert!(slot.read().unwrap().is_none());
+
+    // Another stream that saw the same loss finds the replacement, which is healthy.
+    *slot.write().unwrap() = Some(Device { removed: false });
+    assert!(!native::take_lost(&slot, |device| device.removed), "the replacement device was reset");
+    assert!(slot.read().unwrap().is_some());
+    // And with nothing cached yet there is nothing to reset.
+    let empty: std::sync::RwLock<Option<Device>> = std::sync::RwLock::new(None);
+    assert!(!native::take_lost(&empty, |_| true));
   }
 
   #[test]

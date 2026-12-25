@@ -41,12 +41,22 @@ thiserror = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard", "screenshot"] }
 async-io = "2"
+drm-fourcc = "2.2"
 evdev = "0.13.2"
 fs2 = "0.4"
 futures-lite = "2"
+glow = "0.18"
+# NOTICE: `dynamic` loads libEGL at run time (no link-time dependency), so a
+# host without EGL builds and runs AUV and only loses DMA-BUF frames.
+khronos-egl = { version = "6", default-features = false, features = ["1_5", "dynamic"] }
 leptess = "0.14"
 libc = "0.2"
-pipewire = "0.10"
+libloading = "0.8"
+# NOTICE: `v0_3_33` (forwarded to libspa) exposes `PropertyFlags::DONT_FIXATE`
+# for the DMA-BUF modifier offer. It only gates pod constants, no linked
+# symbols, and needs PipeWire >= 0.3.33 headers; the Debian 12 release baseline
+# and its bundled libpipewire are 0.3.65.
+pipewire = { version = "0.10", features = ["v0_3_33"] }
 reis = "0.7.1"
 url = "2"
 wayland-client = "0.31"
@@ -57,4 +67,6 @@ xkbcommon = { version = "0.9", default-features = false }
 zbus = "5.15"
 
 [dev-dependencies]
+# Parses the live encoder tests' H.264 output.
+auv-video = { version = "0.0.45", path = "../auv-video" }
 tempfile = "3"

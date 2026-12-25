@@ -8,6 +8,7 @@ use auv_api_proto::auv::api::driver::v1 as proto;
 use auv_api_proto::auv::api::driver::v1::accessibility_service_server::{AccessibilityService, AccessibilityServiceServer};
 use auv_api_proto::auv::api::driver::v1::application_service_server::{ApplicationService, ApplicationServiceServer};
 use auv_api_proto::auv::api::driver::v1::capture_service_server::{CaptureService, CaptureServiceServer};
+use auv_api_proto::auv::api::driver::v1::capture_stream_service_server::CaptureStreamServiceServer;
 use auv_api_proto::auv::api::driver::v1::display_service_server::{DisplayService, DisplayServiceServer};
 use auv_api_proto::auv::api::driver::v1::frame_buffer_service_server::FrameBufferServiceServer;
 use auv_api_proto::auv::api::driver::v1::input_service_server::{InputService, InputServiceServer};
@@ -22,17 +23,20 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use super::capture_store::{CaptureStore, CaptureStoreOptions, ImageKey, RecognitionKey, RegionKey};
+use super::capture_stream::StreamAnswer;
 
 use auv_driver::{Driver as _, WindowInput as _};
 
 struct LocalDisplayService {
   session: auv_driver::LocalDriverSession,
   captures: CaptureStore,
+  streams: super::capture_stream_service::Service,
 }
 
 struct LocalWindowService {
   session: auv_driver::LocalDriverSession,
   captures: CaptureStore,
+  streams: super::capture_stream_service::Service,
 }
 
 struct LocalCaptureService {
@@ -2011,6 +2015,12 @@ fn stored_capture(captures: &CaptureStore, reference: proto::CaptureRef) -> Resu
   })
 }
 
+// NOTICE(capture-jpeg-quality): quality 85 keeps UI text legible. On
+// macOS captures (2026-10-07) it was 0.2–0.8x the PNG size for UI and
+// ~0.16x for photo-heavy screens; lossless WebP matched it on UI. A
+// request field can follow if callers need another quality.
+const CAPTURE_JPEG_QUALITY: u8 = 85;
+
 /// Crops, bounds and encodes a stored capture's pixels for `GetCaptureImage`.
 fn capture_image_to_proto(
   capture: &auv_driver::Capture,
@@ -2020,19 +2030,27 @@ fn capture_image_to_proto(
 ) -> Result<proto::GetCaptureImageResponse, Status> {
   use auv_api_proto::auv::api::image::v1 as image_proto;
   use image::ImageEncoder as _;
+  use std::borrow::Cow;
   let (width, height) = capture.image.dimensions();
   // Region edges round outward so a crop never loses a partly covered pixel.
   let left = ((region.x * f64::from(width)).floor() as u32).min(width.saturating_sub(1));
   let top = ((region.y * f64::from(height)).floor() as u32).min(height.saturating_sub(1));
   let right = (((region.x + region.width) * f64::from(width)).ceil() as u32).clamp(left + 1, width);
   let bottom = (((region.y + region.height) * f64::from(height)).ceil() as u32).clamp(top + 1, height);
-  let mut pixels = image::imageops::crop_imm(&capture.image, left, top, right - left, bottom - top).to_image();
+  // A full frame can feed the encoders directly. ImageBuffer permits unused
+  // trailing bytes, so only borrow storage that exactly spans the pixels.
+  let full = (left, top, right, bottom) == (0, 0, width, height);
+  let mut pixels = if full && capture.image.as_raw().len() == width as usize * height as usize * 4 {
+    Cow::Borrowed(&capture.image)
+  } else {
+    Cow::Owned(image::imageops::crop_imm(&capture.image, left, top, right - left, bottom - top).to_image())
+  };
   if let Some(max) = max_size.filter(|max| max.width > 0 && max.height > 0) {
     let scale = (f64::from(max.width) / f64::from(pixels.width())).min(f64::from(max.height) / f64::from(pixels.height()));
     if scale < 1.0 {
       let fitted_width = ((f64::from(pixels.width()) * scale).round() as u32).max(1);
       let fitted_height = ((f64::from(pixels.height()) * scale).round() as u32).max(1);
-      pixels = image::imageops::resize(&pixels, fitted_width, fitted_height, image::imageops::FilterType::Triangle);
+      pixels = Cow::Owned(image::imageops::resize(pixels.as_ref(), fitted_width, fitted_height, image::imageops::FilterType::Triangle));
     }
   }
   let (width, height) = pixels.dimensions();
@@ -2046,7 +2064,7 @@ fn capture_image_to_proto(
   };
   match encoding {
     image_proto::ImageEncoding::Unspecified | image_proto::ImageEncoding::Rgba => {
-      Ok(encoded(image_proto::ImageEncoding::Rgba, pixels.into_raw()))
+      Ok(encoded(image_proto::ImageEncoding::Rgba, pixels.into_owned().into_raw()))
     }
     image_proto::ImageEncoding::Png => {
       let mut data = Vec::new();
@@ -2063,14 +2081,26 @@ fn capture_image_to_proto(
       Ok(encoded(image_proto::ImageEncoding::Webp, data))
     }
     image_proto::ImageEncoding::Jpeg => {
-      // NOTICE(capture-jpeg-quality): quality 85 keeps UI text legible. On
-      // macOS captures (2026-10-07) it was 0.2–0.8x the PNG size for UI and
-      // ~0.16x for photo-heavy screens; lossless WebP matched it on UI. A
-      // request field can follow if callers need another quality.
-      let rgb = image::DynamicImage::ImageRgba8(pixels).to_rgb8();
+      #[cfg(feature = "turbojpeg")]
+      {
+        // Borrow the packed RGBA directly. Keep 4:4:4 for colored text and
+        // copy only the compressed bytes into the protobuf-owned buffer.
+        let input = turbojpeg::Image {
+          pixels: pixels.as_raw().as_slice(),
+          width: width as usize,
+          height: height as usize,
+          pitch: width as usize * 4,
+          format: turbojpeg::PixelFormat::RGBA,
+        };
+        match turbojpeg::compress(input, i32::from(CAPTURE_JPEG_QUALITY), turbojpeg::Subsamp::None) {
+          Ok(jpeg) => return Ok(encoded(image_proto::ImageEncoding::Jpeg, jpeg.to_vec())),
+          Err(error) => tracing::warn!(%error, "TurboJPEG failed, retrying with the Rust JPEG encoder"),
+        }
+      }
+      // encode_image discards alpha per block, avoiding a frame-sized RGB copy.
       let mut data = Vec::new();
-      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
-        .write_image(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, CAPTURE_JPEG_QUALITY)
+        .encode_image(pixels.as_ref())
         .map_err(|error| Status::internal(format!("JPEG encoding failed: {error}")))?;
       Ok(encoded(image_proto::ImageEncoding::Jpeg, data))
     }
@@ -2211,12 +2241,20 @@ impl CaptureService for LocalCaptureService {
   }
 }
 
-fn capture_resolution_from_proto(value: i32) -> Result<auv_driver::CaptureResolution, Status> {
+pub(super) fn capture_resolution_from_proto(value: i32) -> Result<auv_driver::CaptureResolution, Status> {
   match proto::CaptureResolution::try_from(value) {
     Ok(proto::CaptureResolution::Unspecified | proto::CaptureResolution::Native) => Ok(auv_driver::CaptureResolution::Native),
     Ok(proto::CaptureResolution::Logical) => Ok(auv_driver::CaptureResolution::Logical),
     Err(_) => Err(Status::invalid_argument("resolution is not a known CaptureResolution")),
   }
+}
+
+/// The caller's bound on the age of a stream frame a capture may answer
+/// with; see "Capture on stream" in `docs/TERMS_AND_CONCEPTS.md`.
+fn max_stream_frame_age_from_proto(age: Option<prost_types::Duration>) -> Result<Option<std::time::Duration>, Status> {
+  age
+    .map(|age| std::time::Duration::try_from(age).map_err(|_| Status::invalid_argument("max_stream_frame_age must be non-negative")))
+    .transpose()
 }
 
 pub(super) fn display_selector_from_proto(selector: Option<proto::DisplaySelector>) -> Result<Option<String>, Status> {
@@ -2303,12 +2341,24 @@ impl WindowService for LocalWindowService {
   async fn capture_window(&self, request: Request<proto::CaptureWindowRequest>) -> Result<Response<proto::CaptureWindowResponse>, Status> {
     let request = request.into_inner();
     let window = resolve_window_ref(&self.session, request.window.ok_or_else(|| Status::invalid_argument("window is required"))?)?;
-    let options = auv_driver::CaptureOptions {
-      resolution: capture_resolution_from_proto(request.resolution)?,
-      ..Default::default()
+    let resolution = capture_resolution_from_proto(request.resolution)?;
+    let max_stream_frame_age = max_stream_frame_age_from_proto(request.max_stream_frame_age)?;
+    // A capture stream of this window answers first; see "Capture on stream"
+    // in docs/TERMS_AND_CONCEPTS.md.
+    let capture = match self.streams.capture_window(&window, resolution, max_stream_frame_age).await {
+      StreamAnswer::Frame(capture) => capture,
+      // No open stream is not a fallback; see `Streams::capture`.
+      unanswered => {
+        let options = auv_driver::CaptureOptions {
+          resolution,
+          ..Default::default()
+        };
+        let capture = self.session.window().capture_with(&window, options).map_err(driver_status)?;
+        let mut capture = stored_capture_to_proto(&self.captures, capture);
+        capture.stream_fallback = unanswered.into_fallback();
+        capture
+      }
     };
-    let capture = self.session.window().capture_with(&window, options).map_err(driver_status)?;
-    let capture = stored_capture_to_proto(&self.captures, capture);
     record_stored_capture(&self.captures, &capture, "auv.driver.window_capture");
     Ok(Response::new(proto::CaptureWindowResponse {
       window: Some(window_to_proto(window)),
@@ -2577,28 +2627,31 @@ fn record_stored_capture(captures: &CaptureStore, frame: &proto::CapturedFrame, 
   }
 }
 
-fn stored_capture_to_proto(captures: &CaptureStore, capture: auv_driver::Capture) -> proto::CapturedFrame {
+pub(super) fn stored_capture_to_proto(captures: &CaptureStore, capture: auv_driver::Capture) -> proto::CapturedFrame {
   let mut frame = capture_metadata_to_proto(&capture);
-  frame.thumbhash = capture_thumbhash(&capture.image);
+  let stored = captures.insert(capture);
+  frame.thumbhash = stored.thumbhash;
   frame.r#ref = Some(proto::CaptureRef {
-    capture_id: captures.insert(capture),
+    capture_id: stored.id,
   });
   frame
 }
 
-/// A ThumbHash of the whole image, or empty for an empty image. ThumbHash
-/// accepts at most 100x100 pixels; an area-averaging downscale keeps the
-/// colors of a large capture.
-fn capture_thumbhash(image: &image::RgbaImage) -> Vec<u8> {
-  let (width, height) = image.dimensions();
-  if width == 0 || height == 0 {
-    return Vec::new();
-  }
-  let scale = (100.0 / f64::from(width.max(height))).min(1.0);
-  let fitted_width = ((f64::from(width) * scale).round() as u32).max(1);
-  let fitted_height = ((f64::from(height) * scale).round() as u32).max(1);
-  let small = image::imageops::thumbnail(image, fitted_width, fitted_height);
-  thumbhash::rgba_to_thumb_hash(fitted_width as usize, fitted_height as usize, small.as_raw())
+/// Stores a capture stream frame (see `CaptureStore::insert_stream_frame`)
+/// and returns its metadata, reference and preview. The stream fields
+/// (`source`, `frame_time`, `stream`) are the caller's.
+pub(super) fn stored_stream_frame_to_proto(
+  captures: &CaptureStore,
+  stream_id: &str,
+  frame: &auv_driver::StreamFrame,
+) -> auv_driver::DriverResult<proto::CapturedFrame> {
+  let stored = captures.insert_stream_frame(stream_id, frame)?;
+  let mut captured = capture_metadata_to_proto(&stored.capture);
+  captured.thumbhash = stored.stored.thumbhash;
+  captured.r#ref = Some(proto::CaptureRef {
+    capture_id: stored.stored.id,
+  });
+  Ok(captured)
 }
 
 fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFrame {
@@ -2619,8 +2672,7 @@ fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFr
       height: capture.image.height(),
     }),
     thumbhash: Vec::new(),
-    // TODO(capture-stream-runner): the Runner capture stream slice answers
-    // captures from open streams and fills these.
+    // Stream captures override these (`capture_stream_service`).
     source: proto::CaptureSource::OneShot as i32,
     frame_time: None,
     stream: None,
@@ -2628,7 +2680,7 @@ fn capture_metadata_to_proto(capture: &auv_driver::Capture) -> proto::CapturedFr
   }
 }
 
-fn driver_status(error: auv_driver::DriverError) -> Status {
+pub(super) fn driver_status(error: auv_driver::DriverError) -> Status {
   let message = error.to_string();
   match error {
     auv_driver::DriverError::InputAction { cause, progress } => {
@@ -2664,19 +2716,30 @@ impl DisplayService for LocalDisplayService {
   ) -> Result<Response<proto::CaptureDisplayResponse>, Status> {
     let request = request.into_inner();
     let display = display_selector_from_proto(request.selector)?;
-    let captured = self
-      .session
-      .display()
-      .capture(auv_driver::CaptureOptions {
-        display,
-        resolution: capture_resolution_from_proto(request.resolution)?,
-        ..Default::default()
-      })
-      .map_err(driver_status)?;
-    let capture = stored_capture_to_proto(&self.captures, captured.capture);
+    let resolution = capture_resolution_from_proto(request.resolution)?;
+    let max_stream_frame_age = max_stream_frame_age_from_proto(request.max_stream_frame_age)?;
+    // A capture stream of this display answers first; see "Capture on stream"
+    // in docs/TERMS_AND_CONCEPTS.md.
+    let (display, capture) = match self.streams.capture_display(display.clone(), resolution, max_stream_frame_age).await {
+      StreamAnswer::Frame(streamed) => streamed,
+      unanswered => {
+        let captured = self
+          .session
+          .display()
+          .capture(auv_driver::CaptureOptions {
+            display,
+            resolution,
+            ..Default::default()
+          })
+          .map_err(driver_status)?;
+        let mut capture = stored_capture_to_proto(&self.captures, captured.capture);
+        capture.stream_fallback = unanswered.into_fallback();
+        (captured.display, capture)
+      }
+    };
     record_stored_capture(&self.captures, &capture, "auv.driver.display_capture");
     Ok(Response::new(proto::CaptureDisplayResponse {
-      display: Some(display_to_proto(captured.display)),
+      display: Some(display_to_proto(display)),
       capture: Some(capture),
     }))
   }
@@ -2774,13 +2837,25 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
       sweeper.sweep();
     }
   });
+  let capture_stream_service = super::capture_stream_service::Service::new(
+    std::sync::Arc::new(session.clone()),
+    super::capture_stream::StreamOptions::default(),
+    captures.clone(),
+    // Open stream recording segments live in the Runner state root, which
+    // outlives one Runner process, so the next Runner's recovery sweep finds
+    // them. A Runner started by hand (no daemon state root) uses the temp
+    // directory.
+    std::env::var_os(super::STATE_ROOT_ENV).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("auv-runner-state")),
+  );
   let display = DisplayServiceServer::new(LocalDisplayService {
     session: session.clone(),
     captures: captures.clone(),
+    streams: capture_stream_service.clone(),
   });
   let window = WindowServiceServer::new(LocalWindowService {
     session: session.clone(),
     captures: captures.clone(),
+    streams: capture_stream_service.clone(),
   });
   let text_recognition = TextServiceServer::new(LocalTextService {
     session: session.clone(),
@@ -2819,6 +2894,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .await;
   health_reporter.set_serving::<WindowServiceServer<LocalWindowService>>().await;
   health_reporter.set_serving::<CaptureServiceServer<LocalCaptureService>>().await;
+  health_reporter.set_serving::<CaptureStreamServiceServer<super::capture_stream_service::Service>>().await;
   health_reporter.set_serving::<FrameBufferServiceServer<super::recent_frames::Service>>().await;
   health_reporter.set_serving::<TextServiceServer<LocalTextService>>().await;
   health_reporter.set_serving::<InputServiceServer<LocalInputService>>().await;
@@ -2836,6 +2912,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     "auv.api.driver.v1.DisplayService",
     "auv.api.driver.v1.WindowService",
     "auv.api.driver.v1.CaptureService",
+    "auv.api.driver.v1.CaptureStreamService",
     "auv.api.driver.v1.FrameBufferService",
     "auv.api.driver.v1.TextService",
     "auv.api.driver.v1.InputService",
@@ -2869,6 +2946,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .add_service(window)
     .add_service(capture)
     .add_service(recent_frames)
+    .add_service(CaptureStreamServiceServer::new(capture_stream_service.clone()))
     .add_service(text_recognition)
     .add_service(input)
     .add_service(permission)
@@ -2880,6 +2958,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .await
     .map_err(|error| format!("Runner transport failed: {error}"));
   let shutdown_result = recent_frames_service.shutdown().await.map_err(|error| format!("recent-frame shutdown failed: {error}"));
+  capture_stream_service.shutdown().await;
   super::recording::finish().await;
   let input_shutdown = tokio::task::spawn_blocking(|| auv_driver::mouse_input::mouse_coordinator().shutdown())
     .await

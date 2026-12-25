@@ -63,6 +63,9 @@ window ([reference](../../docs/ai/references/driver/2026-11-03-windows-dpi-aware
 | `TODO(background-session-wait-for-frame)` | `src/background_session.rs` | A blocking wait for the next frame; callers poll `capture`, which answers `Unchanged` without copying |
 | `TODO(background-session-foreground-grant)` | `src/background_session.rs` | A delivery reports no focus disturbance without observing it; a just-launched process can still take the foreground on its first activation |
 | `TODO(wgc-health-latest-frame)` | `src/wgc.rs` | The separate frozen health sampler still polls a FIFO and wake tokens; it needs its own health-baseline slice |
+| `TODO(mf-encoder-software-fallback)` | `src/video_encoder.rs` | Stream video without a hardware H.264 MFT on the capture adapter; the synchronous software MFT needs its own submit loop |
+| `TODO(mf-encoder-cross-adapter)` | `src/video_encoder.rs` | An encoder on another adapter than the capture device; needs a keyed-mutex shared texture |
+| `TODO(mf-encoder-device-reset)` | `src/video_encoder.rs` | An encoder stays on the device it opened on and refuses frames after a device reset |
 | `TODO(wgc-capture-identity)` | `src/wgc.rs` | Extend the existing handle/size image-cache key with PID and typed window/display identity receipts in a capture-identity slice |
 | `TODO(driver-overlay-windows-window-owner-thread)` | `crates/auv-driver-overlay-windows/src/animator.rs` | A running animator must be the only presenter in its process |
 

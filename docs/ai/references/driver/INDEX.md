@@ -7,7 +7,11 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **88**
+Count: **91**
+
+- [`2026-12-24-linux-pipewire-stream-switches.md`](2026-12-24-linux-pipewire-stream-switches.md): The three environment switches of the Linux PipeWire display stream: `AUV_PIPEWIRE_DMABUF=0` (SHM only), `AUV_EGL_RENDER_NODE` (GPU choice) and `AUV_PIPEWIRE_LOG=1` (negotiation log).
+
+- [`2026-12-24-windows-capture-stream.md`](2026-12-24-windows-capture-stream.md): Resident WGC window streams behind `CaptureStreamCapability`: one stream thread per stream, latest-frame-wins slot, `max_fps` pacing, in-place `Recreate` only for resident streams, session settings, the Media Foundation H.264 stream encoder with its 1080p/4K encode evidence, and the live checks still to run.
 
 - [`2026-11-03-windows-dpi-awareness.md`](2026-11-03-windows-dpi-awareness.md): issue #460 fix: `auv.exe` declares per-monitor-v2 DPI awareness in its manifest, the driver never changes a host's awareness (warns instead), tests and evals opt in; `PrintWindow` bitmap sized at the window DPI; before/after live numbers at 150%.
 
@@ -113,9 +117,9 @@ Count: **88**
 - [`2026-10-20-windows-screen-clicktext.md`](2026-10-20-windows-screen-clicktext.md): Windows local screen OCR click, foreground boundary and owned-receiver evidence.
 - [`2026-10-24-windows-gui-workflow-evidence.md`](2026-10-24-windows-gui-workflow-evidence.md): current per-route Windows workflow evidence, exact OCR point binding, interruption and cleanup repairs, and the recorded initial-capture failure and retry limits.
 
-
 - [`2026-10-26-windows-input-desktop-lifetime.md`](2026-10-26-windows-input-desktop-lifetime.md): Input desktop ownership, pending close retries, native TLS destruction, attachment errors, and lifecycle test evidence.
 - [`2026-10-26-windows-operation-preflight.md`](2026-10-26-windows-operation-preflight.md): Explicit step admission, declared gate thresholds, title changes, timeout limits, and executor test evidence.
+- [`2026-12-24-capture-jpeg-turbojpeg-build-note.md`](2026-12-24-capture-jpeg-turbojpeg-build-note.md): Opt-in `auv-cli` `turbojpeg` feature for Runner JPEG image fetches: encoder parity (Q85, 4:4:4, alpha dropped), fallback to the Rust encoder, build requirements (CMake, NASM on x86), measurements, and the deferred release/CI decision.
 
 ## Related
 

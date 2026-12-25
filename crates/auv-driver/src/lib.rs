@@ -4,6 +4,7 @@ pub use auv_driver_common::*;
 pub use auv_driver_overlay as overlay;
 
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use auv_driver_common::{DriverError, PlatformKind};
@@ -178,6 +179,43 @@ impl DriverSession for LocalDriverSession {
       Self::Macos(session) => session.descriptor(),
       #[cfg(target_os = "windows")]
       Self::Windows(session) => session.descriptor(),
+    }
+  }
+}
+
+impl CaptureStreamCapability for LocalDriverSession {
+  fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    match self {
+      #[cfg(target_os = "linux")]
+      Self::Linux(session) => session.open_window_stream(window, config, sink),
+      #[cfg(target_os = "macos")]
+      Self::Macos(session) => session.open_window_stream(window, config, sink),
+      #[cfg(target_os = "windows")]
+      Self::Windows(session) => session.open_window_stream(window, config, sink),
+    }
+  }
+
+  fn open_display_stream(&self, display: &Display, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    match self {
+      #[cfg(target_os = "linux")]
+      Self::Linux(session) => session.open_display_stream(display, config, sink),
+      #[cfg(target_os = "macos")]
+      Self::Macos(session) => session.open_display_stream(display, config, sink),
+      #[cfg(target_os = "windows")]
+      Self::Windows(session) => session.open_display_stream(display, config, sink),
+    }
+  }
+}
+
+impl VideoEncoderCapability for LocalDriverSession {
+  fn open_video_encoder(&self, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<Box<dyn VideoEncoder>> {
+    match self {
+      #[cfg(target_os = "linux")]
+      Self::Linux(session) => session.open_video_encoder(config, sink),
+      #[cfg(target_os = "macos")]
+      Self::Macos(session) => session.open_video_encoder(config, sink),
+      #[cfg(target_os = "windows")]
+      Self::Windows(session) => session.open_video_encoder(config, sink),
     }
   }
 }

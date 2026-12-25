@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub mod application;
 pub mod capture;
+mod capture_stream;
 pub mod display;
 pub mod error;
 pub mod geometry;
@@ -17,6 +18,7 @@ pub mod scroll_motion;
 pub mod scroll_stream;
 pub mod selector;
 pub mod traits;
+mod video_encoder;
 pub mod vision;
 pub mod window;
 
@@ -26,6 +28,10 @@ pub use application::{
   ApplicationIdKind,
 };
 pub use capture::{Activation, Capture, CaptureOptions, CaptureResolution, DisplayCapture, ImageView, RegionCapture};
+pub use capture_stream::{
+  CaptureStream, CaptureStreamCapability, FramePixels, FrameSink, FrameTime, SourceTimeKind, StreamConfig, StreamFrame, StreamInterruption,
+  host_monotonic_ns,
+};
 pub use display::{Display, ObservedDisplays};
 pub use error::{DriverError, DriverResult};
 pub use geometry::{
@@ -57,6 +63,9 @@ pub use scroll_stream::{
 };
 pub use selector::{App, AppSelector, TextMatcher, WindowSelector};
 pub use traits::{Driver, DriverDescriptor, DriverSession, PlatformKind};
+pub use video_encoder::{
+  EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, VideoCodec, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
+};
 pub use vision::{ImageMatch, ImageMatchResult, OcrMatch, OcrMatches, RecognizedText, TextRecognition, TextRecognitionOptions};
 pub use window::{
   ObservedWindows, Window, WindowDesktop, WindowListFilter, WindowMutationAttempt, WindowMutationCandidate, WindowMutationKind,

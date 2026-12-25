@@ -1838,7 +1838,40 @@ fn stored_capture_carries_a_thumbhash_preview_of_the_whole_image() {
   // ThumbHash stores the aspect ratio coarsely (it decodes 1.6 as 1.75).
   assert!((aspect - 1.6).abs() < 0.2, "aspect {aspect}");
 
-  assert!(capture_thumbhash(&image::RgbaImage::new(0, 0)).is_empty());
+  let empty = stored_capture_to_proto(&CaptureStore::new(CaptureStoreOptions::default()), gradient_capture(0, 0));
+  assert!(empty.thumbhash.is_empty());
+}
+
+#[test]
+#[cfg(not(feature = "turbojpeg"))]
+fn capture_image_jpeg_matches_rgb_encoding_for_odd_dimensions_and_varying_alpha() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+  use image::ImageEncoder as _;
+
+  let mut capture = gradient_capture(31, 13);
+  for (index, byte) in capture.image.as_mut().iter_mut().enumerate() {
+    *byte = (index * 37) as u8;
+  }
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let jpeg = capture_image_to_proto(&capture, full, None, ImageEncoding::Jpeg).unwrap().image.unwrap();
+
+  // The old RGB conversion discarded alpha without compositing against a background.
+  let rgb = image::DynamicImage::ImageRgba8(capture.image).to_rgb8();
+  let mut expected = Vec::new();
+  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, CAPTURE_JPEG_QUALITY)
+    .write_image(rgb.as_raw(), 31, 13, image::ExtendedColorType::Rgb8)
+    .unwrap();
+  assert_eq!(jpeg.data, expected);
+}
+
+#[test]
+fn capture_image_full_rgba_excludes_unused_backing_bytes() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+  let mut capture = gradient_capture(1, 1);
+  capture.image = image::RgbaImage::from_raw(1, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let rgba = capture_image_to_proto(&capture, full, None, ImageEncoding::Rgba).unwrap().image.unwrap();
+  assert_eq!(rgba.data, [1, 2, 3, 4]);
 }
 
 #[test]
@@ -1855,7 +1888,7 @@ fn capture_image_webp_is_lossless() {
 #[test]
 fn unknown_capture_reference_is_not_found_with_a_recapture_hint() {
   let captures = test_capture_store();
-  let stored = captures.insert(gradient_capture(2, 2));
+  let stored = captures.insert(gradient_capture(2, 2)).id;
   assert!(stored_capture(&captures, proto::CaptureRef { capture_id: stored }).is_ok());
 
   let missing = stored_capture(
@@ -2040,7 +2073,7 @@ fn screen_regions_map_into_the_image_and_clip_to_it() {
 async fn fetched_images_are_cached_on_the_capture_except_raw_pixels() {
   use auv_api_proto::auv::api::image::v1 as image_proto;
   let captures = test_capture_store();
-  let id = captures.insert(gradient_capture(10, 4));
+  let id = captures.insert(gradient_capture(10, 4)).id;
   let service = LocalCaptureService {
     captures: captures.clone(),
   };
@@ -2077,4 +2110,35 @@ async fn fetched_images_are_cached_on_the_capture_except_raw_pixels() {
     captures.image(&id, &ImageKey::new(RegionKey::new(None, None), None, image_proto::ImageEncoding::Rgba as i32)).is_none(),
     "raw pixels are not cached a second time"
   );
+}
+
+#[cfg(feature = "turbojpeg")]
+#[test]
+fn capture_jpeg_uses_turbojpeg_444_and_ignores_alpha_for_odd_sized_frames() {
+  use auv_api_proto::auv::api::image::v1::ImageEncoding;
+
+  let mut capture = gradient_capture(31, 13);
+  for (i, pixel) in capture.image.pixels_mut().enumerate() {
+    *pixel = image::Rgba([211, 42, 91, i as u8]);
+  }
+  let full = auv_driver::RelativeRect::new(0.0, 0.0, 1.0, 1.0);
+  let encode = |capture: &auv_driver::Capture| capture_image_to_proto(capture, full, None, ImageEncoding::Jpeg).unwrap().image.unwrap().data;
+  let jpeg = encode(&capture);
+  let input = turbojpeg::Image {
+    pixels: capture.image.as_raw().as_slice(),
+    width: 31,
+    pitch: 31 * 4,
+    height: 13,
+    format: turbojpeg::PixelFormat::RGBA,
+  };
+  assert_eq!(jpeg, turbojpeg::compress(input, i32::from(CAPTURE_JPEG_QUALITY), turbojpeg::Subsamp::None).unwrap().to_vec());
+  let header = turbojpeg::read_header(&jpeg).unwrap();
+  assert_eq!((header.width, header.height), (31, 13));
+  assert_eq!(header.subsamp, turbojpeg::Subsamp::None);
+  let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+  assert!(decoded.pixels().all(|p| p.0[0].abs_diff(211) <= 3 && p.0[1].abs_diff(42) <= 3 && p.0[2].abs_diff(91) <= 3));
+  for pixel in capture.image.pixels_mut() {
+    pixel.0[3] = 255;
+  }
+  assert_eq!(jpeg, encode(&capture));
 }
