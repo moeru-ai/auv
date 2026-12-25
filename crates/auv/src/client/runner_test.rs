@@ -1102,3 +1102,281 @@ fn text_matches_and_screen_rects_click_at_their_center() {
   assert_eq!(PointerTarget::from(&matched), expected);
   assert_eq!(PointerTarget::from(matched.bounds), expected);
 }
+
+/// Records capture stream and display capture requests, and answers
+/// display captures from a stream.
+#[derive(Clone, Default)]
+struct StreamFixture {
+  opens: std::sync::Arc<std::sync::Mutex<Vec<proto::OpenCaptureStreamRequest>>>,
+  closes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+  captures: std::sync::Arc<std::sync::Mutex<Vec<proto::CaptureDisplayRequest>>>,
+}
+
+const FIXTURE_LEASE: &str = "lease-1";
+const FIXTURE_STREAM: &str = "stream-1";
+
+#[tonic::async_trait]
+impl proto::capture_stream_service_server::CaptureStreamService for StreamFixture {
+  type SubscribeFramesStream = tokio_stream::Empty<Result<proto::SubscribeFramesResponse, tonic::Status>>;
+  type SubscribeVideoStream = tokio_stream::Empty<Result<proto::SubscribeVideoResponse, tonic::Status>>;
+
+  async fn open_capture_stream(
+    &self,
+    request: tonic::Request<proto::OpenCaptureStreamRequest>,
+  ) -> Result<tonic::Response<proto::OpenCaptureStreamResponse>, tonic::Status> {
+    self.opens.lock().unwrap().push(request.into_inner());
+    let stream = proto::CaptureStreamRef {
+      stream_id: FIXTURE_STREAM.to_string(),
+    };
+    Ok(tonic::Response::new(proto::OpenCaptureStreamResponse {
+      stream: Some(stream.clone()),
+      lease: Some(proto::StreamLeaseRef {
+        lease_id: FIXTURE_LEASE.to_string(),
+      }),
+      status: Some(proto::StreamStatus {
+        stream: Some(stream),
+        state: proto::StreamState::Opening as i32,
+        reason: String::new(),
+        pixel_size: None,
+      }),
+    }))
+  }
+
+  async fn close_capture_stream(
+    &self,
+    request: tonic::Request<proto::CloseCaptureStreamRequest>,
+  ) -> Result<tonic::Response<proto::CloseCaptureStreamResponse>, tonic::Status> {
+    let lease = request.into_inner().lease.map(|lease| lease.lease_id).unwrap_or_default();
+    let mut closes = self.closes.lock().unwrap();
+    let already_closed = closes.contains(&lease);
+    closes.push(lease.clone());
+    if already_closed || lease != FIXTURE_LEASE {
+      return Err(tonic::Status::not_found(format!("capture stream lease {lease} was not found")));
+    }
+    Ok(tonic::Response::new(proto::CloseCaptureStreamResponse {}))
+  }
+
+  async fn subscribe_frames(
+    &self,
+    _request: tonic::Request<proto::SubscribeFramesRequest>,
+  ) -> Result<tonic::Response<Self::SubscribeFramesStream>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn subscribe_video(
+    &self,
+    _request: tonic::Request<proto::SubscribeVideoRequest>,
+  ) -> Result<tonic::Response<Self::SubscribeVideoStream>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn start_stream_recording(
+    &self,
+    _request: tonic::Request<proto::StartStreamRecordingRequest>,
+  ) -> Result<tonic::Response<proto::StartStreamRecordingResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn stop_stream_recording(
+    &self,
+    _request: tonic::Request<proto::StopStreamRecordingRequest>,
+  ) -> Result<tonic::Response<proto::StopStreamRecordingResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn get_stream_recording(
+    &self,
+    _request: tonic::Request<proto::GetStreamRecordingRequest>,
+  ) -> Result<tonic::Response<proto::GetStreamRecordingResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+}
+
+#[tonic::async_trait]
+impl proto::display_service_server::DisplayService for StreamFixture {
+  async fn list_displays(
+    &self,
+    _request: tonic::Request<proto::ListDisplaysRequest>,
+  ) -> Result<tonic::Response<proto::ListDisplaysResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn capture_display(
+    &self,
+    request: tonic::Request<proto::CaptureDisplayRequest>,
+  ) -> Result<tonic::Response<proto::CaptureDisplayResponse>, tonic::Status> {
+    self.captures.lock().unwrap().push(request.into_inner());
+    let mut capture = large_capture_metadata();
+    capture.source = proto::CaptureSource::Stream as i32;
+    capture.stream = Some(proto::CaptureStreamRef {
+      stream_id: FIXTURE_STREAM.to_string(),
+    });
+    capture.frame_time = Some(proto::FrameTime {
+      source_time_ns: Some(9_007_199_254_740_993),
+      source_kind: proto::SourceTimeKind::PresentTarget as i32,
+      arrival_time_ns: 9_007_199_254_740_995,
+      source_sequence: 42,
+    });
+    Ok(tonic::Response::new(proto::CaptureDisplayResponse {
+      display: Some(proto::Display {
+        display_id: "primary".to_string(),
+        frame: Some(proto::ScreenRect {
+          width: 1280.0,
+          height: 1024.0,
+          ..Default::default()
+        }),
+        ..Default::default()
+      }),
+      capture: Some(capture),
+    }))
+  }
+
+  async fn capture_display_region(
+    &self,
+    _request: tonic::Request<proto::CaptureDisplayRegionRequest>,
+  ) -> Result<tonic::Response<proto::CaptureDisplayRegionResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+
+  async fn find_display_text(
+    &self,
+    _request: tonic::Request<proto::FindDisplayTextRequest>,
+  ) -> Result<tonic::Response<proto::FindDisplayTextResponse>, tonic::Status> {
+    Err(tonic::Status::unimplemented("not used by these tests"))
+  }
+}
+
+async fn serve_stream_fixture() -> (RunnerClient, StreamFixture, tokio::task::JoinHandle<Result<(), tonic::transport::Error>>) {
+  let fixture = StreamFixture::default();
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stream fixture");
+  let address = listener.local_addr().expect("stream fixture address");
+  let served = fixture.clone();
+  let server = tokio::spawn(async move {
+    tonic::transport::Server::builder()
+      .add_service(proto::capture_stream_service_server::CaptureStreamServiceServer::new(served.clone()))
+      .add_service(proto::display_service_server::DisplayServiceServer::new(served))
+      .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+      .await
+  });
+  let grpc = GrpcClient::connect(format!("http://{address}").parse().expect("fixture URI")).await.expect("connect stream fixture");
+  (RunnerClient::new(grpc, route()).expect("runner client"), fixture, server)
+}
+
+#[tokio::test]
+async fn capture_stream_open_sends_the_display_profile_and_returns_the_lease() {
+  let (runner, fixture, server) = serve_stream_fixture().await;
+  let opened = runner
+    .capture_streams()
+    .open(
+      CaptureStreamTarget::Display(None),
+      CaptureStreamOptions {
+        resolution: auv_driver::CaptureResolution::Native,
+        max_fps: Some(30),
+        idle_timeout: Some(std::time::Duration::from_millis(1500)),
+      },
+    )
+    .await
+    .expect("open a display stream lease");
+
+  assert_eq!(opened.lease, StreamLeaseRef::new(FIXTURE_LEASE));
+  assert_eq!(opened.stream, CaptureStreamRef::new(FIXTURE_STREAM));
+  assert_eq!(opened.status.state, StreamState::Opening);
+  assert_eq!(opened.status.pixel_size, None);
+  let request = fixture.opens.lock().unwrap().pop().expect("one open request");
+  assert!(matches!(
+    request.target.and_then(|target| target.target),
+    Some(proto::capture_target::Target::Display(proto::DisplayCaptureTarget { selector: None }))
+  ));
+  let profile = request.profile.expect("stream profile");
+  assert_eq!(profile.resolution, proto::CaptureResolution::Native as i32);
+  assert_eq!(profile.max_fps, Some(30));
+  assert_eq!(
+    request.idle_timeout,
+    Some(prost_types::Duration {
+      seconds: 1,
+      nanos: 500_000_000
+    })
+  );
+  server.abort();
+}
+
+#[tokio::test]
+async fn capture_stream_close_releases_the_lease_and_keeps_not_found_typed() {
+  let (runner, fixture, server) = serve_stream_fixture().await;
+  let lease = StreamLeaseRef::new(FIXTURE_LEASE);
+  runner.capture_streams().close(&lease).await.expect("close the lease");
+  let expired = runner.capture_streams().close(&lease).await.expect_err("a closed lease is gone");
+
+  assert_eq!(expired.client_kind(), Some(crate::error::ClientErrorKind::NotFound));
+  assert_eq!(*fixture.closes.lock().unwrap(), vec![FIXTURE_LEASE.to_string(), FIXTURE_LEASE.to_string()]);
+  server.abort();
+}
+
+#[tokio::test]
+async fn display_capture_sends_the_frame_age_and_maps_stream_provenance() {
+  let (runner, fixture, server) = serve_stream_fixture().await;
+  let capture = runner
+    .displays()
+    .capture_with(
+      None,
+      DisplayCaptureOptions {
+        resolution: auv_driver::CaptureResolution::Native,
+        max_stream_frame_age: Some(std::time::Duration::from_millis(50)),
+      },
+    )
+    .await
+    .expect("stream capture")
+    .capture;
+
+  let request = fixture.captures.lock().unwrap().pop().expect("one capture request");
+  assert_eq!(
+    request.max_stream_frame_age,
+    Some(prost_types::Duration {
+      seconds: 0,
+      nanos: 50_000_000
+    })
+  );
+  assert_eq!(
+    capture.source,
+    CaptureSource::Stream {
+      stream: CaptureStreamRef::new(FIXTURE_STREAM),
+      frame_time: auv_driver::FrameTime {
+        source_time_ns: Some(9_007_199_254_740_993),
+        source_kind: auv_driver::SourceTimeKind::PresentTarget,
+        arrival_time_ns: 9_007_199_254_740_995,
+        source_sequence: 42,
+      },
+    }
+  );
+  assert_eq!(capture.stream_fallback, None);
+  server.abort();
+}
+
+#[test]
+fn runner_capture_projection_reads_one_shot_provenance_and_stream_fallback() {
+  // Runners that predate capture streams send UNSPECIFIED; it reads as one-shot.
+  let legacy = capture::runner_capture_from_proto(large_capture_metadata()).expect("legacy capture");
+  assert_eq!(legacy.source, CaptureSource::OneShot);
+  assert_eq!(legacy.stream_fallback, None);
+
+  let mut stale = large_capture_metadata();
+  stale.source = proto::CaptureSource::OneShot as i32;
+  stale.stream_fallback = Some(proto::StreamFallback {
+    cause: proto::StreamFallbackCause::StaleFrame as i32,
+    detail: "newest frame is 140 ms old".to_string(),
+  });
+  let stale = capture::runner_capture_from_proto(stale).expect("one-shot capture with a fallback");
+  assert_eq!(stale.source, CaptureSource::OneShot);
+  assert_eq!(
+    stale.stream_fallback,
+    Some(StreamFallback {
+      cause: StreamFallbackCause::StaleFrame,
+      detail: "newest frame is 140 ms old".to_string(),
+    })
+  );
+
+  let mut unbound = large_capture_metadata();
+  unbound.source = proto::CaptureSource::Stream as i32;
+  let error = capture::runner_capture_from_proto(unbound).expect_err("a stream capture must name its stream");
+  assert!(matches!(error, CapabilityError::InvalidResponse(_)));
+}
