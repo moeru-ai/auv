@@ -41,9 +41,14 @@ thiserror = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard", "screenshot"] }
 async-io = "2"
+drm-fourcc = "2.2"
 evdev = "0.13.2"
 fs2 = "0.4"
 futures-lite = "2"
+glow = "0.18"
+# NOTICE: `dynamic` loads libEGL at run time (no link-time dependency), so a
+# host without EGL builds and runs AUV and only loses DMA-BUF frames.
+khronos-egl = { version = "6", default-features = false, features = ["1_5", "dynamic"] }
 leptess = "0.14"
 libc = "0.2"
 libloading = "0.8"
