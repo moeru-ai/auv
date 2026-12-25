@@ -8,6 +8,7 @@
 use auv_api_proto::auv::api::driver::v1 as proto;
 use auv_api_proto::auv::api::image::v1 as image_proto;
 
+use super::capture_stream::{CaptureSource, StreamFallback, capture_source_from_proto, stream_fallback_from_proto};
 use super::{CapabilityError, IMAGE_RPC_MESSAGE_SIZE_LIMIT, ImageRegion, RunnerClient, capability_status, position_from_proto, required};
 
 /// Reference to a capture held in the capture store of the Runner that
@@ -45,6 +46,10 @@ pub struct RunnerCapture {
   /// ThumbHash of the whole capture for a blurred preview; empty from a
   /// Runner that predates it.
   pub thumbhash: Vec<u8>,
+  /// One-shot, or the stream frame the capture was answered from.
+  pub source: CaptureSource,
+  /// Set when a stream of the target was open but could not answer.
+  pub stream_fallback: Option<StreamFallback>,
 }
 
 impl auv_driver::Positional for RunnerCapture {
@@ -176,6 +181,7 @@ impl CapturesClient {
 
 /// A Runner capture's reference and metadata; the frame must carry a reference.
 pub(super) fn runner_capture_from_proto(capture: proto::CapturedFrame) -> Result<RunnerCapture, CapabilityError> {
+  let source = capture_source_from_proto(&capture)?;
   let reference = required(capture.r#ref, "CapturedFrame omitted its capture reference")?;
   if reference.capture_id.trim().is_empty() {
     return Err(CapabilityError::InvalidResponse("CapturedFrame has an empty capture reference".into()));
@@ -191,6 +197,8 @@ pub(super) fn runner_capture_from_proto(capture: proto::CapturedFrame) -> Result
     backend: capture.backend,
     fallback_reason: capture.fallback_reason,
     thumbhash: capture.thumbhash,
+    source,
+    stream_fallback: stream_fallback_from_proto(capture.stream_fallback)?,
   })
 }
 

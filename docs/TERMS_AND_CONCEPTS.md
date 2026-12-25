@@ -1723,6 +1723,14 @@ read once. It is not a supported capability yet; backends land per platform
   (`OpenCaptureStream`) expire after an idle timeout (60 s by default, at
   most 1 h); streaming calls hold implicit leases for their lifetime. After
   the last lease is released, a 10 s linger permits reuse.
+- **MCP-owned lease** (*provisional*): `auv mcp serve` opens explicit leases
+  with `capture_stream_open` (the primary display at native resolution, one
+  per Device per server) and releases them with `capture_stream_close` or
+  when the MCP session ends; a killed server's lease ends at its idle
+  timeout. Captures report their `capture_id`, `source` and stream
+  provenance in the shared invoke capture result, and `capture_read_image`
+  is the MCP pixel fetch. See
+  `docs/ai/references/invoke-cli/2026-12-25-mcp-capture-streams-design.md`.
 - **Latest-value slot**: the stream's newest frame, freshness and state.
   Slow consumers skip replaced frames instead of blocking the producer;
   frame subscriptions report the skip count, state changes and, on request,

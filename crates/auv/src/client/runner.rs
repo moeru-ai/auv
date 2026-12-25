@@ -12,9 +12,14 @@ use auv_api_proto::auv::api::driver::v1 as proto;
 use crate::error::ClientError;
 
 mod capture;
+mod capture_stream;
 
 use capture::runner_capture_from_proto;
 pub use capture::{CaptureImage, CaptureImageEncoding, CaptureImageOptions, CaptureRef, CapturesClient, RecognitionSource, RunnerCapture};
+pub use capture_stream::{
+  CaptureSource, CaptureStreamOptions, CaptureStreamRef, CaptureStreamTarget, CaptureStreamsClient, OpenedCaptureStream, StreamFallback,
+  StreamFallbackCause, StreamLeaseRef, StreamState, StreamStatus,
+};
 
 /// Message-size policy for Runner RPCs that carry raw image frames
 /// (`GetCaptureImage`, and `RecognizeText` over a caller-owned image).
@@ -96,6 +101,15 @@ impl From<auv_driver::Rect> for ImageRegion {
   fn from(area: auv_driver::Rect) -> Self {
     Self::Screen(area)
   }
+}
+
+/// How [`DisplaysClient::capture_with`] captures a display.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DisplayCaptureOptions {
+  pub resolution: auv_driver::CaptureResolution,
+  /// Oldest stream frame the capture accepts from an open capture stream;
+  /// `None` takes the Runner default (two frame intervals, at most 100 ms).
+  pub max_stream_frame_age: Option<std::time::Duration>,
 }
 
 /// Selects a display by its canonical driver ID or exact name.
@@ -523,6 +537,13 @@ impl RunnerClient {
     }
   }
 
+  /// Returns leases on the capture streams this Runner owns.
+  pub fn capture_streams(&self) -> CaptureStreamsClient {
+    CaptureStreamsClient {
+      runner: self.clone(),
+    }
+  }
+
   /// Runs OCR on a capture this Runner holds (by reference; no pixels travel)
   /// or on a caller-owned image (pixels are sent).
   pub async fn recognize_text(
@@ -746,23 +767,22 @@ impl DisplaysClient {
 
   /// Captures one selected or primary display at native resolution.
   pub async fn capture(&self, selector: Option<DisplaySelector>) -> Result<auv_driver::DisplayCapture<RunnerCapture>, CapabilityError> {
-    self.capture_with(selector, auv_driver::CaptureResolution::Native).await
+    self.capture_with(selector, DisplayCaptureOptions::default()).await
   }
 
-  /// Captures one selected or primary display at `resolution`.
+  /// Captures one selected or primary display with explicit options. While
+  /// a capture stream of the display at the same resolution is open, the
+  /// capture answers from its newest fresh frame.
   pub async fn capture_with(
     &self,
     selector: Option<DisplaySelector>,
-    resolution: auv_driver::CaptureResolution,
+    options: DisplayCaptureOptions,
   ) -> Result<auv_driver::DisplayCapture<RunnerCapture>, CapabilityError> {
     let response = proto::display_service_client::DisplayServiceClient::new(self.runner.transport()?)
       .capture_display(proto::CaptureDisplayRequest {
         selector: selector.map(display_selector_to_proto),
-        resolution: capture_resolution_to_proto(resolution) as i32,
-        // TODO(capture-stream-client): the typed client does not open capture
-        // streams or set a frame age yet; the Runner's default applies when a
-        // stream is open.
-        max_stream_frame_age: None,
+        resolution: capture_resolution_to_proto(options.resolution) as i32,
+        max_stream_frame_age: options.max_stream_frame_age.map(duration_to_proto).transpose()?,
       })
       .await
       .map_err(capability_status)?
@@ -1023,9 +1043,9 @@ impl WindowClient {
       .capture_window(proto::CaptureWindowRequest {
         window: Some(self.window_ref.clone()),
         resolution: capture_resolution_to_proto(resolution) as i32,
-        // TODO(capture-stream-client): the typed client does not open capture
-        // streams or set a frame age yet; the Runner's default applies when a
-        // stream is open.
+        // TODO(capture-stream-client): window captures do not set a frame age
+        // yet, and the typed client opens display stream leases only; the
+        // Runner's default applies when a window stream is open.
         max_stream_frame_age: None,
       })
       .await

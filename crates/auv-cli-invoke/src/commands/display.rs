@@ -21,8 +21,31 @@ pub fn group() -> CommandGroup {
 }
 
 #[derive(Clone, Debug, Args, serde::Serialize, serde::Deserialize)]
-#[command(after_long_help = "Examples:\n  auv invoke display.capture")]
-struct CaptureDisplayArgs {}
+#[command(after_long_help = "Examples:\n  auv invoke display.capture\n  auv invoke display.capture --max-stream-frame-age-ms 50")]
+pub struct CaptureDisplayArgs {
+  /// Oldest capture stream frame the capture accepts, in milliseconds (0..=10000), while a stream of the display is open. Needs the Runner route; without it the Runner default applies.
+  #[arg(long, value_name = "MS")]
+  #[serde(rename = "max-stream-frame-age-ms", default)]
+  max_stream_frame_age_ms: Option<u64>,
+}
+
+/// NOTICE(display-capture-stream-age-limit): 10 s is a provisional bound; a
+/// stream frame older than that is not "the screen now" for any caller, and
+/// the Runner itself accepts any non-negative age.
+const MAX_STREAM_FRAME_AGE_MS: u64 = 10_000;
+
+impl CaptureDisplayArgs {
+  /// The validated frame age for `CaptureDisplayRequest.max_stream_frame_age`.
+  pub(crate) fn max_stream_frame_age(&self) -> Result<Option<std::time::Duration>, crate::InvokeFailure> {
+    match self.max_stream_frame_age_ms {
+      Some(age) if age > MAX_STREAM_FRAME_AGE_MS => Err(crate::InvokeFailure::new(
+        crate::FailureCode::InvalidInput,
+        format!("display.capture --max-stream-frame-age-ms must be within 0..={MAX_STREAM_FRAME_AGE_MS}"),
+      )),
+      age => Ok(age.map(std::time::Duration::from_millis)),
+    }
+  }
+}
 
 #[invoke_command(
   id = "display.capture",
@@ -32,7 +55,15 @@ struct CaptureDisplayArgs {}
   description = "Capture the primary display with its screenshot-to-logical coordinate contract.",
   input = CaptureDisplayArgs,
 )]
-async fn capture_display(input: InvokeCommandInput, _args: CaptureDisplayArgs) -> InvokeCommandResult {
+async fn capture_display(input: InvokeCommandInput, args: CaptureDisplayArgs) -> crate::InvokeExecutionResult {
+  // This process holds no capture streams, so a frame age cannot take
+  // effect; refuse it instead of silently capturing one-shot.
+  if args.max_stream_frame_age()?.is_some() {
+    return Err(crate::InvokeFailure::new(
+      crate::FailureCode::Unsupported,
+      "display.capture --max-stream-frame-age-ms needs the Runner route, which owns capture streams; run without --no-daemon",
+    ));
+  }
   if input.dry_run {
     return Ok(InvokeCommandOutput::completed());
   }
@@ -60,11 +91,11 @@ async fn capture_display(input: InvokeCommandInput, _args: CaptureDisplayArgs) -
   {
     let session = auv::local::open().map_err(|error| error.to_string())?;
     let (result, artifact) = capture_primary_display_recorded_with_session(&session).await?;
-    display_capture_output(&result.display, super::capture_result(&result.capture), artifact)
+    Ok(display_capture_output(&result.display, super::capture_result(&result.capture), artifact)?)
   }
   #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
   {
-    Err("display.capture is not available on this platform".to_string())
+    Err("display.capture is not available on this platform".to_string().into())
   }
 }
 
@@ -164,6 +195,7 @@ fn display_capture_report(display: &auv_driver::Display, capture: &super::Captur
     InvokeReportField::new("Capture bounds", capture.bounds.report_value()),
     InvokeReportField::new("Pixel size", capture.pixel_size_report()),
     InvokeReportField::new("Scale factor", format!("{:.3}", capture.scale_factor)),
+    InvokeReportField::new("Source", capture.source_report()),
   ];
   if let Some(reason) = capture.fallback_reason {
     fields.push(InvokeReportField::new("Fallback reason", reason));

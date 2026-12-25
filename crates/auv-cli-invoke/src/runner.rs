@@ -296,17 +296,41 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
       .await
       .map_err(|error| step_failure("DisplayService/ListDisplays", error))
       .and_then(|displays| crate::commands::display::list_displays_output(&displays).map_err(Into::into)),
-    "display.capture" => match runner.displays().capture(None).await {
-      Err(error) => Err(step_failure("DisplayService/CaptureDisplay", error)),
-      Ok(capture) => match evidence_pixels(&runner, &capture.capture).await {
-        Err(error) => Err(error),
-        Ok(pixels) => crate::commands::display::recorded_display_capture_output(
-          &capture.display,
-          crate::commands::runner_capture_result(&capture.capture),
-          pixels.as_ref(),
+    "display.capture" => match crate::command::decode_args::<crate::commands::display::CaptureDisplayArgs>(&input)
+      .map_err(|message| crate::InvokeFailure::new(crate::FailureCode::InvalidInput, message))
+      .and_then(|args| args.max_stream_frame_age())
+    {
+      Err(error) => Err(error),
+      Ok(max_stream_frame_age) => match runner
+        .displays()
+        .capture_with(
+          None,
+          auv::client::runner::DisplayCaptureOptions {
+            resolution: auv_driver::CaptureResolution::Native,
+            max_stream_frame_age,
+          },
         )
         .await
-        .map_err(Into::into),
+      {
+        Err(error) => Err(step_failure("DisplayService/CaptureDisplay", error)),
+        // TODO(invoke-runner-capture-evidence-double-record): with recording
+        // on, this fetches the full RGBA frame (about 20 MB for a Retina
+        // display) and encodes a WebP artifact inline for every capture, while
+        // the Runner already records the same capture under this Run
+        // (`record_stored_capture`). Measured in
+        // docs/ai/references/invoke-cli/2026-12-25-mcp-capture-streams-design.md;
+        // change it only with an owner decision on which store owns the
+        // evidence receipt.
+        Ok(capture) => match evidence_pixels(&runner, &capture.capture).await {
+          Err(error) => Err(error),
+          Ok(pixels) => crate::commands::display::recorded_display_capture_output(
+            &capture.display,
+            crate::commands::runner_capture_result(&capture.capture),
+            pixels.as_ref(),
+          )
+          .await
+          .map_err(Into::into),
+        },
       },
     },
     "display.captureRegion" => match selected_screen_region(&input) {

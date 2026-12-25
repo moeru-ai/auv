@@ -2,6 +2,8 @@ use clap::{Args, Subcommand};
 
 #[path = "mcp_image.rs"]
 mod artifact_image;
+#[path = "mcp_capture.rs"]
+mod capture_tools;
 
 /// Expose core AUV capabilities through MCP.
 #[derive(Clone, Debug, Args)]
@@ -167,6 +169,8 @@ mod frontend {
     image_artifacts: Arc<super::artifact_image::ImageArtifacts>,
     /// Shared admission slots for queued or running image workers.
     image_read_slots: Arc<tokio::sync::Semaphore>,
+    /// Capture stream leases this server opened; released at session end.
+    capture_stream_leases: Arc<super::capture_tools::CaptureStreamLeases>,
   }
 
   impl McpServer {
@@ -206,6 +210,7 @@ mod frontend {
         local_runner: false,
         image_artifacts: Arc::new(super::artifact_image::ImageArtifacts::default()),
         image_read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_IMAGE_READS)),
+        capture_stream_leases: Arc::default(),
       })
     }
 
@@ -247,6 +252,24 @@ mod frontend {
 
     pub fn invoke_registry(&self) -> &Arc<InvokeRegistry> {
       &self.invoke_registry
+    }
+
+    /// Releases the capture stream leases this server still holds.
+    async fn release_capture_stream_leases(&self) {
+      super::capture_tools::release_all(&self.capture_stream_leases, self.local_runner).await;
+    }
+  }
+
+  /// Runs one capture tool body, ending it when the MCP request is cancelled.
+  async fn cancellable_capture_tool(
+    tool: &'static str,
+    work: impl Future<Output = Result<CallToolResult, McpError>>,
+  ) -> Result<CallToolResult, McpError> {
+    let cancellation = MCP_REQUEST_CANCELLATION.try_with(Clone::clone).unwrap_or_default();
+    tokio::select! {
+      biased;
+      _ = cancellation.cancelled() => Err(McpError::internal_error(format!("{tool} cancelled"), None)),
+      result = work => result,
     }
   }
 
@@ -582,6 +605,99 @@ mod frontend {
       }
     }
 
+    #[tool(
+      description = "Fetch the pixels of a capture the AUV Runner holds, by the capture_id that invoke display.capture, window.capture or display.captureRegion return in result.capture on the Runner route. \
+        Returns one JPEG (default) or PNG image fitted inside max_width x max_height (each 1..=4096, default 2048), aspect ratio kept, never enlarged, plus JSON with width and height. \
+        Map a returned pixel (px, py) to logical screen coordinates with that capture's bounds: x = bounds.x + px * bounds.width / width, y = bounds.y + py * bounds.height / height. \
+        A capture expires about ten minutes after its last use, or earlier under memory pressure: the call then fails with not_found and you capture again. \
+        Shares the two image read slots with artifact_read_image. Needs the Runner route; under --no-daemon it fails with unsupported."
+    )]
+    async fn capture_read_image(
+      &self,
+      Parameters(req): Parameters<super::capture_tools::CaptureReadImageRequest>,
+    ) -> Result<CallToolResult, McpError> {
+      let options = req.image_options().map_err(invalid_params)?;
+      let selection = self.invoke_selection(req.device_name.clone(), req.device_id.clone())?;
+      let _permit = Arc::clone(&self.image_read_slots)
+        .try_acquire_owned()
+        .map_err(|_| McpError::internal_error("image reader busy; retry after current reads finish", None))?;
+      let capture_id = req.capture_id;
+      cancellable_capture_tool("capture_read_image", async move {
+        let (result, run_id) = super::capture_tools::on_runner(&selection, self.local_runner, |runner| {
+          super::capture_tools::read_capture_image(runner, capture_id, options)
+        })
+        .await;
+        Ok(result.unwrap_or_else(|failure| super::capture_tools::failed("capture_read_image", failure, run_id)))
+      })
+      .await
+    }
+
+    #[tool(
+      description = "Open a lease on a capture stream of the primary display at native resolution on the AUV Runner. \
+        While the lease is open, invoke display.capture answers from the stream's newest frame (result.capture.source is stream) when it is fresh enough; set inputs.max-stream-frame-age-ms to bound its age. \
+        Captures answered from the stream renew the lease; without one for idle_timeout_ms (default 60000, at most 3600000) the Runner ends it and captures become one_shot. \
+        One lease per Device per server; the server releases its leases when the MCP session ends. Fails with unsupported under --no-daemon or where the Runner has no display stream backend."
+    )]
+    async fn capture_stream_open(
+      &self,
+      Parameters(req): Parameters<super::capture_tools::CaptureStreamOpenRequest>,
+    ) -> Result<CallToolResult, McpError> {
+      let options = req.stream_options().map_err(invalid_params)?;
+      let selection = self.invoke_selection(req.device_name, req.device_id)?;
+      cancellable_capture_tool("capture_stream_open", async move {
+        let reservation = match self.capture_stream_leases.reserve(&selection) {
+          Ok(reservation) => reservation,
+          Err(failure) => return Ok(super::capture_tools::failed("capture_stream_open", failure, None)),
+        };
+        let (result, run_id) = super::capture_tools::on_runner(&selection, self.local_runner, |runner| async move {
+          runner.capture_streams().open(auv::client::runner::CaptureStreamTarget::Display(None), options).await.map_err(Into::into)
+        })
+        .await;
+        Ok(match result {
+          Ok(opened) => {
+            reservation.commit(opened.lease.id(), opened.stream.id());
+            CallToolResult::structured(super::capture_tools::opened_stream_result(&opened, run_id.as_deref()))
+          }
+          Err(failure) => super::capture_tools::failed("capture_stream_open", failure, run_id),
+        })
+      })
+      .await
+    }
+
+    #[tool(
+      description = "Release a capture stream lease that capture_stream_open returned on this server instance. \
+        The stream stops shortly after its last lease ends. A lease the Runner already ended fails with not_found and is forgotten."
+    )]
+    async fn capture_stream_close(
+      &self,
+      Parameters(req): Parameters<super::capture_tools::CaptureStreamCloseRequest>,
+    ) -> Result<CallToolResult, McpError> {
+      let Some(lease) = self.capture_stream_leases.get(&req.lease_id) else {
+        let failure = auv_cli_invoke::InvokeFailure::new(
+          auv_cli_invoke::FailureCode::NotFound,
+          format!("capture stream lease {} was not opened by this server or was already closed", req.lease_id),
+        );
+        return Ok(super::capture_tools::failed("capture_stream_close", failure, None));
+      };
+      cancellable_capture_tool("capture_stream_close", async move {
+        let (result, run_id) = super::capture_tools::close_lease(&req.lease_id, &lease, self.local_runner).await;
+        // A lease the Runner no longer knows is gone either way.
+        if result.is_ok() || result.as_ref().is_err_and(|failure| failure.code == auv_cli_invoke::FailureCode::NotFound) {
+          self.capture_stream_leases.remove(&req.lease_id);
+        }
+        Ok(match result {
+          Ok(()) => CallToolResult::structured(serde_json::json!({
+            "status": "completed",
+            "run_id": run_id,
+            "lease_id": req.lease_id,
+            "stream_id": lease.stream_id,
+          })),
+          Err(failure) => super::capture_tools::failed("capture_stream_close", failure, run_id),
+        })
+      })
+      .await
+    }
+
     /// Triggering workflow: MCP `tools/call` for `device_list_user_sessions` reaches this
     /// handler through `tool_router`, then calls `Devices::list_user_sessions` on
     /// the selected Device client.
@@ -788,6 +904,8 @@ mod frontend {
         instructions: Some(
           "MCP exposes explicit AUV invoke commands, mode-aware operation runs (op_run) and typed Device unlock tools. \
            Read returned image receipts with artifact_read_image, using run_id and artifact_id from artifacts[].uri. \
+           Captures made on the Runner route also return result.capture.capture_id: fetch bounded pixels with capture_read_image. \
+           capture_stream_open holds a primary display capture stream so display.capture answers from its newest frame. \
            file_path refers to the server filesystem. Invoke serves trusted clients with the server's filesystem permissions. \
            project_root sets defaults and does not confine explicit paths. No planner or NL parsing is present."
             .into(),
@@ -1201,8 +1319,13 @@ mod frontend {
   }
 
   async fn serve_server(server: McpServer) -> Result<(), String> {
+    // Clones share the lease registry, so this one can release what the
+    // served instance opened once the client goes away.
+    let session = server.clone();
     let service = server.serve(stdio()).await.map_err(|error| format!("failed to serve MCP stdio transport: {error}"))?;
-    service.waiting().await.map(|_| ()).map_err(|error| format!("mcp stdio server exited with error: {error}"))
+    let served = service.waiting().await.map(|_| ()).map_err(|error| format!("mcp stdio server exited with error: {error}"));
+    session.release_capture_stream_leases().await;
+    served
   }
 
   #[cfg(test)]

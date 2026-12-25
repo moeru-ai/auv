@@ -1581,3 +1581,86 @@ async fn invoke_over_mcp_rejects_unknown_top_level_arguments_before_dispatch() {
   client.cancel().await.unwrap();
   server_handle.await.unwrap().unwrap();
 }
+
+async fn call_tool(server: McpServer, name: &'static str, arguments: serde_json::Value) -> Result<rmcp::model::CallToolResult, rmcp::ServiceError> {
+  let (server_transport, client_transport) = tokio::io::duplex(65_536);
+  tokio::spawn(async move {
+    let service = server.serve(server_transport).await?;
+    service.waiting().await?;
+    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+  });
+  let client = TestClient.serve(client_transport).await.unwrap();
+  client
+    .call_tool(CallToolRequestParam {
+      name: name.into(),
+      arguments: arguments.as_object().cloned(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn capture_tools_are_listed_with_closed_schemas() {
+  let server = McpServer::new(std::path::PathBuf::from(".")).unwrap();
+  let (server_transport, client_transport) = tokio::io::duplex(65_536);
+  tokio::spawn(async move {
+    let service = server.serve(server_transport).await.unwrap();
+    service.waiting().await.unwrap();
+  });
+  let client = TestClient.serve(client_transport).await.unwrap();
+  let tools = client.list_all_tools().await.unwrap();
+  let expected = [
+    ("capture_read_image", vec!["capture_id", "device_id", "device_name", "format", "max_height", "max_width"]),
+    ("capture_stream_open", vec!["device_id", "device_name", "idle_timeout_ms", "max_fps"]),
+    ("capture_stream_close", vec!["lease_id"]),
+  ];
+  for (name, properties) in expected {
+    let tool = tools.iter().find(|tool| tool.name == name).unwrap_or_else(|| panic!("{name} must be listed"));
+    let schema = serde_json::to_value(&tool.input_schema).unwrap();
+    assert_eq!(schema["additionalProperties"], false, "{name}");
+    assert_eq!(schema["properties"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), properties, "{name}");
+  }
+}
+
+// The direct route (`--no-daemon`, or an embedder) has no Runner, so it holds
+// no captures and no stream registry: capture tools fail typed instead of
+// capturing one-shot behind the client's back.
+#[tokio::test]
+async fn capture_tools_on_the_direct_route_fail_unsupported_without_a_daemon() {
+  for (name, arguments) in [
+    ("capture_stream_open", serde_json::json!({})),
+    ("capture_read_image", serde_json::json!({ "capture_id": "cap-1" })),
+  ] {
+    let server = McpServer::new(std::path::PathBuf::from(".")).unwrap().with_local_runner(false);
+    let result = call_tool(server, name, arguments).await.expect("a typed tool error, not a protocol error");
+    assert_eq!(result.is_error, Some(true), "{name}");
+    let failure = result.structured_content.expect("structured failure");
+    assert_eq!(failure["status"], "failed", "{name}");
+    assert_eq!(failure["failure_details"]["code"], "unsupported", "{name}: {failure}");
+  }
+}
+
+#[tokio::test]
+async fn capture_stream_close_refuses_leases_this_server_did_not_open() {
+  let server = McpServer::new(std::path::PathBuf::from(".")).unwrap().with_local_runner(true);
+  let result = call_tool(server, "capture_stream_close", serde_json::json!({ "lease_id": "lease-elsewhere" })).await.unwrap();
+  let failure = result.structured_content.expect("structured failure");
+  assert_eq!(result.is_error, Some(true));
+  assert_eq!(failure["failure_details"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn capture_tool_arguments_are_rejected_before_dispatch() {
+  for (name, arguments) in [
+    ("capture_read_image", serde_json::json!({ "capture_id": "cap-1", "max_width": 5000 })),
+    ("capture_read_image", serde_json::json!({ "capture_id": "cap-1", "format": "webp" })),
+    ("capture_read_image", serde_json::json!({ "capture_id": "cap-1", "file_path": "/tmp/x" })),
+    ("capture_stream_open", serde_json::json!({ "max_fps": 0 })),
+    ("capture_stream_open", serde_json::json!({ "target": "window" })),
+  ] {
+    let server = McpServer::new(std::path::PathBuf::from(".")).unwrap().with_local_runner(true);
+    match call_tool(server, name, arguments.clone()).await {
+      Err(rmcp::service::ServiceError::McpError(error)) => assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{name} {arguments}"),
+      other => panic!("{name} {arguments} must fail with INVALID_PARAMS, got {other:?}"),
+    }
+  }
+}

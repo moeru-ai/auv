@@ -25,6 +25,7 @@ auv-driver = { version = "0.0.45", path = "../auv-driver" }
 auv-media-macos = { version = "0.0.45", path = "../auv-media-macos" }
 auv-scan = { version = "0.0.45", path = "../auv-scan" }
 auv-tracing = { version = "0.0.45", path = "../auv-tracing", features = ["image"] }
+base64 = "0.22"
 anstream = "1"
 anstyle = "1"
 clap = { version = "4.5", features = ["derive"] }
