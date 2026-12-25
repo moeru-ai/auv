@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **93**
+Count: **94**
+
+- [`2026-12-25-macos-capture-stream.md`](2026-12-25-macos-capture-stream.md): macOS ScreenCaptureKit window and display streams on one native path: display frame geometry (bounds, screen origin, backing scale, `PresentTarget` times), the logical-stream `contentScale` fix, deferrals, live fps and frame-age evidence on a three-display Mac, and the MCP lease end-to-end run on a throwaway merge.
 
 - [`2026-12-24-linux-window-capture-stream.md`](2026-12-24-linux-window-capture-stream.md): Linux window capture streams: Sway 1.12+ only, bound from the AT-SPI window's pid and title to the Sway view's toplevel identifier, captured over `ext-image-copy-capture-v1` into SHM frames; GNOME, KDE and other compositors `Unsupported` with markers; live fps and frame-age evidence.
 
