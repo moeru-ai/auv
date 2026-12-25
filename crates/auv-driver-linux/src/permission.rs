@@ -231,14 +231,24 @@ fn probe_wayland_protocols() -> (PortalInterfaceProbe, PortalInterfaceProbe) {
     }
   };
   let list = globals.contents().clone_list();
-  let has_seat = list.iter().any(|global| global.interface == "wl_seat");
+  let pairs: Vec<(&str, u32)> = list.iter().map(|global| (global.interface.as_str(), global.version)).collect();
+  classify_wayland_globals(&pairs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_wayland_globals(globals: &[(&str, u32)]) -> (PortalInterfaceProbe, PortalInterfaceProbe) {
+  let has_seat = globals.iter().any(|(interface, _)| *interface == "wl_seat");
   let pointer_version =
-    list.iter().filter(|global| global.interface == "zwlr_virtual_pointer_manager_v1").map(|global| global.version).max();
-  let has_keyboard = list.iter().any(|global| global.interface == "zwp_virtual_keyboard_manager_v1");
+    globals.iter().filter(|(interface, _)| *interface == "zwlr_virtual_pointer_manager_v1").map(|(_, version)| *version).max();
+  let has_keyboard = globals.iter().any(|(interface, _)| *interface == "zwp_virtual_keyboard_manager_v1");
+  let has_xdg_output = globals.iter().any(|(interface, _)| *interface == "zxdg_output_manager_v1");
+  let has_output = globals.iter().any(|(interface, _)| *interface == "wl_output");
 
   let virtual_input = if has_seat
     && let Some(version) = pointer_version
     && has_keyboard
+    && has_xdg_output
+    && has_output
   {
     PortalInterfaceProbe {
       available: PermissionStatus::Granted,
@@ -256,6 +266,12 @@ fn probe_wayland_protocols() -> (PortalInterfaceProbe, PortalInterfaceProbe) {
     if !has_keyboard {
       missing.push("zwp_virtual_keyboard_manager_v1");
     }
+    if !has_xdg_output {
+      missing.push("zxdg_output_manager_v1");
+    }
+    if !has_output {
+      missing.push("wl_output");
+    }
     PortalInterfaceProbe {
       available: PermissionStatus::Missing,
       version: None,
@@ -263,11 +279,14 @@ fn probe_wayland_protocols() -> (PortalInterfaceProbe, PortalInterfaceProbe) {
     }
   };
 
-  let screencopy_version = list.iter().filter(|global| global.interface == "zwlr_screencopy_manager_v1").map(|global| global.version).max();
-  let has_shm = list.iter().any(|global| global.interface == "wl_shm");
+  let screencopy_version =
+    globals.iter().filter(|(interface, _)| *interface == "zwlr_screencopy_manager_v1").map(|(_, version)| *version).max();
+  let has_shm = globals.iter().any(|(interface, _)| *interface == "wl_shm");
 
   let screencopy = if let Some(version) = screencopy_version
     && has_shm
+    && has_xdg_output
+    && has_output
   {
     PortalInterfaceProbe {
       available: PermissionStatus::Granted,
@@ -281,6 +300,12 @@ fn probe_wayland_protocols() -> (PortalInterfaceProbe, PortalInterfaceProbe) {
     }
     if !has_shm {
       missing.push("wl_shm");
+    }
+    if !has_xdg_output {
+      missing.push("zxdg_output_manager_v1");
+    }
+    if !has_output {
+      missing.push("wl_output");
     }
     PortalInterfaceProbe {
       available: PermissionStatus::Missing,

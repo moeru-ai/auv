@@ -434,7 +434,14 @@ fn union_rect(rects: &[Rect]) -> Option<Rect> {
   Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
-fn rect_contains_point(rect: Rect, point: Point) -> bool {
+fn rect_contains_point_half_open(rect: Rect, point: Point) -> bool {
+  point.x >= rect.origin.x
+    && point.y >= rect.origin.y
+    && point.x < rect.origin.x + rect.size.width
+    && point.y < rect.origin.y + rect.size.height
+}
+
+fn rect_contains_point_closed(rect: Rect, point: Point) -> bool {
   point.x >= rect.origin.x
     && point.y >= rect.origin.y
     && point.x <= rect.origin.x + rect.size.width
@@ -445,10 +452,14 @@ fn map_point_to_output(rects: &[Rect], point: Point) -> DriverResult<(usize, u32
   if !point.x.is_finite() || !point.y.is_finite() {
     return Err(invalid_input("Wayland pointer target must be finite"));
   }
+  let valid = |rect: &&Rect| rect.size.width > 0.0 && rect.size.height > 0.0;
+  // Prefer half-open bounds [min, max) so shared multi-monitor edges route to the
+  // adjacent output's origin; fall back to closed bounds [min, max] for outer edges.
   let (index, rect) = rects
     .iter()
     .enumerate()
-    .find(|(_, rect)| rect.size.width > 0.0 && rect.size.height > 0.0 && rect_contains_point(**rect, point))
+    .find(|(_, rect)| valid(rect) && rect_contains_point_half_open(**rect, point))
+    .or_else(|| rects.iter().enumerate().find(|(_, rect)| valid(rect) && rect_contains_point_closed(**rect, point)))
     .ok_or_else(|| invalid_input(format!("no Wayland output contains point {point:?}")))?;
   let nx = ((point.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
   let ny = ((point.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
@@ -491,5 +502,27 @@ mod tests {
     assert!(!update_held_key(&mut held, KeyCode::KEY_A, true));
     assert!(update_held_key(&mut held, KeyCode::KEY_A, false));
     assert!(!update_held_key(&mut held, KeyCode::KEY_A, false));
+  }
+
+  #[test]
+  fn routes_shared_output_edge_to_adjacent_output_origin() {
+    let horizontal = [
+      Rect::new(0.0, 0.0, 1000.0, 1600.0),
+      Rect::new(1000.0, 0.0, 3792.0, 1600.0),
+    ];
+    assert_eq!(map_point_to_output(&horizontal, Point::new(1000.0, 0.0)).unwrap(), (1, 0, 0));
+    assert_eq!(map_point_to_output(&horizontal, Point::new(1000.0, 800.0)).unwrap(), (1, 0, 32_768));
+
+    let vertical = [
+      Rect::new(0.0, 0.0, 1920.0, 1080.0),
+      Rect::new(0.0, 1080.0, 1920.0, 1080.0),
+    ];
+    assert_eq!(map_point_to_output(&vertical, Point::new(960.0, 1080.0)).unwrap(), (1, 32_768, 0));
+
+    let asymmetric = [
+      Rect::new(0.0, 0.0, 1000.0, 1600.0),
+      Rect::new(1000.0, 0.0, 2000.0, 2000.0),
+    ];
+    assert_eq!(map_point_to_output(&asymmetric, Point::new(1000.0, 1600.0)).unwrap(), (1, 0, 52_428));
   }
 }
