@@ -170,6 +170,22 @@ pub fn active_window() -> DriverResult<Option<Window>> {
   Ok(None)
 }
 
+/// The pid of the process that serves `reference`: the owner of its unique
+/// name on the AT-SPI bus. Window listings leave `process_id` empty, so a
+/// caller that must bind a window to its client process asks here.
+///
+/// NOTICE: a sandboxed (Flatpak) application reaches the AT-SPI bus through
+/// a proxy, so the bus reports the proxy's pid; binding by it then finds no
+/// compositor view and fails as not found rather than binding another window.
+pub fn process_id(reference: &ObjectRef) -> DriverResult<u32> {
+  let connection = connect()?;
+  let bus = Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+    .map_err(|error| backend(format!("failed to create AT-SPI bus daemon proxy: {error}")))?;
+  bus
+    .call("GetConnectionUnixProcessID", &(reference.dest.as_str(),))
+    .map_err(|error| backend(format!("failed to read the process of AT-SPI connection {}: {error}", reference.dest)))
+}
+
 pub fn snapshot_window(window: &Window) -> DriverResult<TreeSnapshot> {
   let root = ObjectRef::decode(&window.reference.id)?;
   let connection = connect()?;

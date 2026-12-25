@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **92**
+Count: **93**
+
+- [`2026-12-24-linux-window-capture-stream.md`](2026-12-24-linux-window-capture-stream.md): Linux window capture streams: Sway 1.12+ only, bound from the AT-SPI window's pid and title to the Sway view's toplevel identifier, captured over `ext-image-copy-capture-v1` into SHM frames; GNOME, KDE and other compositors `Unsupported` with markers; live fps and frame-age evidence.
 
 - [`2026-12-24-linux-pipewire-stream-switches.md`](2026-12-24-linux-pipewire-stream-switches.md): The three environment switches of the Linux PipeWire display stream: `AUV_PIPEWIRE_DMABUF=0` (SHM only), `AUV_EGL_RENDER_NODE` (GPU choice) and `AUV_PIPEWIRE_LOG=1` (negotiation log).
 

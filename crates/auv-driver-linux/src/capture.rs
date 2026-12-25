@@ -24,6 +24,10 @@ use crate::native::portal::{ScreenCastFrame, ScreenCastSession};
 use display::{list_targets, resolve_for_region, selected_target_or_none};
 
 mod display;
+mod window_stream;
+
+#[cfg(target_os = "linux")]
+pub(crate) use window_stream::open_window_stream;
 
 #[cfg(target_os = "linux")]
 const PORTAL_CAPTURE_BACKEND: &str = "xdg-desktop-portal.screenshot";
