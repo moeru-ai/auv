@@ -51,7 +51,7 @@ impl VideoEncoderConfig {
 }
 
 /// One encoded access unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EncodedChunk {
   /// An IDR: decodable on its own, with the parameter sets in `data`.
   pub key: bool,
@@ -64,6 +64,20 @@ pub struct EncodedChunk {
   pub encoded_time_ns: i64,
 }
 
+impl std::fmt::Debug for EncodedChunk {
+  // The payload is elided: a key chunk is hundreds of KiB, which would flood
+  // logs that print the chunk.
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("EncodedChunk")
+      .field("key", &self.key)
+      .field("data_len", &self.data.len())
+      .field("time", &self.time)
+      .field("encoded_time_ns", &self.encoded_time_ns)
+      .finish()
+  }
+}
+
 /// Where an encoder delivers. Called on a platform encoder thread; an
 /// implementation must return quickly and must not call back into the
 /// encoder.
@@ -71,7 +85,7 @@ pub trait EncodedSink: Send + Sync {
   fn chunk(&self, chunk: EncodedChunk);
 
   /// The encoder failed a frame; later frames may still succeed.
-  fn failed(&self, reason: String);
+  fn failed(&self, error: DriverError);
 }
 
 /// What a platform encoder is, as reported to viewers.
@@ -89,13 +103,28 @@ pub struct EncoderInfo {
   pub fallback_reason: Option<String>,
 }
 
+/// Whether [`VideoEncoder::encode`] must make a frame a key frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyFrame {
+  /// The encoder decides, from its key frame interval.
+  #[default]
+  Auto,
+  /// An IDR at this frame, for example for a viewer that just joined.
+  Force,
+}
+
 /// An open platform encoder. Dropping it stops the encoder.
+///
+/// TODO(capture-stream-encoder-finish): `finish` takes `&mut self`, so an
+/// `encode` after it is a runtime error. Consuming the box would make it a
+/// compile error, but `Drop` has to run the same shutdown, so every backend
+/// keeps a finished state anyway. Revisit when a backend can drop that state.
 pub trait VideoEncoder: Send {
-  fn info(&self) -> EncoderInfo;
+  fn info(&self) -> &EncoderInfo;
 
   /// Submits one frame. Returns once the platform accepted it; the chunk
-  /// arrives later at the sink. `force_key` asks for an IDR at this frame.
-  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()>;
+  /// arrives later at the sink.
+  fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()>;
 
   /// Emits every submitted frame and stops the encoder.
   fn finish(&mut self) -> DriverResult<()>;

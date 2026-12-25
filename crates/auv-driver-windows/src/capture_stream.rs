@@ -443,7 +443,7 @@ mod native {
         bounds: self.bounds,
         scale_factor,
         origin: Some(Position::in_window(&self.reference, WindowPoint::new(0.0, 0.0))),
-        backend: STREAM_BACKEND.to_string(),
+        backend: STREAM_BACKEND,
         pixels,
       }
     }

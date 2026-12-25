@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use auv_driver::{
-  CaptureStream, CaptureStreamCapability, EncodedChunk, EncodedSink, EncoderInfo, FramePixels, FrameSink, FrameTime, SourceTimeKind,
-  StreamConfig, StreamFrame, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
+  CaptureStream, CaptureStreamCapability, EncodedChunk, EncodedSink, EncoderInfo, FramePixels, FrameSink, FrameTime, KeyFrame,
+  SourceTimeKind, StreamConfig, StreamFrame, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
 };
 use tokio::sync::watch;
 
@@ -159,6 +159,11 @@ impl VideoEncoderCapability for FakeDriver {
       gate: self.encode_gate.clone(),
       failing: self.failing_sequences.lock().unwrap().clone(),
       key_every: self.key_every,
+      info: EncoderInfo {
+        name: "fake.h264".to_string(),
+        hardware: true,
+        fallback_reason: None,
+      },
     }))
   }
 }
@@ -231,7 +236,7 @@ pub(super) fn frame(sequence: u64, arrival_time_ns: i64) -> StreamFrame {
     bounds: auv_driver::Rect::new(10.0, 20.0, 4.0, 2.0),
     scale_factor: 2.0,
     origin: None,
-    backend: "fake.stream".to_string(),
+    backend: "fake.stream",
     pixels: Arc::new(SequencePixels(sequence as u8)),
   }
 }
@@ -250,18 +255,15 @@ struct FakeEncoder {
   gate: Option<Arc<std::sync::Barrier>>,
   failing: Vec<u64>,
   key_every: u64,
+  info: EncoderInfo,
 }
 
 impl VideoEncoder for FakeEncoder {
-  fn info(&self) -> EncoderInfo {
-    EncoderInfo {
-      name: "fake.h264".to_string(),
-      hardware: true,
-      fallback_reason: None,
-    }
+  fn info(&self) -> &EncoderInfo {
+    &self.info
   }
 
-  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> auv_driver::DriverResult<()> {
+  fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> auv_driver::DriverResult<()> {
     if self.encoded == 0
       && let Some(gate) = &self.gate
     {
@@ -273,7 +275,7 @@ impl VideoEncoder for FakeEncoder {
         message: format!("fake failure at frame {}", frame.time.source_sequence),
       });
     }
-    let key = force_key || self.encoded == 0 || (self.key_every > 0 && self.encoded.is_multiple_of(self.key_every));
+    let key = key_frame == KeyFrame::Force || self.encoded == 0 || (self.key_every > 0 && self.encoded.is_multiple_of(self.key_every));
     self.encoded += 1;
     let mut data = Vec::new();
     if key {

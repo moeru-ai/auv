@@ -63,7 +63,9 @@ pub use scroll_stream::{
 };
 pub use selector::{App, AppSelector, TextMatcher, WindowSelector};
 pub use traits::{Driver, DriverDescriptor, DriverSession, PlatformKind};
-pub use video_encoder::{EncodedChunk, EncodedSink, EncoderInfo, VideoCodec, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig};
+pub use video_encoder::{
+  EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, VideoCodec, VideoEncoder, VideoEncoderCapability, VideoEncoderConfig,
+};
 pub use vision::{ImageMatch, ImageMatchResult, OcrMatch, OcrMatches, RecognizedText, TextRecognition, TextRecognitionOptions};
 pub use window::{
   ObservedWindows, Window, WindowDesktop, WindowListFilter, WindowMutationAttempt, WindowMutationCandidate, WindowMutationKind,

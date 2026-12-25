@@ -219,7 +219,7 @@ pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
     bounds,
     scale_factor,
     origin: context.origin.clone(),
-    backend: "macos.screencapturekit.stream".to_string(),
+    backend: "macos.screencapturekit.stream",
     pixels: Arc::new(pixels),
   };
   call_sink(|| context.sink.frame(frame));

@@ -1353,7 +1353,7 @@ impl Worker {
       bounds,
       scale_factor,
       origin: Some(Position::in_screen(ScreenPoint::from(bounds.origin))),
-      backend: backend_name.to_string(),
+      backend: backend_name,
       pixels,
     };
     if held_back {

@@ -15,8 +15,8 @@ impl EncodedSink for Collected {
     self.chunks.lock().unwrap().push(chunk);
   }
 
-  fn failed(&self, reason: String) {
-    self.failures.lock().unwrap().push(reason);
+  fn failed(&self, error: DriverError) {
+    self.failures.lock().unwrap().push(error.to_string());
   }
 }
 
@@ -198,7 +198,7 @@ fn a_panicking_sink_does_not_unwind_into_videotoolbox() {
     fn chunk(&self, _: EncodedChunk) {
       panic!("sink panic");
     }
-    fn failed(&self, _: String) {
+    fn failed(&self, _: DriverError) {
       panic!("sink panic");
     }
   }
@@ -246,15 +246,15 @@ fn frames_from_another_driver_are_invalid_input_and_not_submitted() {
     bounds: Rect::new(0., 0., 1., 1.),
     scale_factor: 1.,
     origin: None,
-    backend: "linux.pipewire.stream".to_string(),
+    backend: "linux.pipewire.stream",
     pixels: Arc::new(ForeignPixels),
   };
-  let error = encoder.encode(&frame, false).unwrap_err();
+  let error = encoder.encode(&frame, KeyFrame::Auto).unwrap_err();
   assert!(matches!(&error, DriverError::InvalidInput { message } if message.contains("linux.pipewire.stream")), "{error:?}");
   assert!(context.pending().is_empty());
   // Finishing an id Swift never opened is a no-op.
   encoder.finish().unwrap();
-  assert!(matches!(encoder.encode(&frame, false), Err(DriverError::FailedPrecondition { .. })));
+  assert!(matches!(encoder.encode(&frame, KeyFrame::Auto), Err(DriverError::FailedPrecondition { .. })));
 }
 
 #[test]

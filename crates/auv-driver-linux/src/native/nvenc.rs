@@ -35,7 +35,7 @@ use std::sync::Arc;
 use auv_driver_common::error::{DriverError, DriverResult};
 use auv_driver_common::geometry::PixelSize;
 use auv_driver_common::{
-  EncodedChunk, EncodedSink, EncoderInfo, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig, host_monotonic_ns,
+  EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig, host_monotonic_ns,
 };
 use libloading::Library;
 
@@ -318,7 +318,7 @@ impl NvencEncoder {
     nvenc_check(unlocked, "nvEncUnlockInputBuffer")
   }
 
-  fn encode_uploaded(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()> {
+  fn encode_uploaded(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()> {
     let api = &self.nvenc.api;
     let mut picture: sys::NV_ENC_PIC_PARAMS = sys::zeroed();
     picture.version = sys::NV_ENC_PIC_PARAMS_VER;
@@ -333,7 +333,7 @@ impl NvencEncoder {
     picture.pictureStruct = sys::NV_ENC_PIC_STRUCT_FRAME;
     picture.inputTimeStamp = self.frame_index;
     picture.frameIdx = self.frame_index as u32;
-    if force_key {
+    if key_frame == KeyFrame::Force {
       picture.encodePicFlags = sys::NV_ENC_PIC_FLAG_FORCEIDR | sys::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     }
     self.frame_index += 1;
@@ -486,14 +486,14 @@ fn configure(
 }
 
 impl VideoEncoder for NvencEncoder {
-  fn info(&self) -> EncoderInfo {
-    self.info.clone()
+  fn info(&self) -> &EncoderInfo {
+    &self.info
   }
 
   /// Encodes one frame. A failure is returned, not also sent to
   /// [`EncodedSink::failed`]: the call is synchronous, so the caller owns
   /// the error.
-  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()> {
+  fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()> {
     if self.finished {
       return Err(backend("the NVENC session has finished"));
     }
@@ -501,7 +501,7 @@ impl VideoEncoder for NvencEncoder {
     // (TODO(linux-nvenc-zero-copy) on the read-back itself).
     let rgba = crate::native::portal::rgba_at(frame.pixels.as_ref(), self.size)?;
     self.context.push()?;
-    let encoded = self.upload(rgba.as_raw()).and_then(|()| self.encode_uploaded(frame, force_key));
+    let encoded = self.upload(rgba.as_raw()).and_then(|()| self.encode_uploaded(frame, key_frame));
     self.context.pop();
     encoded
   }

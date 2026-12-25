@@ -10,7 +10,7 @@ struct NullSink;
 
 impl EncodedSink for NullSink {
   fn chunk(&self, _: EncodedChunk) {}
-  fn failed(&self, _: String) {}
+  fn failed(&self, _: DriverError) {}
 }
 
 #[test]
@@ -56,4 +56,17 @@ fn the_keyframe_interval_counts_whole_frames_at_the_frame_rate() {
 #[test]
 fn the_keyframe_interval_is_never_zero_frames() {
   assert_eq!(config_at(60, 0).keyframe_interval_frames(), 1);
+}
+
+#[test]
+fn chunk_debug_reports_the_payload_size_without_its_bytes() {
+  let chunk = EncodedChunk {
+    key: true,
+    data: vec![0xab; 4096],
+    time: FrameTime::default(),
+    encoded_time_ns: 7,
+  };
+  let debug = format!("{chunk:?}");
+  assert!(debug.contains("data_len: 4096"), "{debug}");
+  assert!(!debug.contains("171"), "the payload bytes leaked into Debug: {debug}");
 }
