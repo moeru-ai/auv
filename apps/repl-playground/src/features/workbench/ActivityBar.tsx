@@ -4,6 +4,7 @@ import { IconButton } from '../../components/IconButton'
 import { session } from '../../runtime/session'
 import { actions, usePlayground } from '../../store'
 import { resetMockDesktop } from '../device/devices'
+import { LiveWindowButton } from './LiveWindowButton'
 
 const THEME_KEY = 'auv-playground:theme'
 
@@ -45,6 +46,7 @@ export function ActivityBar() {
         onClick={() => session.setLive(!live)}
         side="right"
       />
+      <LiveWindowButton />
       <IconButton
         disabled={pins === 0}
         hint={pins === 0 ? 'No pinned cards' : `Close ${pins} pinned card${pins === 1 ? '' : 's'}`}

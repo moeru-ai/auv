@@ -6,6 +6,7 @@ export { AccessibilityService } from '../gen/auv/api/driver/v1/accessibility_pb'
 
 export { ApplicationService } from '../gen/auv/api/driver/v1/application_pb'
 export { CaptureService } from '../gen/auv/api/driver/v1/capture_pb'
+export { CaptureStreamService } from '../gen/auv/api/driver/v1/capture_stream_pb'
 export { DisplayService } from '../gen/auv/api/driver/v1/display_service_pb'
 export { InputService } from '../gen/auv/api/driver/v1/input_pb'
 export { OverlayService } from '../gen/auv/api/driver/v1/overlay_pb'

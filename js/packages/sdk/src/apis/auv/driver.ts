@@ -11,6 +11,7 @@ import type { DurationSchema } from '@bufbuild/protobuf/wkt'
 import type { FocusTextRequestSchema } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import type { ActivateApplicationRequestSchema } from '../../gen/auv/api/driver/v1/application_pb'
 import type { CaptureRefSchema, CaptureResolution, GetCaptureImageRequestSchema, ImageFrameSchema } from '../../gen/auv/api/driver/v1/capture_pb'
+import type { SubscribeFramesResponse, SubscribeVideoResponse } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import type { Display, DisplaySelectorSchema } from '../../gen/auv/api/driver/v1/display_pb'
 import type { LogicalSizeSchema, PositionSchema, ScreenPointSchema, ScreenRectSchema } from '../../gen/auv/api/driver/v1/geometry_pb'
 import type {
@@ -56,6 +57,7 @@ import { PermissionService } from '../../gen/auv/api/driver/macos/v1/permission_
 import { AccessibilityService } from '../../gen/auv/api/driver/v1/accessibility_pb'
 import { ApplicationService } from '../../gen/auv/api/driver/v1/application_pb'
 import { CaptureService } from '../../gen/auv/api/driver/v1/capture_pb'
+import { CaptureStreamService } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import { DisplayService } from '../../gen/auv/api/driver/v1/display_service_pb'
 import { InputPolicy, InputService } from '../../gen/auv/api/driver/v1/input_pb'
 import { OverlayService } from '../../gen/auv/api/driver/v1/overlay_pb'
@@ -146,8 +148,23 @@ export interface RunnerClient {
   readonly captures: {
     image: (capture: CaptureTarget, options?: CaptureImageOptions) => Promise<CaptureImage>
   }
+  /**
+   * EXPERIMENTAL: Runner-owned capture stream leases and frame metadata;
+   * never raw pixels. Fetch a frame's pixels with `captures.image` on its
+   * `CaptureRef`. `subscribeVideo` streams natively encoded H.264 access
+   * units for a live viewer (WebCodecs-ready Annex B, a `config` event before
+   * the first chunk, a `gap` event before a viewer resumes at a key chunk).
+   * TODO(capture-stream-recording): stream recording wrappers land with
+   * their slice.
+   */
+  readonly captureStreams: {
+    close: (request: Init<typeof CaptureStreamService.method.closeCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.closeCaptureStream.output>>
+    open: (request: Init<typeof CaptureStreamService.method.openCaptureStream.input>, options?: OperationOptions) => Promise<Shape<typeof CaptureStreamService.method.openCaptureStream.output>>
+    subscribeFrames: (request: Init<typeof CaptureStreamService.method.subscribeFrames.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeFramesResponse>>
+    subscribeVideo: (request: Init<typeof CaptureStreamService.method.subscribeVideo.input>, options?: OperationOptions) => Promise<AsyncIterable<SubscribeVideoResponse>>
+  }
   readonly displays: {
-    capture: (selector?: Init<typeof DisplaySelectorSchema>, options?: CaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplay.output>>
+    capture: (selector?: Init<typeof DisplaySelectorSchema>, options?: StreamCaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplay.output>>
     captureRegion: (region: Init<typeof ScreenRectSchema>, selector?: Init<typeof DisplaySelectorSchema>, options?: CaptureOptions) => Promise<Shape<typeof DisplayService.method.captureDisplayRegion.output>>
     findText: (selector: Init<typeof DisplaySelectorSchema> | undefined, query: string, options?: FindDisplayTextOptions) => Promise<Shape<typeof DisplayService.method.findDisplayText.output>>
     list: (options?: OperationOptions) => Promise<readonly Display[]>
@@ -275,8 +292,24 @@ export interface ScrollWithStep {
   velocityY?: number
 }
 
+/**
+ * EXPERIMENTAL (*provisional* name): options of a window or display capture,
+ * which answers from an open capture stream of its target and resolution
+ * (see `captureStreams.open`). `maxStreamFrameAge` (milliseconds or a
+ * Duration) is the oldest stream frame the capture accepts; absence lets the
+ * Runner use two frame intervals of the stream, at most 100 ms. An older
+ * frame makes the capture one-shot, and `CapturedFrame.streamFallback` says
+ * why. It is not a fence for "the frame after this input".
+ *
+ * Region captures are always one-shot, so `displays.captureRegion` keeps
+ * `CaptureOptions`.
+ */
+export interface StreamCaptureOptions extends CaptureOptions {
+  maxStreamFrameAge?: Init<typeof DurationSchema>
+}
+
 export interface WindowClient {
-  capture: (options?: CaptureOptions) => Promise<Shape<typeof WindowService.method.captureWindow.output>>
+  capture: (options?: StreamCaptureOptions) => Promise<Shape<typeof WindowService.method.captureWindow.output>>
   /** Clicks in this window; see `PointTarget` for what `target` accepts. */
   click: (target: PointTarget, clickOptions?: Init<typeof ClickOptionsSchema>, options?: OperationOptions) => Promise<Shape<typeof InputService.method.clickPoint.output>>
   findText: (query: string, options?: FindWindowTextOptions) => Promise<Shape<typeof WindowService.method.findWindowText.output>>
@@ -541,7 +574,7 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       return mutationResult(await unary(WindowService.method.setWindowFrame, { ...frame, window: { windowId: id } }, options), 'SetWindowFrame')
     }
     return {
-      capture: ({ resolution, ...options } = {}) => unary(WindowService.method.captureWindow, { resolution, window: { windowId: id } }, options),
+      capture: ({ maxStreamFrameAge, resolution, ...options } = {}) => unary(WindowService.method.captureWindow, { maxStreamFrameAge, resolution, window: { windowId: id } }, options),
       click: (target, clickOptions, options) => unary(InputService.method.clickPoint, {
         options: clickOptions,
         position: positionOf(target, local),
@@ -673,8 +706,14 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
         return response.image
       },
     },
+    captureStreams: {
+      close: (request, options) => unary(CaptureStreamService.method.closeCaptureStream, request, options),
+      open: (request, options) => unary(CaptureStreamService.method.openCaptureStream, request, options),
+      subscribeFrames: (request, options) => serverStream(CaptureStreamService.method.subscribeFrames, request, options),
+      subscribeVideo: (request, options) => serverStream(CaptureStreamService.method.subscribeVideo, request, options),
+    },
     displays: {
-      capture: (selector, { resolution, ...options } = {}) => unary(DisplayService.method.captureDisplay, { resolution, selector }, options),
+      capture: (selector, { maxStreamFrameAge, resolution, ...options } = {}) => unary(DisplayService.method.captureDisplay, { maxStreamFrameAge, resolution, selector }, options),
       captureRegion: (region, selector, { resolution, ...options } = {}) => unary(DisplayService.method.captureDisplayRegion, { region, resolution, selector }, options),
       findText: (selector, query, options = {}) => {
         const { signal, ...request } = options
