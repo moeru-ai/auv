@@ -93,6 +93,9 @@ jobs:
             libxrandr-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libpipewire-0.3-modules \
+            libspa-0.2-modules \
+            pipewire-bin \
             libwayland-dev \
             libxkbcommon-dev \
             libegl-dev \

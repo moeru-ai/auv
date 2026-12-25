@@ -600,6 +600,15 @@ async fn a_recording_started_late_on_a_static_stream_records_the_last_frame() {
   let repeated = next_chunk(&mut probe).await;
   assert!(repeated.key);
   assert_eq!(repeated.time.unwrap().source_sequence, 2);
+  // `probe` subscribed before the recording, so it can wake before the
+  // encoder thread finishes publishing the same chunk to the recording.
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while get(&service, id(&started)).await.unwrap().frames < 1 {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("the recording wrote the repeated key frame");
   let stopped = stop(&service, id(&started)).await.unwrap();
 
   assert!(stopped.error.is_empty(), "{}", stopped.error);
@@ -841,18 +850,29 @@ async fn a_recording_on_a_lease_stops_when_the_lease_is_closed() {
   driver.wait_for_stops(1).await;
 }
 
-#[tokio::test(start_paused = true)]
+// Real time: `stop` and stream close run `spawn_blocking` tasks under a
+// timeout, and Tokio's auto-advancing paused clock can expire `STOP_DEADLINE`
+// before a blocking pool thread finishes.
+#[tokio::test]
 async fn stopping_a_recording_on_a_target_releases_its_stream() {
   let driver = Arc::new(FakeDriver::default());
   let root = scratch();
-  let service = service_recording_into(&driver, root.path());
+  let service = Service::new(
+    Arc::clone(&driver) as Arc<dyn StreamDriver>,
+    StreamOptions {
+      linger: Duration::from_millis(50),
+      ..StreamOptions::default()
+    },
+    CaptureStore::new(CaptureStoreOptions::default()),
+    root.path().to_path_buf(),
+  );
   let started = start(&service, None).await;
 
   let recording = stop(&service, id(&started)).await.unwrap();
 
   assert!(recording.error.is_empty(), "{}", recording.error);
   // Within the linger, not the 60 s default idle timeout of the owned lease.
-  tokio::time::timeout(Duration::from_secs(30), driver.wait_for_stops(1)).await.expect("the stream stops after its linger");
+  tokio::time::timeout(Duration::from_secs(5), driver.wait_for_stops(1)).await.expect("the stream stops after its linger");
 }
 
 #[tokio::test]
