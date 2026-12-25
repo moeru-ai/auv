@@ -639,6 +639,7 @@ dependencies = [
  "auv-media-macos",
  "auv-scan",
  "auv-tracing",
+ "base64 0.22.1",
  "clap",
  "comfy-table",
  "futures-executor",
