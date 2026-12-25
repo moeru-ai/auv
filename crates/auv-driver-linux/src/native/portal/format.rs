@@ -3,6 +3,7 @@
 //! Each builder returns the serialized pod bytes; the caller wraps them with
 //! `Pod::from_bytes` for `connect` or `update_params`.
 
+use drm_fourcc::DrmFourcc;
 use pipewire::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::video::VideoFormat;
@@ -24,17 +25,16 @@ const SHM_FORMATS: [VideoFormat; 7] = [
 /// SPA video format -> DRM fourcc of the 32-bit formats mutter and wlroots
 /// export as DMA-BUF (`drm_fourcc.h`: `XR24` is `DRM_FORMAT_XRGB8888`, whose
 /// little-endian byte order is SPA `BGRx`).
+///
+/// TODO(linux-dmabuf-fourcc-type): the table keeps raw `u32` fourccs, not
+/// `DrmFourcc`, because `GpuCopier`, the rejected-modifier set and the PipeWire
+/// tests key on them; switch together with those consumers.
 pub(super) const DMABUF_FORMATS: [(VideoFormat, u32); 4] = [
-  (VideoFormat::BGRx, fourcc(b"XR24")),
-  (VideoFormat::BGRA, fourcc(b"AR24")),
-  (VideoFormat::RGBx, fourcc(b"XB24")),
-  (VideoFormat::RGBA, fourcc(b"AB24")),
+  (VideoFormat::BGRx, DrmFourcc::Xrgb8888 as u32),
+  (VideoFormat::BGRA, DrmFourcc::Argb8888 as u32),
+  (VideoFormat::RGBx, DrmFourcc::Xbgr8888 as u32),
+  (VideoFormat::RGBA, DrmFourcc::Abgr8888 as u32),
 ];
-
-/// DRM fourcc of a format, as `drm_fourcc.h` packs it.
-const fn fourcc(code: &[u8; 4]) -> u32 {
-  u32::from_le_bytes(*code)
-}
 
 /// The EnumFormat for DMA-BUF frames of `format` with any of `modifiers`,
 /// capped at `max_fps` frames per second.
