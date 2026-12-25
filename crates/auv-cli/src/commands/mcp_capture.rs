@@ -149,6 +149,46 @@ impl CaptureStreamOpenRequest {
   }
 }
 
+/// Connects a Runner client for one call on `selection` and returns the
+/// resolved daemon execution context (for implicit-Run finalization) and its
+/// Run ID.
+async fn connect_runner(
+  selection: &RootSelection,
+  local_runner: bool,
+) -> Result<(RunnerClient, crate::commands::plugin::ResolvedExecutionContext, Option<String>), InvokeFailure> {
+  let route = if !selection.is_empty() {
+    InvokeRoute::Selected
+  } else if local_runner {
+    InvokeRoute::LocalRunner
+  } else {
+    // Direct: this process owns no capture store and no stream registry.
+    return Err(InvokeFailure::new(
+      FailureCode::Unsupported,
+      "captures held by a Runner and capture streams need the Runner route; serve MCP without --no-daemon or select a Device",
+    ));
+  };
+  let context = match crate::commands::invoke::resolve_route(route, selection).await {
+    Ok(Some((context, _))) => context,
+    Ok(None) => unreachable!("Runner routes always resolve a daemon context"),
+    Err(failure) => return Err(failure),
+  };
+  let run_id = context.context.run_id.clone();
+  let connected = async {
+    let credential = context.credential.as_ref().map(auv::selection::Credential::expose);
+    let client = auv::Client::from_context_with_credential(context.context.clone(), credential).await?;
+    let run = client.run(Default::default()).await?;
+    run.runner(auv::client::RunnerOptions::default()).await
+  }
+  .await;
+  match connected {
+    Ok(runner) => Ok((runner, context, run_id)),
+    Err(error) => {
+      let _ = context.finish(false).await;
+      Err(error.into())
+    }
+  }
+}
+
 /// Runs one Runner call on the route an `invoke` call with `selection`
 /// would take (see `commands::invoke::invoke_route`), under its own implicit
 /// Run or the selected Run. Returns the result and the daemon Run ID.
@@ -170,34 +210,11 @@ where
   Call: FnOnce(RunnerClient) -> Fut,
   Fut: Future<Output = Result<T, InvokeFailure>>,
 {
-  let route = if !selection.is_empty() {
-    InvokeRoute::Selected
-  } else if local_runner {
-    InvokeRoute::LocalRunner
-  } else {
-    // Direct: this process owns no capture store and no stream registry.
-    return (
-      Err(InvokeFailure::new(
-        FailureCode::Unsupported,
-        "captures held by a Runner and capture streams need the Runner route; serve MCP without --no-daemon or select a Device",
-      )),
-      None,
-    );
-  };
-  let context = match crate::commands::invoke::resolve_route(route, selection).await {
-    Ok(Some((context, _))) => context,
-    Ok(None) => unreachable!("Runner routes always resolve a daemon context"),
+  let (runner, context, run_id) = match connect_runner(selection, local_runner).await {
+    Ok(connected) => connected,
     Err(failure) => return (Err(failure), None),
   };
-  let run_id = context.context.run_id.clone();
-  let result = async {
-    let credential = context.credential.as_ref().map(auv::selection::Credential::expose);
-    let client = auv::Client::from_context_with_credential(context.context.clone(), credential).await?;
-    let run = client.run(Default::default()).await?;
-    let runner = run.runner(auv::client::RunnerOptions::default()).await?;
-    call(runner).await
-  }
-  .await;
+  let result = call(runner).await;
   let finished = context.finish(result.is_ok()).await;
   let result = match (result, finished) {
     (Ok(_), Err(error)) => Err(error.into()),
@@ -213,8 +230,8 @@ pub(super) async fn read_capture_image(
   options: CaptureImageOptions,
 ) -> Result<CallToolResult, InvokeFailure> {
   let image = runner.captures().image(&CaptureRef::new(capture_id.clone()), options).await?;
-  if image.encoding != options.encoding || image.data.is_empty() {
-    return Err(InvokeFailure::new(FailureCode::Backend, "GetCaptureImage returned no image in the requested encoding"));
+  if image.encoding != options.encoding || image.data.is_empty() || image.size.width == 0 || image.size.height == 0 {
+    return Err(InvokeFailure::new(FailureCode::Backend, "GetCaptureImage returned no valid image in the requested encoding"));
   }
   if image.data.len() > super::artifact_image::MAX_OUTPUT_BYTES {
     return Err(InvokeFailure::new(FailureCode::InvalidInput, "encoded image exceeds 8 MiB; request a smaller image"));
@@ -366,6 +383,168 @@ impl CaptureStreamLeases {
 /// resolving it.
 fn device_key(selection: &RootSelection) -> String {
   format!("name={:?};id={:?};run={:?}", selection.device_name.as_deref(), selection.device_id.as_deref(), selection.run_id.as_deref())
+}
+
+/// Best-effort rollback for a lease that was opened on the Runner but could
+/// not be returned to the MCP caller (implicit-Run finalization failed or the
+/// request was cancelled).
+async fn rollback_opened_lease(runner: &RunnerClient, lease: &auv::client::runner::StreamLeaseRef) {
+  match tokio::time::timeout(LEASE_RELEASE_TIMEOUT, runner.capture_streams().close(lease)).await {
+    Ok(Ok(())) => {}
+    Ok(Err(error)) => eprintln!("warning: failed to roll back capture stream lease {}: {error}", lease.id()),
+    Err(_) => eprintln!("warning: rolling back capture stream lease {} timed out; the Runner ends it after its idle timeout", lease.id()),
+  }
+}
+
+/// Opens a primary display stream lease on the Runner route, rolling it back
+/// if finalizing the implicit Run fails or the request is cancelled.
+pub(super) async fn open_stream_lease(
+  leases: &Arc<CaptureStreamLeases>,
+  selection: &RootSelection,
+  local_runner: bool,
+  options: auv::client::runner::CaptureStreamOptions,
+  cancellation: auv_cli_invoke::InvokeCancellation,
+) -> Result<(Result<OpenedCaptureStream, InvokeFailure>, Option<String>), rmcp::ErrorData> {
+  if cancellation.is_cancelled() {
+    return Err(rmcp::ErrorData::internal_error("capture_stream_open cancelled", None));
+  }
+  let reservation = match leases.reserve(selection) {
+    Ok(reservation) => reservation,
+    Err(failure) => return Ok((Err(failure), None)),
+  };
+  let (runner, context, run_id) = tokio::select! {
+    biased;
+    _ = cancellation.cancelled() => {
+      return Err(rmcp::ErrorData::internal_error("capture_stream_open cancelled", None));
+    }
+    connected = connect_runner(selection, local_runner) => match connected {
+      Ok(connected) => connected,
+      Err(failure) => return Ok((Err(failure), None)),
+    },
+  };
+  let result = open_stream_lease_with(reservation, runner, options, cancellation, |succeeded| context.finish(succeeded)).await?;
+  Ok((result, run_id))
+}
+
+/// Opens a primary display stream lease on an already-connected Runner and
+/// finalizes its implicit Run. If finalizing fails or the caller cancels
+/// before receiving `lease_id`, the newly opened Runner lease is closed so it
+/// does not leak.
+pub(super) async fn open_stream_lease_with<Finish, FinishFut>(
+  reservation: LeaseReservation,
+  runner: RunnerClient,
+  options: auv::client::runner::CaptureStreamOptions,
+  cancellation: auv_cli_invoke::InvokeCancellation,
+  finish: Finish,
+) -> Result<Result<OpenedCaptureStream, InvokeFailure>, rmcp::ErrorData>
+where
+  Finish: FnOnce(bool) -> FinishFut + Send + 'static,
+  FinishFut: Future<Output = Result<(), String>> + Send + 'static,
+{
+  if cancellation.is_cancelled() {
+    let _ = finish(false).await;
+    return Err(rmcp::ErrorData::internal_error("capture_stream_open cancelled", None));
+  }
+  let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<(OpenedCaptureStream, LeaseReservation, RunnerClient), InvokeFailure>>();
+  let task_cancel = cancellation.clone();
+  // Spawned so cancelling the MCP waiter never abandons an in-flight
+  // OpenCaptureStream lease or its implicit Run: if cancelled before the
+  // caller receives `lease_id`, the task closes the lease on the Runner and
+  // finalizes the Run before releasing the Device reservation.
+  tokio::spawn(async move {
+    let opened =
+      runner.capture_streams().open(auv::client::runner::CaptureStreamTarget::Display(None), options).await.map_err(InvokeFailure::from);
+    match opened {
+      Err(failure) => {
+        let _ = finish(false).await;
+        let _ = tx.send(Err(failure));
+      }
+      Ok(opened) => {
+        if task_cancel.is_cancelled() {
+          rollback_opened_lease(&runner, &opened.lease).await;
+          let _ = finish(false).await;
+          return;
+        }
+        match finish(true).await {
+          Err(error) => {
+            rollback_opened_lease(&runner, &opened.lease).await;
+            let _ = tx.send(Err(error.into()));
+          }
+          Ok(()) => {
+            if task_cancel.is_cancelled() {
+              rollback_opened_lease(&runner, &opened.lease).await;
+              return;
+            }
+            if let Err(Ok((opened, _reservation, runner))) = tx.send(Ok((opened, reservation, runner))) {
+              rollback_opened_lease(&runner, &opened.lease).await;
+            }
+          }
+        }
+      }
+    }
+  });
+  tokio::select! {
+    biased;
+    _ = cancellation.cancelled() => {
+      if let Ok(Ok((opened, reservation, runner))) = rx.try_recv() {
+        tokio::spawn(async move {
+          let _reservation = reservation;
+          rollback_opened_lease(&runner, &opened.lease).await;
+        });
+      }
+      Err(rmcp::ErrorData::internal_error("capture_stream_open cancelled", None))
+    }
+    outcome = &mut rx => match outcome {
+      Ok(Ok((opened, reservation, _runner))) => {
+        reservation.commit(opened.lease.id(), opened.stream.id());
+        Ok(Ok(opened))
+      }
+      Ok(Err(failure)) => Ok(Err(failure)),
+      Err(_) => Err(rmcp::ErrorData::internal_error("capture_stream_open did not complete", None)),
+    },
+  }
+}
+
+/// Closes a lease on its recorded route and removes it from `leases` as soon
+/// as the Runner accepts the close or reports `NotFound`.
+pub(super) async fn close_stream_lease(
+  leases: &CaptureStreamLeases,
+  lease_id: &str,
+  lease: &OpenLease,
+  local_runner: bool,
+) -> (Result<(), InvokeFailure>, Option<String>) {
+  let (runner, context, run_id) = match connect_runner(&lease.selection, local_runner).await {
+    Ok(connected) => connected,
+    Err(failure) => return (Err(failure), None),
+  };
+  let result = close_stream_lease_with(leases, lease_id, runner, |succeeded| context.finish(succeeded)).await;
+  (result, run_id)
+}
+
+/// Closes a lease on an already-connected Runner and finalizes its implicit
+/// Run. The local lease entry is removed before finalizing the Run so a finish
+/// failure or cancellation cannot leave an already-closed lease wedged.
+pub(super) async fn close_stream_lease_with<Finish, FinishFut>(
+  leases: &CaptureStreamLeases,
+  lease_id: &str,
+  runner: RunnerClient,
+  finish: Finish,
+) -> Result<(), InvokeFailure>
+where
+  Finish: FnOnce(bool) -> FinishFut,
+  FinishFut: Future<Output = Result<(), String>>,
+{
+  let reference = auv::client::runner::StreamLeaseRef::new(lease_id);
+  let result = runner.capture_streams().close(&reference).await.map_err(InvokeFailure::from);
+  // A lease the Runner closed or no longer knows is gone either way.
+  if result.is_ok() || result.as_ref().is_err_and(|failure| failure.code == FailureCode::NotFound) {
+    leases.remove(lease_id);
+  }
+  let finished = finish(result.is_ok()).await;
+  match (result, finished) {
+    (Ok(()), Err(error)) => Err(error.into()),
+    (result, _) => result,
+  }
 }
 
 /// Closes one lease on its own route, within the release limit.
