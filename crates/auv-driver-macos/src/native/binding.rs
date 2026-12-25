@@ -353,11 +353,21 @@ pub(crate) mod ffi {
     recovery_hint: Option<String>,
   }
 
+  // What a capture stream captures; `NativeStreamOpenRequest.target_id`
+  // names it: a `CGWindowID` for `Window`, a `CGDirectDisplayID` for
+  // `Display`. Plain comments: swift-bridge 0.1.59 rejects doc attributes on
+  // shared enums.
+  enum NativeStreamTarget {
+    Window,
+    Display,
+  }
+
   #[swift_bridge(swift_repr = "struct")]
   struct NativeStreamOpenRequest {
     /// Rust-chosen id the native callbacks report frames under.
     stream_id: u64,
-    window_id: i64,
+    target: NativeStreamTarget,
+    target_id: i64,
     /// One pixel per point instead of the backing scale.
     logical: bool,
     max_fps: u32,
@@ -369,11 +379,15 @@ pub(crate) mod ffi {
   struct NativeStreamOpenResponse {
     pixel_width: i64,
     pixel_height: i64,
-    // Window frame in points when the stream opened (`SCWindow.frame`).
-    window_x: f64,
-    window_y: f64,
-    window_width: f64,
-    window_height: f64,
+    // Target frame in global points when the stream opened: `SCWindow.frame`
+    // or `SCDisplay.frame`.
+    frame_x: f64,
+    frame_y: f64,
+    frame_width: f64,
+    frame_height: f64,
+    /// Backing pixels per point of the target (`pointPixelScale`), also for
+    /// a logical stream.
+    point_pixel_scale: f64,
     error_message: Option<String>,
     recovery_hint: Option<String>,
   }
@@ -391,8 +405,10 @@ pub(crate) mod ffi {
     /// Content size in buffer pixels.
     width: u32,
     height: u32,
-    /// `SCStreamFrameInfo.contentScale`: below 1 when SCK shrank a window
-    /// larger than the configured size into the buffer.
+    /// `SCStreamFrameInfo.contentScale`: output pixels per backing pixel of
+    /// the content. Below 1 when SCK shrank content larger than the
+    /// configured size into the buffer, and for every logical stream on a
+    /// display with a backing scale above 1.
     content_scale: f64,
   }
 
@@ -549,7 +565,7 @@ pub(crate) mod ffi {
     fn capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse;
     fn window_ax_size(pid: i64, window_number: i64) -> NativeWindowAxSizeResponse;
     fn capture_display_without_self(display_id: u32) -> NativeImageCaptureResponse;
-    fn prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
+    fn prepare_capture_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
     fn start_capture_stream(stream_id: u64) -> NativeActionResponse;
     fn stop_capture_stream(stream_id: u64) -> NativeActionResponse;
     fn release_stream_frame(handle: u64);

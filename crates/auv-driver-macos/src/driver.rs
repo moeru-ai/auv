@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use auv_driver_common::geometry::Rect;
 #[cfg(target_os = "macos")]
 use auv_driver_common::{
-  CaptureResolution, CaptureStream, EncodedSink, FrameSink, Position, StreamConfig, VideoEncoder, VideoEncoderConfig, Window, WindowPoint,
+  CaptureResolution, CaptureStream, Display, EncodedSink, FrameSink, Position, ScreenPoint, StreamConfig, VideoEncoder, VideoEncoderConfig,
+  Window, WindowPoint,
 };
 use auv_driver_common::{CaptureStreamCapability, Driver, DriverDescriptor, DriverResult, DriverSession, VideoEncoderCapability};
 
@@ -72,21 +73,52 @@ impl Driver for MacosDriver {
   }
 }
 
-/// macOS streams windows through ScreenCaptureKit (macOS 14+).
-///
-/// TODO(macos-display-streams): display streams keep the Unsupported default;
-/// no Runner consumer needs them yet. Add them with the first one.
+/// macOS streams windows and displays through ScreenCaptureKit (macOS 14+).
+/// Both share one native stream path (`native::capture_stream`); only the
+/// content filter differs.
 impl CaptureStreamCapability for MacosDriverSession {
   #[cfg(target_os = "macos")]
   fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    use crate::native::capture_stream::StreamSource;
     let window_id = crate::session::window_number(window)?;
-    let logical = config.resolution == CaptureResolution::Logical;
-    let prepared =
-      crate::native::capture_stream::prepare_window_stream(window_id, logical, config.max_fps.get()).map_err(crate::session::backend)?;
     let origin = Position::in_window(&window.reference, WindowPoint::new(0.0, 0.0));
-    let stream = prepared.start(sink, Some(origin)).map_err(crate::session::backend)?;
-    Ok(Box::new(stream))
+    open_stream(StreamSource::Window(window_id), config, sink, origin)
   }
+
+  /// Streams the whole display `display.id` (a `CGDirectDisplayID`, as
+  /// `display().list()` reports it). Frames carry the display's screen
+  /// origin, as one-shot display captures do.
+  ///
+  /// TODO(macos-display-stream-exclude-self): the filter excludes no
+  /// windows, so AUV's own overlay windows appear in the frames, as they do
+  /// in one-shot `display.capture`. `capture_excluding_self` filters them; a
+  /// stream would need its exclusion list refreshed as overlay windows come
+  /// and go. Add it with a stream consumer that must not see the overlay.
+  ///
+  /// NOTICE(capture-stream-cursor): frames never show the pointer
+  /// (`showsCursor = false`), matching one-shot captures.
+  #[cfg(target_os = "macos")]
+  fn open_display_stream(&self, display: &Display, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
+    use crate::native::capture_stream::StreamSource;
+    let display_id = display.id.parse::<u32>().map_err(|error| auv_driver_common::DriverError::InvalidInput {
+      message: format!("display id {} is not a native macOS display id: {error}", display.id),
+    })?;
+    let origin = Position::in_screen(ScreenPoint::from(display.frame.origin));
+    open_stream(StreamSource::Display(display_id), config, sink, origin)
+  }
+}
+
+#[cfg(target_os = "macos")]
+fn open_stream(
+  source: crate::native::capture_stream::StreamSource,
+  config: StreamConfig,
+  sink: Arc<dyn FrameSink>,
+  origin: Position,
+) -> DriverResult<Box<dyn CaptureStream>> {
+  let logical = config.resolution == CaptureResolution::Logical;
+  let prepared = crate::native::capture_stream::prepare_stream(source, logical, config.max_fps.get()).map_err(crate::session::backend)?;
+  let stream = prepared.start(sink, Some(origin)).map_err(crate::session::backend)?;
+  Ok(Box::new(stream))
 }
 
 /// macOS encodes H.264 with VideoToolbox, reading the IOSurface of this

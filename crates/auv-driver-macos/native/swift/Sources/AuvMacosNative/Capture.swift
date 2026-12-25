@@ -87,12 +87,9 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
     // All windows owned by this process, not just currently known layer ids.
     let excluded = content.windows.filter { $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier }
     let filter = SCContentFilter(display: display, excludingWindows: excluded)
-    let config = SCStreamConfiguration()
-    config.width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
-    config.height = max(1, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
-    config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.colorSpaceName = CGColorSpace.sRGB
-    config.showsCursor = false
+    let config = captureConfiguration(
+      width: filter.contentRect.width * CGFloat(filter.pointPixelScale),
+      height: filter.contentRect.height * CGFloat(filter.pointPixelScale))
     SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { sampleBuffer, error in
       captureError = error
       if let sampleBuffer { capturedImage = nativeImageFromSampleBuffer(sampleBuffer) }
@@ -111,26 +108,69 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
   return NativeImageCaptureResponse(image_width: Int64(image.width), image_height: Int64(image.height), window_x: 0, window_y: 0, window_width: 0, window_height: 0, rgba_bytes: nativeByteVec(rgba), error_message: nil, recovery_hint: nil)
 }
 
-/// A ScreenCaptureKit window capture target: the resolved `SCWindow`, its
-/// desktop-independent content filter, and a BGRA/sRGB configuration sized to
-/// the window in output pixels.
+/// The BGRA/sRGB output every AUV capture uses, without the pointer, at
+/// `width`x`height` output pixels (rounded, at least 1).
+@available(macOS 14.0, *)
+func captureConfiguration(width: CGFloat, height: CGFloat) -> SCStreamConfiguration {
+  let configuration = SCStreamConfiguration()
+  configuration.width = max(1, Int(width.rounded()))
+  configuration.height = max(1, Int(height.rounded()))
+  configuration.pixelFormat = kCVPixelFormatType_32BGRA
+  configuration.colorSpaceName = CGColorSpace.sRGB
+  configuration.showsCursor = false
+  return configuration
+}
+
+/// A ScreenCaptureKit capture target: the resolved window or display frame in
+/// global points, its content filter, and a BGRA/sRGB configuration sized to
+/// it in output pixels.
 ///
 /// One-shot screenshots and resident streams share this setup so both size
-/// and filter a window the same way. Callers add mode-specific settings, such
+/// and filter a target the same way. Callers add mode-specific settings, such
 /// as frame interval or queue depth, to `configuration` before use.
 @available(macOS 14.0, *)
-struct WindowCaptureTarget {
-  let window: SCWindow
+struct CaptureTarget {
+  /// `SCWindow.frame` or `SCDisplay.frame`: global points, top-left origin.
+  let frame: CGRect
+  /// Backing pixels per point of the filtered content (`pointPixelScale`),
+  /// also for a logical configuration.
+  let pointPixelScale: CGFloat
   let filter: SCContentFilter
   let configuration: SCStreamConfiguration
 }
 
 @available(macOS 14.0, *)
-enum WindowCaptureTargetError: Error {
+enum CaptureTargetError: Error {
   /// `SCShareableContent` did not answer before the deadline.
   case lookupTimedOut
   case lookupFailed(Error)
-  case windowNotFound(UInt32)
+  /// The lookup answered without the target, named as "window 42" or
+  /// "display 1".
+  case notFound(String)
+}
+
+/// Looks up `SCShareableContent` and picks one item of it. Blocks the calling
+/// thread until the lookup answers or `deadline` passes.
+@available(macOS 14.0, *)
+private func lookupShareableContent<Item>(
+  deadline: DispatchTime,
+  _ pick: @escaping (SCShareableContent) -> Item?
+) -> Result<Item?, CaptureTargetError> {
+  let semaphore = DispatchSemaphore(value: 0)
+  var found: Item?
+  var lookupError: Error?
+  SCShareableContent.getWithCompletionHandler { content, error in
+    lookupError = error
+    found = content.flatMap(pick)
+    semaphore.signal()
+  }
+  if semaphore.wait(timeout: deadline) == .timedOut {
+    return .failure(.lookupTimedOut)
+  }
+  if let lookupError {
+    return .failure(.lookupFailed(lookupError))
+  }
+  return .success(found)
 }
 
 /// Resolves `windowID` through `SCShareableContent` and builds its capture
@@ -145,40 +185,61 @@ func resolveWindowCaptureTarget(
   windowID: UInt32,
   logical: Bool,
   deadline: DispatchTime
-) -> Result<WindowCaptureTarget, WindowCaptureTargetError> {
-  let semaphore = DispatchSemaphore(value: 0)
-  var foundWindow: SCWindow?
-  var lookupError: Error?
-  SCShareableContent.getWithCompletionHandler { content, error in
-    lookupError = error
-    foundWindow = content?.windows.first { $0.windowID == windowID }
-    semaphore.signal()
-  }
-  if semaphore.wait(timeout: deadline) == .timedOut {
-    return .failure(.lookupTimedOut)
-  }
-  if let lookupError {
-    return .failure(.lookupFailed(lookupError))
-  }
-  guard let window = foundWindow else {
-    return .failure(.windowNotFound(windowID))
+) -> Result<CaptureTarget, CaptureTargetError> {
+  let window: SCWindow
+  switch lookupShareableContent(deadline: deadline, { content in content.windows.first { $0.windowID == windowID } }) {
+  case .failure(let error):
+    return .failure(error)
+  case .success(nil):
+    return .failure(.notFound("window \(windowID)"))
+  case .success(let found?):
+    window = found
   }
 
   let filter = SCContentFilter(desktopIndependentWindow: window)
-  let configuration = SCStreamConfiguration()
   // NOTICE(window-capture-pixel-scale): SCStreamConfiguration.width/height
   // are output pixels, while SCWindow.frame is in points. Passing points
   // captured Retina windows at 1x while display captures were 2x (measured
   // 2026-10-07). `pointPixelScale` (macOS 14+) is the backing scale of the
   // filtered content; see
   // https://developer.apple.com/documentation/screencapturekit/scshareablecontentinfo.
-  let scale = logical ? 1.0 : CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
-  configuration.width = max(1, Int((window.frame.width * scale).rounded()))
-  configuration.height = max(1, Int((window.frame.height * scale).rounded()))
-  configuration.pixelFormat = kCVPixelFormatType_32BGRA
-  configuration.colorSpaceName = CGColorSpace.sRGB
-  configuration.showsCursor = false
-  return .success(WindowCaptureTarget(window: window, filter: filter, configuration: configuration))
+  let pointPixelScale = CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
+  let scale = logical ? 1.0 : pointPixelScale
+  let configuration = captureConfiguration(width: window.frame.width * scale, height: window.frame.height * scale)
+  return .success(CaptureTarget(frame: window.frame, pointPixelScale: pointPixelScale, filter: filter, configuration: configuration))
+}
+
+/// Resolves `displayID` through `SCShareableContent` and builds a capture
+/// target of the whole display. Blocks the calling thread until the lookup
+/// answers or `deadline` passes.
+///
+/// TODO(macos-display-stream-exclude-self): the filter excludes no windows,
+/// as one-shot `display.capture` (xcap) does not; `capture_display_without_self`
+/// is the excluding path. Exclude AUV's own windows here once a consumer needs
+/// overlay-free display frames.
+@available(macOS 14.0, *)
+func resolveDisplayCaptureTarget(
+  displayID: UInt32,
+  logical: Bool,
+  deadline: DispatchTime
+) -> Result<CaptureTarget, CaptureTargetError> {
+  let display: SCDisplay
+  switch lookupShareableContent(deadline: deadline, { content in content.displays.first { $0.displayID == displayID } }) {
+  case .failure(let error):
+    return .failure(error)
+  case .success(nil):
+    return .failure(.notFound("display \(displayID)"))
+  case .success(let found?):
+    display = found
+  }
+
+  let filter = SCContentFilter(display: display, excludingWindows: [])
+  // NOTICE(window-capture-pixel-scale): as for windows, `display.frame` is in
+  // points and the output size in pixels.
+  let pointPixelScale = CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
+  let scale = logical ? 1.0 : pointPixelScale
+  let configuration = captureConfiguration(width: display.frame.width * scale, height: display.frame.height * scale)
+  return .success(CaptureTarget(frame: display.frame, pointPixelScale: pointPixelScale, filter: filter, configuration: configuration))
 }
 
 private func nativeCaptureWindowForAuv(
@@ -199,7 +260,7 @@ private func nativeCaptureWindowForAuv(
     return .success
   }
 
-  let target: WindowCaptureTarget
+  let target: CaptureTarget
   switch resolveWindowCaptureTarget(windowID: windowID, logical: logical, deadline: deadline) {
   case .success(let resolved):
     target = resolved
@@ -208,11 +269,11 @@ private func nativeCaptureWindowForAuv(
   case .failure(.lookupFailed(let error)):
     completion(nil, .zero, error)
     return .success
-  case .failure(.windowNotFound(let missing)):
+  case .failure(.notFound(let missing)):
     completion(nil, .zero, NSError(
       domain: "AuvMacosNative.Capture",
       code: 1,
-      userInfo: [NSLocalizedDescriptionKey: "window \(missing) not found"]
+      userInfo: [NSLocalizedDescriptionKey: "\(missing) not found"]
     ))
     return .success
   }
@@ -239,7 +300,7 @@ private func nativeCaptureWindowForAuv(
       semaphore.signal()
       return
     }
-    completion(image, target.window.frame, nil)
+    completion(image, target.frame, nil)
     semaphore.signal()
   }
 

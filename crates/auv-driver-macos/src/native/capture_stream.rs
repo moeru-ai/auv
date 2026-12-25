@@ -1,4 +1,5 @@
-//! ScreenCaptureKit window streams behind `auv_driver_common::CaptureStream`.
+//! ScreenCaptureKit window and display streams behind
+//! `auv_driver_common::CaptureStream`.
 //!
 //! Swift owns the `SCStream` and calls back into Rust from its sample queue
 //! with frame metadata and a handle to the retained `CVPixelBuffer`
@@ -6,9 +7,10 @@
 //! callbacks to the stream's `FrameSink` and turns handles into
 //! `FramePixels` that release the buffer when dropped.
 //!
-//! Opening is two steps: [`prepare_window_stream`] resolves the window and
+//! Opening is two steps: [`prepare_stream`] resolves the [`StreamSource`] and
 //! builds the native stream without delivering anything, and
-//! [`PreparedWindowStream::start`] registers the sink before activating it.
+//! [`PreparedStream::start`] registers the sink before activating it. Window
+//! and display streams share everything after the content filter.
 //!
 //! The VideoToolbox encoder (`native::video_encoder`) takes the retained
 //! `CVPixelBuffer` by handle ([`retained_handle`]), without a CPU copy.
@@ -27,7 +29,7 @@ use image::RgbaImage;
 use super::binding::ffi;
 use super::types::AuvResult;
 
-/// `SCStreamConfiguration.queueDepth` of every window stream.
+/// `SCStreamConfiguration.queueDepth` of every stream.
 ///
 /// NOTICE(capture-stream-queue-depth): WindowServer renders only into pool
 /// surfaces nobody holds, and every `StreamFrame` clone alive pins one (Sunshine
@@ -36,17 +38,48 @@ use super::types::AuvResult;
 /// capture copying out of it, one in-flight encoder frame and one recognition
 /// borrow: four. Six leaves two surfaces for SCK to render ahead into; OBS and
 /// Sunshine use eight with fewer holders. Raise it with a new holder.
-const WINDOW_STREAM_QUEUE_DEPTH: u32 = 6;
+///
+/// NOTICE(capture-stream-display-pool): a display stream at native
+/// resolution holds the same six surfaces at the display's pixel size, for
+/// example 6 x 81 MB of BGRA for a 6016x3384 display. Lower it per source only
+/// with a measured memory need.
+const STREAM_QUEUE_DEPTH: u32 = 6;
+
+/// What a stream captures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamSource {
+  /// A `CGWindowID`, through a desktop-independent window filter.
+  Window(i64),
+  /// A `CGDirectDisplayID`, through a display filter that excludes no
+  /// windows.
+  Display(u32),
+}
+
+impl StreamSource {
+  /// What the source time of this source's frames means. Window frames carry
+  /// the composition time of the window; display frames carry the vblank they
+  /// are meant for.
+  fn source_kind(self) -> SourceTimeKind {
+    match self {
+      Self::Window(_) => SourceTimeKind::Composite,
+      Self::Display(_) => SourceTimeKind::PresentTarget,
+    }
+  }
+}
 
 /// What a frame callback needs besides the native metadata.
 struct StreamContext {
   sink: Arc<dyn FrameSink>,
-  /// Window frame in points when the stream opened.
+  /// Target frame in global points when the stream opened.
   opened_frame: Rect,
-  /// Output pixels per window point at open: the backing scale, or 1 for
+  /// Output pixels per target point at open: the backing scale, or 1 for
   /// logical streams.
   opened_scale: f64,
+  /// Backing pixels per target point at open, also for logical streams. SCK
+  /// reports `content_scale` against it.
+  backing_scale: f64,
   origin: Option<Position>,
+  source_kind: SourceTimeKind,
   /// Whether the sink was last told [`StreamInterruption::Suspended`]. SCK
   /// has no "resumed" status: a suspension ends with a complete frame, which
   /// ends it for the sink too, or with `idle` when the content did not
@@ -65,48 +98,58 @@ fn streams() -> MutexGuard<'static, HashMap<u64, Arc<StreamContext>>> {
 
 /// A native stream that is resolved and configured but not delivering yet.
 /// Dropping it releases the native stream.
-pub(crate) struct PreparedWindowStream {
-  stream: NativeWindowStream,
+pub(crate) struct PreparedStream {
+  stream: NativeCaptureStream,
+  source: StreamSource,
   pixel_size: PixelSize,
-  /// Window frame in points, as ScreenCaptureKit saw it at open.
-  window_frame: Rect,
+  /// Target frame in global points, as ScreenCaptureKit saw it at open.
+  frame: Rect,
+  /// `SCShareableContentInfo.pointPixelScale` of the target at open.
+  backing_scale: f64,
 }
 
-/// Resolves the window `window_id` and builds its ScreenCaptureKit stream.
-pub(crate) fn prepare_window_stream(window_id: i64, logical: bool, max_fps: u32) -> AuvResult<PreparedWindowStream> {
+/// Resolves `source` and builds its ScreenCaptureKit stream.
+pub(crate) fn prepare_stream(source: StreamSource, logical: bool, max_fps: u32) -> AuvResult<PreparedStream> {
   let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-  let response = ffi::prepare_window_stream(ffi::NativeStreamOpenRequest {
+  let (target, target_id) = match source {
+    StreamSource::Window(window_id) => (ffi::NativeStreamTarget::Window, window_id),
+    StreamSource::Display(display_id) => (ffi::NativeStreamTarget::Display, i64::from(display_id)),
+  };
+  let response = ffi::prepare_capture_stream(ffi::NativeStreamOpenRequest {
     stream_id,
-    window_id,
+    target,
+    target_id,
     logical,
     max_fps: max_fps.max(1),
-    queue_depth: WINDOW_STREAM_QUEUE_DEPTH,
+    queue_depth: STREAM_QUEUE_DEPTH,
   });
   if response.error_message.is_some() {
-    return super::error::native_result("prepare_window_stream", None, response.error_message, response.recovery_hint);
+    return super::error::native_result("prepare_capture_stream", None, response.error_message, response.recovery_hint);
   }
   // Own cleanup before validating, so invalid geometry still stops the
   // native stream.
-  let stream = NativeWindowStream {
+  let stream = NativeCaptureStream {
     id: Some(stream_id),
   };
   let pixel_size = PixelSize::new(
     u32::try_from(response.pixel_width).map_err(|error| format!("invalid stream width: {error}"))?,
     u32::try_from(response.pixel_height).map_err(|error| format!("invalid stream height: {error}"))?,
   );
-  Ok(PreparedWindowStream {
+  Ok(PreparedStream {
     stream,
+    source,
     pixel_size,
-    window_frame: Rect::new(response.window_x, response.window_y, response.window_width, response.window_height),
+    frame: Rect::new(response.frame_x, response.frame_y, response.frame_width, response.frame_height),
+    backing_scale: response.point_pixel_scale,
   })
 }
 
-impl PreparedWindowStream {
+impl PreparedStream {
   /// Registers `sink` and activates the stream. Frames carry `origin` as
   /// their image origin.
-  pub(crate) fn start(self, sink: Arc<dyn FrameSink>, origin: Option<Position>) -> AuvResult<NativeWindowStream> {
-    let opened_scale = if self.window_frame.size.width > 0.0 {
-      f64::from(self.pixel_size.width) / self.window_frame.size.width
+  pub(crate) fn start(self, sink: Arc<dyn FrameSink>, origin: Option<Position>) -> AuvResult<NativeCaptureStream> {
+    let opened_scale = if self.frame.size.width > 0.0 {
+      f64::from(self.pixel_size.width) / self.frame.size.width
     } else {
       1.0
     };
@@ -114,9 +157,15 @@ impl PreparedWindowStream {
       self.stream,
       StreamContext {
         sink,
-        opened_frame: self.window_frame,
+        opened_frame: self.frame,
         opened_scale,
+        backing_scale: if self.backing_scale.is_finite() && self.backing_scale > 0.0 {
+          self.backing_scale
+        } else {
+          opened_scale
+        },
         origin,
+        source_kind: self.source.source_kind(),
         suspended: AtomicBool::new(false),
       },
       ffi::start_capture_stream,
@@ -128,10 +177,10 @@ impl PreparedWindowStream {
 /// boundary. The handle drains callbacks and removes the context if
 /// activation fails.
 fn start_stream(
-  stream: NativeWindowStream,
+  stream: NativeCaptureStream,
   context: StreamContext,
   start: impl FnOnce(u64) -> ffi::NativeActionResponse,
-) -> AuvResult<NativeWindowStream> {
+) -> AuvResult<NativeCaptureStream> {
   let stream_id = stream.id.expect("a prepared stream has an id");
   streams().insert(stream_id, Arc::new(context));
   let response = start(stream_id);
@@ -141,12 +190,12 @@ fn start_stream(
   Ok(stream)
 }
 
-/// An open native window stream. Dropping it stops the stream.
-pub(crate) struct NativeWindowStream {
+/// An open native stream. Dropping it stops the stream.
+pub(crate) struct NativeCaptureStream {
   id: Option<u64>,
 }
 
-impl CaptureStream for NativeWindowStream {
+impl CaptureStream for NativeCaptureStream {
   fn stop(&mut self) -> DriverResult<()> {
     let Some(id) = self.id.take() else {
       return Ok(());
@@ -166,7 +215,7 @@ impl CaptureStream for NativeWindowStream {
   }
 }
 
-impl Drop for NativeWindowStream {
+impl Drop for NativeCaptureStream {
   fn drop(&mut self) {
     let _ = self.stop();
   }
@@ -210,8 +259,7 @@ pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
   let frame = StreamFrame {
     time: FrameTime {
       source_time_ns: (native.source_ns >= 0).then_some(native.source_ns),
-      // Window streams carry the composition time of the window.
-      source_kind: SourceTimeKind::Composite,
+      source_kind: context.source_kind,
       arrival_time_ns: native.arrival_ns,
       source_sequence: native.sequence,
     },
@@ -233,23 +281,33 @@ pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
 /// side resizes the output to a grown window (`followWindowSize` in
 /// `CaptureStream.swift`), SCK shrinks it by `content_scale`, so the frame's
 /// scale drops with it and its bounds keep the real window size. A move to a
-/// display with another backing scale is not followed (`opened_scale` is
+/// display with another backing scale is not followed (`backing_scale` is
 /// fixed).
+///
+/// TODO(macos-display-stream-mode-change): display streams do not follow a
+/// display mode change (`followWindowSize` is off for them), so a display
+/// whose size in points changes while streamed keeps the opened output size
+/// and SCK scales the new content into it; the bounds then follow
+/// `content_scale` from the opened origin. Follow it with a live mode-change
+/// check and a consumer that needs full resolution after one.
 fn frame_geometry(context: &StreamContext, pixel_size: PixelSize, content_scale: f64) -> (Rect, f64) {
-  let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
-    content_scale
+  // `content_scale` is output pixels per backing pixel (measured on macOS
+  // 27.2, 2026-12-25: a logical stream on a 2x display reports 0.5 at its
+  // opened size), so the frame's pixels per point are the backing scale
+  // times it. An invalid value keeps the opened scale.
+  let scale = if content_scale.is_finite() && content_scale > 0.0 {
+    context.backing_scale * content_scale
   } else {
-    1.0
+    context.opened_scale
   };
-  let scale = context.opened_scale * content_scale;
-  if scale <= 0.0 {
+  if !scale.is_finite() || scale <= 0.0 {
     return (context.opened_frame, 1.0);
   }
   let origin = context.opened_frame.origin;
   let bounds = Rect::new(origin.x, origin.y, f64::from(pixel_size.width) / scale, f64::from(pixel_size.height) / scale);
-  // Unscaled content at the opened size keeps the window frame exactly, as a
-  // one-shot capture reports it.
-  if content_scale == 1.0
+  // Content at the opened size and scale keeps the target frame exactly, as
+  // a one-shot capture reports it.
+  if (scale - context.opened_scale).abs() < 1e-6
     && (bounds.size.width - context.opened_frame.size.width).abs() < 1.0
     && (bounds.size.height - context.opened_frame.size.height).abs() < 1.0
   {
@@ -260,7 +318,7 @@ fn frame_geometry(context: &StreamContext, pixel_size: PixelSize, content_scale:
 
 pub(super) fn deliver_unchanged(stream_id: u64, arrival_ns: i64) {
   if let Some(context) = context(stream_id) {
-    // Content that did not change while the window was suspended ends the
+    // Content that did not change while the target was suspended ends the
     // suspension without a frame.
     if context.suspended.swap(false, Ordering::Relaxed) {
       call_sink(|| context.sink.resumed());

@@ -12,84 +12,13 @@
 #![cfg(target_os = "macos")]
 mod support;
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use auv_driver_common::Driver;
-use auv_driver_common::{CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption, host_monotonic_ns};
+use auv_driver_common::{CaptureStreamCapability, StreamConfig, StreamInterruption, host_monotonic_ns};
 use auv_driver_macos::MacosDriver;
-use support::{Fixture, fixture_window, summary};
-
-/// Frame facts the sink records; at most the newest `StreamFrame` is kept
-/// alive, as the Runner's newest-frame slot does.
-#[derive(Default)]
-struct Recorded {
-  /// (arrival ns, source ns, pixel width, pixel height, bounds w, bounds h)
-  frames: Vec<(i64, Option<i64>, u32, u32, f64, f64)>,
-  newest: Option<StreamFrame>,
-  unchanged: usize,
-  interruptions: Vec<StreamInterruption>,
-  after_stop: usize,
-  stopped: bool,
-}
-
-#[derive(Default)]
-struct RecordingSink {
-  state: Mutex<Recorded>,
-  changed: Condvar,
-}
-
-impl RecordingSink {
-  /// Waits until `done` holds for the recorded state, or panics at `timeout`.
-  fn wait_until(&self, timeout: Duration, what: &str, done: impl Fn(&Recorded) -> bool) {
-    assert!(self.reaches(timeout, done), "timed out after {timeout:?} waiting for {what}");
-  }
-
-  /// Whether `done` holds for the recorded state within `timeout`.
-  fn reaches(&self, timeout: Duration, done: impl Fn(&Recorded) -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    let mut state = self.state.lock().unwrap();
-    while !done(&state) {
-      let left = deadline.saturating_duration_since(Instant::now());
-      if left.is_zero() {
-        return false;
-      }
-      state = self.changed.wait_timeout(state, left).unwrap().0;
-    }
-    true
-  }
-}
-
-impl FrameSink for RecordingSink {
-  fn frame(&self, frame: StreamFrame) {
-    let mut state = self.state.lock().unwrap();
-    if state.stopped {
-      state.after_stop += 1;
-    }
-    state.frames.push((
-      frame.time.arrival_time_ns,
-      frame.time.source_time_ns,
-      frame.pixel_size.width,
-      frame.pixel_size.height,
-      frame.bounds.size.width,
-      frame.bounds.size.height,
-    ));
-    state.newest = Some(frame);
-    self.changed.notify_all();
-  }
-
-  fn unchanged(&self, _arrival_time_ns: i64) {
-    self.state.lock().unwrap().unchanged += 1;
-  }
-
-  fn interrupted(&self, interruption: StreamInterruption) {
-    // Never panic on the sample queue; the test asserts afterwards.
-    self.state.lock().unwrap().interruptions.push(interruption);
-    self.changed.notify_all();
-  }
-
-  fn resumed(&self) {}
-}
+use support::{Fixture, RecordingSink, fixture_window, summary};
 
 #[test]
 #[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
@@ -275,4 +204,44 @@ fn stopping_a_stream_whose_window_process_exited_is_a_no_op() {
   });
   stream.stop().expect("stopping an ended stream is a no-op");
   stream.stop().expect("stopping twice is a no-op");
+}
+
+// ROOT CAUSE:
+//
+// If a stream was opened at logical resolution, ScreenCaptureKit reported
+// `contentScale` 0.5 on a 2x display: it is output pixels per backing pixel,
+// not per configured pixel. The stream read it as a window larger than the
+// output, so frames reported half the scale and twice the window size, and
+// window streams resized the output to backing pixels.
+//
+// Before the fix, logical window frames turned into native-size frames with
+// doubled bounds after the resize settled.
+// The fix keeps logical frames at one pixel per point with the window's bounds.
+#[test]
+#[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
+fn logical_window_stream_keeps_one_pixel_per_point() {
+  let mut fixture = Fixture::spawn();
+  fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
+  let session = MacosDriver.open_local().unwrap();
+  let window = fixture_window(&session, &fixture.window_id);
+  let sink = Arc::new(RecordingSink::default());
+  let mut config = StreamConfig::default();
+  config.resolution = auv_driver_common::CaptureResolution::Logical;
+  let mut stream = session.open_window_stream(&window, config, sink.clone()).expect("open the logical window stream");
+  sink.wait_until(Duration::from_secs(5), "the first frame", |state| !state.frames.is_empty());
+  // Past the 150 ms resize settle time, so a wrong output resize shows.
+  std::thread::sleep(Duration::from_millis(600));
+  let newest = sink.state.lock().unwrap().newest.clone().unwrap();
+  stream.stop().expect("stop the stream");
+  // NOTICE: list the window again; a listing taken while the window is still
+  // being shown can report a few points less (seen: 474x348 for 480x352).
+  let window = fixture_window(&session, &fixture.window_id);
+  eprintln!(
+    "logical window stream: {}x{} px, bounds {:?}, scale {}; window {:?}",
+    newest.pixel_size.width, newest.pixel_size.height, newest.bounds, newest.scale_factor, window.frame
+  );
+  assert!((newest.scale_factor - 1.0).abs() < 0.01, "one pixel per point: {}", newest.scale_factor);
+  assert!((f64::from(newest.pixel_size.width) - window.frame.size.width).abs() <= 1.0, "{:?}", newest.pixel_size);
+  assert!((newest.bounds.size.width - window.frame.size.width).abs() <= 1.0, "{:?}", newest.bounds);
+  assert!((newest.bounds.size.height - window.frame.size.height).abs() <= 1.0, "{:?}", newest.bounds);
 }
