@@ -222,6 +222,10 @@ impl FrameSink for SlotSink {
         StreamInterruption::Suspended { reason } => SlotState::Suspended(reason),
         StreamInterruption::DisplayOff { reason } => SlotState::DisplayOff(reason),
         StreamInterruption::Lost { reason } => SlotState::Lost(reason),
+        // An interruption added to the contract is held as a recoverable
+        // suspension: `resumed` clears it, and the stream is not torn down
+        // for a state this Runner does not know.
+        other => SlotState::Suspended(format!("{other:?}")),
       };
     });
   }

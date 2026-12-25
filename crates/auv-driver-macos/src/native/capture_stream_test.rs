@@ -159,6 +159,7 @@ impl FrameSink for EventSink {
       StreamInterruption::Suspended { .. } => "suspended",
       StreamInterruption::Lost { .. } => "lost",
       StreamInterruption::DisplayOff { .. } => "display-off",
+      _ => "other",
     });
   }
   fn resumed(&self) {

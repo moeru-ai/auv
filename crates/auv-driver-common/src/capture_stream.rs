@@ -80,6 +80,7 @@ fn qpc_to_ns(counter: i64, frequency: i64) -> i64 {
 
 /// What the OS frame time of a platform means.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SourceTimeKind {
   #[default]
   Unknown,
@@ -187,6 +188,7 @@ impl StreamFrame {
 
 /// Why a stream is not delivering frames right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamInterruption {
   /// The target is minimized, hidden or off the active display path. Frames
   /// resume without reopening the stream.

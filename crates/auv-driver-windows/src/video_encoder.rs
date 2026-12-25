@@ -309,7 +309,11 @@ mod native {
 
   /// Opens the encoder on `d3d`. Only frames on that device can be encoded.
   pub(crate) fn open_on(d3d: Arc<D3dContext>, config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<MfVideoEncoder> {
-    let VideoCodec::H264 = config.codec;
+    match config.codec {
+      VideoCodec::H264 => {}
+      // A codec added to the contract is refused until this backend learns it.
+      _ => return Err(DriverError::unsupported("a non-H.264 codec on the Media Foundation encoder")),
+    }
     check_coded_size(&config)?;
     let converter = Converter::new(&d3d)?;
     start_media_foundation()?;

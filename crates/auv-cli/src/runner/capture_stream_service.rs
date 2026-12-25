@@ -222,6 +222,8 @@ fn frame_time_to_proto(time: FrameTime) -> proto::FrameTime {
       SourceTimeKind::PresentTarget => proto::SourceTimeKind::PresentTarget,
       SourceTimeKind::Composite => proto::SourceTimeKind::Composite,
       SourceTimeKind::Capture => proto::SourceTimeKind::Capture,
+      // A kind added to the contract and not yet in the proto is unknown to clients.
+      _ => proto::SourceTimeKind::Unspecified,
     } as i32,
     arrival_time_ns: time.arrival_time_ns,
     source_sequence: time.source_sequence,
