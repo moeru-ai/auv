@@ -9,20 +9,42 @@ const SPS: [u8; 6] = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b];
 const PPS: [u8; 3] = [0x68, 0xee, 0x3c];
 
 fn track() -> Track {
-  Track::new(1920, 948, &SPS, &PPS).expect("valid track")
+  Track::new(
+    1920,
+    948,
+    ParameterSets {
+      sps: &SPS,
+      pps: &PPS,
+    },
+  )
+  .expect("valid track")
 }
 
 #[test]
 fn track_rejects_what_the_boxes_cannot_carry() {
   assert_eq!(
-    Track::new(0, 948, &SPS, &PPS),
+    Track::new(
+      0,
+      948,
+      ParameterSets {
+        sps: &SPS,
+        pps: &PPS
+      }
+    ),
     Err(TrackError::SizeOutOfRange {
       width: 0,
       height: 948
     })
   );
   assert_eq!(
-    Track::new(1920, 65_536, &SPS, &PPS),
+    Track::new(
+      1920,
+      65_536,
+      ParameterSets {
+        sps: &SPS,
+        pps: &PPS
+      }
+    ),
     Err(TrackError::SizeOutOfRange {
       width: 1920,
       height: 65_536
@@ -35,11 +57,51 @@ fn track_rejects_what_the_boxes_cannot_carry() {
   //
   // Before the fix, `Track` was a plain struct with public fields.
   // The fix validates in `Track::new`, so the writer never sees a short SPS.
-  assert_eq!(Track::new(1920, 948, &SPS[..3], &PPS), Err(TrackError::InvalidSps));
-  assert_eq!(Track::new(1920, 948, &PPS, &PPS), Err(TrackError::InvalidSps));
-  assert_eq!(Track::new(1920, 948, &SPS, &SPS), Err(TrackError::InvalidPps));
+  assert_eq!(
+    Track::new(
+      1920,
+      948,
+      ParameterSets {
+        sps: &SPS[..3],
+        pps: &PPS
+      }
+    ),
+    Err(TrackError::InvalidSps)
+  );
+  assert_eq!(
+    Track::new(
+      1920,
+      948,
+      ParameterSets {
+        sps: &PPS,
+        pps: &PPS
+      }
+    ),
+    Err(TrackError::InvalidSps)
+  );
+  assert_eq!(
+    Track::new(
+      1920,
+      948,
+      ParameterSets {
+        sps: &SPS,
+        pps: &SPS
+      }
+    ),
+    Err(TrackError::InvalidPps)
+  );
   let huge_pps = [&PPS[..], &vec![0x11; 65_536]].concat();
-  assert_eq!(Track::new(1920, 948, &SPS, &huge_pps), Err(TrackError::ParameterSetTooLarge));
+  assert_eq!(
+    Track::new(
+      1920,
+      948,
+      ParameterSets {
+        sps: &SPS,
+        pps: &huge_pps
+      }
+    ),
+    Err(TrackError::ParameterSetTooLarge)
+  );
 }
 
 #[test]
@@ -83,7 +145,17 @@ fn init_segment_decodes_to_one_avc1_track_with_the_parameter_sets() {
 #[test]
 fn init_segment_omits_the_avcc_extension_below_high_profile() {
   let main_sps = [0x67, 0x4d, 0x40, 0x1f, 0xe9];
-  let init = init_segment(&Track::new(640, 480, &main_sps, &PPS).expect("valid track"));
+  let init = init_segment(
+    &Track::new(
+      640,
+      480,
+      ParameterSets {
+        sps: &main_sps,
+        pps: &PPS,
+      },
+    )
+    .expect("valid track"),
+  );
   let buf = &mut std::io::Cursor::new(&init[..]);
   Ftyp::decode(buf).expect("ftyp");
   let moov = Moov::decode(buf).expect("moov");
@@ -187,4 +259,14 @@ fn fragmenter_numbers_fragments_from_one_on_one_decode_timeline() {
   assert_eq!(base(&first), Some(0));
   assert_eq!(base(&second), Some(10_000));
   assert_eq!(writer.decode_time(), 11_500);
+}
+
+#[test]
+fn sample_debug_reports_the_payload_size_without_its_bytes() {
+  let mut access_unit = vec![0, 0, 0, 1, 0x65];
+  access_unit.extend([0xab; 4096]);
+  let debug = format!("{:?}", Sample::from_annex_b(&access_unit, 1500));
+  // 4 length bytes + the 4097-byte IDR unit.
+  assert!(debug.contains("data_len: 4101"), "{debug}");
+  assert!(!debug.contains("171"), "the payload bytes leaked into Debug: {debug}");
 }
