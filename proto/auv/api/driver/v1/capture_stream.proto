@@ -1,0 +1,415 @@
+// EXPERIMENTAL / UNSTABLE
+//
+// Resident capture streams owned by the Runner (see "Capture Stream" in
+// docs/TERMS_AND_CONCEPTS.md). Every name here is provisional.
+syntax = "proto3";
+
+package auv.api.driver.v1;
+
+import "auv/api/annotations/v1/annotations.proto";
+import "auv/api/driver/v1/capture.proto";
+import "auv/api/driver/v1/recent_frames.proto";
+import "auv/api/image/v1/image.proto";
+import "google/protobuf/duration.proto";
+
+// Leases on Runner-owned capture streams and their frame timestamps. Pixels
+// never travel through this service: a frame carries at most a CaptureRef,
+// fetched with CaptureService.GetCaptureImage.
+//
+// SubscribeVideo is the one exception to "no pixels": it carries encoded
+// H.264 access units for a live viewer, not raw frames.
+// Stream recordings (Start/Stop/GetStreamRecording) are named
+// `StreamRecording`, not `Recording`, so they do not collide with run
+// recording: a stream recording is H.264 video of a capture stream, written
+// as fragmented MP4 segments that become trace artifacts of the calling Run.
+// TODO(capture-stream-recognition): in-Runner recognition on stream frames
+// needs an owner decision on whether it belongs in the core lane.
+service CaptureStreamService {
+  // Opens (or reuses) the target's stream and holds it with an explicit lease
+  // until CloseCaptureStream or the lease idle timeout. While a stream is
+  // open, captures of its target are taken from the stream.
+  rpc OpenCaptureStream(OpenCaptureStreamRequest) returns (OpenCaptureStreamResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.open"
+      title: "Open a capture stream"
+      description: "Starts (or joins) a resident capture stream of a window or display and holds it with a lease. While the stream is open, captures of the target are taken from its newest frame instead of a new screenshot."
+    };
+  }
+  rpc CloseCaptureStream(CloseCaptureStreamRequest) returns (CloseCaptureStreamResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.close"
+      title: "Close a capture stream lease"
+      description: "Releases a capture stream lease. The stream stops shortly after its last lease is released."
+    };
+  }
+  // Streams the timestamps of every new frame, and opt-in capture references.
+  // The call holds a lease on the stream for its lifetime. The first message
+  // is the stream status.
+  rpc SubscribeFrames(SubscribeFramesRequest) returns (stream SubscribeFramesResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.subscribeFrames"
+      title: "Subscribe to stream frames"
+      description: "Streams the timestamps of each new frame of a capture stream, newest first when the caller falls behind, with capture references on request. Never sends pixels."
+    };
+  }
+  // Streams the stream's frames encoded as H.264 for a live viewer. One
+  // Runner-owned encoder serves every subscriber of the same stream and
+  // VideoProfile. The call holds a lease on the stream for its lifetime. The
+  // first message is the stream status; a VideoConfig precedes the first
+  // chunk and every format change. A subscriber that falls behind gets a
+  // VideoGap and resumes at the next key chunk. Fails with UNIMPLEMENTED where
+  // the Runner's platform has no native encoder.
+  rpc SubscribeVideo(SubscribeVideoRequest) returns (stream SubscribeVideoResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.subscribeVideo"
+      title: "Subscribe to stream video"
+      description: "Streams a window or display capture stream as natively encoded H.264 access units for a live viewer, each with its frame's timestamps. A viewer that falls behind skips to the next key frame."
+    };
+  }
+  // Records the stream into fragmented MP4 segments, each emitted as a trace
+  // artifact of the calling Run when it closes. The recording shares the
+  // stream's encoder with viewers of the same VideoProfile and holds a lease
+  // on the stream until it stops. It lives under an explicit lease: the one
+  // `stream` names, or one the Runner opens for a target and GetStreamRecording
+  // renews. When that lease ends (closed, or idle past its timeout), the
+  // recording stops with an error.
+  rpc StartStreamRecording(StartStreamRecordingRequest) returns (StartStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.startStreamRecording"
+      title: "Start a stream recording"
+      description: "Starts recording a window or display capture stream as H.264 in fragmented MP4 segments. Each closed segment becomes a trace artifact of the calling Run. Captures of the target keep coming from the same stream while it records."
+    };
+  }
+  rpc StopStreamRecording(StopStreamRecordingRequest) returns (StopStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_MUTATION;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.stopStreamRecording"
+      title: "Stop a stream recording"
+      description: "Stops a stream recording, closes its last segment at the newest frame and returns every segment with its artifact reference."
+    };
+  }
+  rpc GetStreamRecording(GetStreamRecordingRequest) returns (GetStreamRecordingResponse) {
+    option (auv.api.annotations.v1.discoverable) = true;
+    option (auv.api.annotations.v1.effect) = METHOD_EFFECT_READ_ONLY;
+    option (auv.api.annotations.v1.presentation) = {
+      name: "captureStream.getStreamRecording"
+      title: "Get a stream recording"
+      description: "Reports the segments a running or stopped stream recording has closed so far, and its frame counts."
+    };
+  }
+}
+
+// An explicit hold on a capture stream, owned by the caller that opened it.
+message StreamLeaseRef {
+  string lease_id = 1;
+}
+
+// Which stream a subscription reads.
+message StreamSelector {
+  oneof selector {
+    // Opens or reuses the target's stream for the call's lifetime. Window and
+    // display targets stream where the Runner's platform backend provides
+    // them; otherwise the call fails with UNIMPLEMENTED.
+    // TODO(capture-stream-region-targets): region targets read a crop of
+    // their display's stream.
+    CaptureTarget target = 1;
+    // Reuses the stream an explicit lease holds.
+    StreamLeaseRef lease = 2;
+  }
+}
+
+// The delivery state of a capture stream.
+enum StreamState {
+  STREAM_STATE_UNSPECIFIED = 0;
+  // Opened; no frame has arrived yet.
+  STREAM_STATE_OPENING = 1;
+  STREAM_STATE_LIVE = 2;
+  // The target is minimized, hidden or blank; frames resume by themselves.
+  STREAM_STATE_SUSPENDED = 3;
+  // The OS stopped the stream; it must be reopened.
+  STREAM_STATE_LOST = 4;
+  // Windows only: the console display is off. Frames may keep arriving,
+  // paced by the compositor; captures on the stream still answer.
+  STREAM_STATE_DISPLAY_OFF = 5;
+  // TODO(capture-stream-states): `idle` (no new content) is reported through
+  // frame freshness instead.
+}
+
+message StreamStatus {
+  CaptureStreamRef stream = 1;
+  StreamState state = 2;
+  // Why the stream is suspended, lost or display-off; empty otherwise.
+  string reason = 3;
+  // Pixel size of the frames the stream delivers; absent before the first
+  // frame.
+  auv.api.image.v1.PixelSize pixel_size = 4;
+}
+
+// How a stream is opened when a request names a target. A running stream
+// keeps the profile it was opened with.
+// TODO(capture-stream-profile): reconfiguring a running stream for a higher
+// frame rate lands with the encoder slice.
+message StreamProfile {
+  CaptureResolution resolution = 1;
+  // Upper bound on frames per second the OS delivers, at most 120. Absence
+  // means 60.
+  optional uint32 max_fps = 2;
+}
+
+message OpenCaptureStreamRequest {
+  CaptureTarget target = 1;
+  StreamProfile profile = 2;
+  // The lease expires after this long without a capture or a renewal.
+  // Absence means 60 s. At most 1 h; a longer timeout fails with
+  // INVALID_ARGUMENT.
+  google.protobuf.Duration idle_timeout = 3;
+}
+
+message OpenCaptureStreamResponse {
+  CaptureStreamRef stream = 1;
+  StreamLeaseRef lease = 2;
+  StreamStatus status = 3;
+}
+
+message CloseCaptureStreamRequest {
+  StreamLeaseRef lease = 1;
+}
+
+message CloseCaptureStreamResponse {}
+
+message SubscribeFramesRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  // Server-side decimation, at most 120; 0 sends every new frame. Unlike
+  // `profile.max_fps`, it does not change what the OS stream delivers.
+  uint32 max_send_fps = 3;
+  // Pins each sent frame into the capture store and returns its reference.
+  // Costs one CPU copy of the frame per message.
+  bool include_capture_ref = 4;
+}
+
+message SubscribeFramesResponse {
+  oneof event {
+    StreamFrame frame = 1;
+    StreamStatus status = 2;
+  }
+}
+
+// One new frame of a capture stream: its timestamps, never its pixels.
+message StreamFrame {
+  CaptureStreamRef stream = 1;
+  FrameTime time = 2;
+  auv.api.image.v1.PixelSize pixel_size = 3;
+  // Set when `include_capture_ref`; never pixels.
+  CapturedFrame capture = 4;
+  // Frames the latest-value slot replaced since the previous message.
+  uint64 skipped_since_last = 5;
+  // Diagnostic: host monotonic ns when the Runner handed this message to the
+  // transport.
+  int64 sent_time_ns = 6;
+}
+
+// ---- encoded video ----
+
+// The codec of an encoded stream.
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  // TODO(capture-stream-video-codecs): HEVC (macOS above 4K) and AV1 are
+  // deferred until a consumer needs them.
+}
+
+// How the Runner encodes a stream. One encoder serves every subscriber of
+// the same stream and profile, so viewers asking for the defaults share it.
+message VideoProfile {
+  // Absence means H.264.
+  VideoCodec codec = 1;
+  // Largest coded size, 16..=4096 per side. The stream is scaled down to
+  // fit, keeping its aspect ratio, and never enlarged. Absence means
+  // 1920x1080.
+  auv.api.image.v1.PixelSize max_size = 2;
+  // 100..=100000. Absence means 8000 kbps.
+  optional uint32 target_bitrate_kbps = 3;
+  // Longest distance between key frames, 100 ms..=60 s. Absence means 2 s.
+  google.protobuf.Duration keyframe_interval = 4;
+}
+
+message SubscribeVideoRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  VideoProfile video = 3;
+}
+
+message SubscribeVideoResponse {
+  oneof event {
+    StreamStatus status = 1;
+    VideoConfig config = 2;
+    VideoChunk chunk = 3;
+    VideoGap gap = 4;
+  }
+}
+
+// Describes the chunks that follow; sent before the first chunk and again
+// when the coded format changes.
+message VideoConfig {
+  VideoCodec codec = 1;
+  // WebCodecs / RFC 6381 codec string, e.g. "avc1.64002a".
+  string codec_string = 2;
+  uint32 coded_width = 3;
+  uint32 coded_height = 4;
+  // Platform encoder identity, e.g.
+  // "videotoolbox.com.apple.videotoolbox.videoencoder.ave.avc".
+  string encoder = 5;
+  bool hardware = 6;
+  uint32 target_bitrate_kbps = 7;
+  // The host monotonic clock of FrameTime against the Unix clock, read back
+  // to back, so a viewer on the same host can place chunk times on its own
+  // clock.
+  ClockAnchor clock = 8;
+  // Why the platform did not give its preferred hardware low-latency
+  // encoder; empty when it did.
+  string encoder_fallback_reason = 9;
+}
+
+message ClockAnchor {
+  int64 host_monotonic_ns = 1;
+  int64 unix_time_ns = 2;
+}
+
+// One encoded access unit. Chunks are Annex B (start codes); key chunks
+// start with their SPS and PPS, so WebCodecs needs no `description`.
+message VideoChunk {
+  bool key = 1;
+  // Microseconds since the first chunk this subscription received.
+  int64 timestamp_us = 2;
+  bytes data = 3;
+  // The source frame's times.
+  FrameTime time = 4;
+  // Diagnostic: host monotonic ns when the encoder returned the chunk.
+  int64 encoded_time_ns = 5;
+  // Diagnostic: host monotonic ns when the Runner handed this message to the
+  // transport.
+  int64 sent_time_ns = 6;
+}
+
+// Why a subscriber did not receive every chunk.
+enum VideoGapCause {
+  VIDEO_GAP_CAUSE_UNSPECIFIED = 0;
+  // The subscriber read slower than the encoder produced; its queue filled.
+  VIDEO_GAP_CAUSE_SUBSCRIBER_BEHIND = 1;
+  // The platform encoder failed a frame, so the chunks after it until the
+  // next key chunk would not decode.
+  VIDEO_GAP_CAUSE_ENCODER_ERROR = 2;
+}
+
+// Chunks this subscriber missed. The next chunk is a key chunk.
+message VideoGap {
+  // Chunks (or failed frames) skipped since the last delivered chunk.
+  uint64 dropped_chunks = 1;
+  // The cause that started the gap.
+  VideoGapCause cause = 2;
+  string detail = 3;
+}
+
+// ---- stream recording ----
+
+message StartStreamRecordingRequest {
+  StreamSelector stream = 1;
+  // Used when `stream` names a target.
+  StreamProfile profile = 2;
+  // Absence means the viewer profile, so a viewer and the recording share
+  // one encoder.
+  VideoProfile video = 3;
+  // A segment closes at the first key frame after this long, at least 1 s
+  // and at most 1 h; a value outside that range fails with INVALID_ARGUMENT.
+  // Absence means 60 s.
+  google.protobuf.Duration segment_duration = 4;
+  // Used when `stream` names a target: the recording stops after this long
+  // without a GetStreamRecording, so it ends when its client goes away.
+  // Absence means 60 s; at most 1 h. Set only with a target: a recording on
+  // an explicit lease stops when that lease ends, and the lease keeps its own
+  // idle timeout.
+  google.protobuf.Duration idle_timeout = 5;
+}
+
+// Names one stream recording, as `CaptureStreamRef` names a stream.
+message StreamRecordingRef {
+  string stream_recording_id = 1;
+}
+
+message StartStreamRecordingResponse {
+  StreamRecordingRef recording = 1;
+  CaptureStreamRef stream = 2;
+}
+
+message StopStreamRecordingRequest {
+  StreamRecordingRef recording = 1;
+}
+
+message StopStreamRecordingResponse {
+  StreamRecording recording = 1;
+}
+
+message GetStreamRecordingRequest {
+  StreamRecordingRef recording = 1;
+}
+
+message GetStreamRecordingResponse {
+  StreamRecording recording = 1;
+}
+
+// A recording of one capture stream. A stopped recording stays readable for
+// a while after it ends; the Runner keeps a bounded number of them.
+message StreamRecording {
+  string stream_recording_id = 1;
+  CaptureStreamRef stream = 2;
+  bool running = 3;
+  repeated StreamRecordingSegment segments = 4;
+  // Chunks written over every segment.
+  uint64 frames = 5;
+  // Source frames the encoder dropped before encoding, plus chunks the
+  // recording skipped (a gap, or chunks before a segment's first key frame).
+  uint64 dropped_frames = 6;
+  // Bytes written over every segment, including the open one.
+  uint64 byte_length = 7;
+  // Media time recorded so far.
+  google.protobuf.Duration duration = 8;
+  // Set when the recording ended on an error (encoder failure, lost stream,
+  // write failure).
+  string error = 9;
+}
+
+// One closed fragmented MP4 segment. It starts with a key frame; its media
+// time 0 is `base_time_ns` on the FrameTime host monotonic clock.
+message StreamRecordingSegment {
+  uint32 index = 1;
+  // Where the segment bytes live.
+  oneof location {
+    // `auv://runs/{run}/artifacts/{id}` when the recording belongs to a
+    // traced Run.
+    string artifact_uri = 2;
+    // Fallback when no traced Run holds the segment (a Runner started
+    // without a trace store, or an artifact that could not be stored): the
+    // segment file on the Runner host.
+    string runner_path = 3;
+  }
+  uint64 byte_length = 4;
+  int64 base_time_ns = 5;
+  uint64 first_sequence = 6;
+  uint64 last_sequence = 7;
+  uint64 frames = 8;
+  google.protobuf.Duration duration = 9;
+}
