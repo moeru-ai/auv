@@ -12,84 +12,13 @@
 #![cfg(target_os = "macos")]
 mod support;
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use auv_driver_common::Driver;
-use auv_driver_common::{CaptureStreamCapability, FrameSink, StreamConfig, StreamFrame, StreamInterruption, host_monotonic_ns};
+use auv_driver_common::{CaptureStreamCapability, StreamConfig, StreamInterruption, host_monotonic_ns};
 use auv_driver_macos::MacosDriver;
-use support::{Fixture, fixture_window, summary};
-
-/// Frame facts the sink records; at most the newest `StreamFrame` is kept
-/// alive, as the Runner's newest-frame slot does.
-#[derive(Default)]
-struct Recorded {
-  /// (arrival ns, source ns, pixel width, pixel height, bounds w, bounds h)
-  frames: Vec<(i64, Option<i64>, u32, u32, f64, f64)>,
-  newest: Option<StreamFrame>,
-  unchanged: usize,
-  interruptions: Vec<StreamInterruption>,
-  after_stop: usize,
-  stopped: bool,
-}
-
-#[derive(Default)]
-struct RecordingSink {
-  state: Mutex<Recorded>,
-  changed: Condvar,
-}
-
-impl RecordingSink {
-  /// Waits until `done` holds for the recorded state, or panics at `timeout`.
-  fn wait_until(&self, timeout: Duration, what: &str, done: impl Fn(&Recorded) -> bool) {
-    assert!(self.reaches(timeout, done), "timed out after {timeout:?} waiting for {what}");
-  }
-
-  /// Whether `done` holds for the recorded state within `timeout`.
-  fn reaches(&self, timeout: Duration, done: impl Fn(&Recorded) -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    let mut state = self.state.lock().unwrap();
-    while !done(&state) {
-      let left = deadline.saturating_duration_since(Instant::now());
-      if left.is_zero() {
-        return false;
-      }
-      state = self.changed.wait_timeout(state, left).unwrap().0;
-    }
-    true
-  }
-}
-
-impl FrameSink for RecordingSink {
-  fn frame(&self, frame: StreamFrame) {
-    let mut state = self.state.lock().unwrap();
-    if state.stopped {
-      state.after_stop += 1;
-    }
-    state.frames.push((
-      frame.time.arrival_time_ns,
-      frame.time.source_time_ns,
-      frame.pixel_size.width,
-      frame.pixel_size.height,
-      frame.bounds.size.width,
-      frame.bounds.size.height,
-    ));
-    state.newest = Some(frame);
-    self.changed.notify_all();
-  }
-
-  fn unchanged(&self, _arrival_time_ns: i64) {
-    self.state.lock().unwrap().unchanged += 1;
-  }
-
-  fn interrupted(&self, interruption: StreamInterruption) {
-    // Never panic on the sample queue; the test asserts afterwards.
-    self.state.lock().unwrap().interruptions.push(interruption);
-    self.changed.notify_all();
-  }
-
-  fn resumed(&self) {}
-}
+use support::{Fixture, RecordingSink, fixture_window, summary};
 
 #[test]
 #[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]

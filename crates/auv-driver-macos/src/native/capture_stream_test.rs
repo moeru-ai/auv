@@ -19,6 +19,7 @@ fn context(sink: Arc<dyn FrameSink>) -> StreamContext {
     opened_scale: 2.,
     backing_scale: 2.,
     origin: None,
+    source_kind: StreamSource::Window(1).source_kind(),
     suspended: AtomicBool::new(false),
   }
 }
@@ -58,7 +59,7 @@ fn native_frame(stream_id: u64, width: u32, height: u32, content_scale: f64) -> 
 fn activation_delivers_the_first_frame_before_start_returns() {
   let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
   let sink = Arc::new(Sink::default());
-  let stream = start_stream(NativeWindowStream { id: Some(id) }, context(sink.clone()), |id| {
+  let stream = start_stream(NativeCaptureStream { id: Some(id) }, context(sink.clone()), |id| {
     // No ScreenCaptureKit, window lookup or pixel read is involved.
     deliver_frame(native_frame(id, 800, 600, 1.));
     ok()
@@ -79,7 +80,7 @@ fn activation_delivers_the_first_frame_before_start_returns() {
 fn failed_activation_removes_the_callback_context() {
   let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
   let sink = Arc::new(Sink::default());
-  let error = start_stream(NativeWindowStream { id: Some(id) }, context(sink.clone()), |_| ffi::NativeActionResponse {
+  let error = start_stream(NativeCaptureStream { id: Some(id) }, context(sink.clone()), |_| ffi::NativeActionResponse {
     ok: false,
     error_message: Some("start failed".to_string()),
     recovery_hint: None,
@@ -90,6 +91,33 @@ fn failed_activation_removes_the_callback_context() {
   assert!(super::context(id).is_none());
   deliver_frame(native_frame(id, 800, 600, 1.));
   assert!(sink.0.lock().unwrap().is_empty(), "no frames after a failed start");
+}
+
+// A display stream shares the window stream's delivery path; only its
+// context differs. Its frames carry the display frame, the screen origin the
+// driver passed and the present-target time kind.
+#[test]
+fn display_stream_frames_carry_the_display_geometry_and_present_target_time() {
+  let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+  let sink = Arc::new(Sink::default());
+  let origin = Position::in_screen(auv_driver_common::ScreenPoint::new(-1512., 0.));
+  let display = StreamContext {
+    opened_frame: Rect::new(-1512., 0., 1512., 982.),
+    opened_scale: 2.,
+    origin: Some(origin.clone()),
+    source_kind: StreamSource::Display(2).source_kind(),
+    ..context(sink.clone())
+  };
+  let stream = start_stream(NativeCaptureStream { id: Some(id) }, display, |_| ok()).unwrap();
+  deliver_frame(native_frame(id, 3024, 1964, 1.));
+  drop(stream);
+  let frames = sink.0.lock().unwrap();
+  assert_eq!(frames.len(), 1);
+  assert_eq!(frames[0].bounds, Rect::new(-1512., 0., 1512., 982.));
+  assert_eq!(frames[0].scale_factor, 2.);
+  assert_eq!(frames[0].origin, Some(origin));
+  assert_eq!(frames[0].time.source_kind, SourceTimeKind::PresentTarget);
+  assert_eq!(frames[0].backend, "macos.screencapturekit.stream");
 }
 
 #[test]
@@ -116,11 +144,11 @@ fn smaller_window_content_reports_its_own_size() {
 // `contentScale` 0.5 for content at the opened size, because it counts output
 // pixels per backing pixel. The scale was taken as the opened scale times it.
 //
-// Before the fix, a logical frame reported scale 0.5 and twice the window
+// Before the fix, a logical frame reported scale 0.5 and twice the target
 // size.
-// The fix keeps the window frame at one pixel per point.
+// The fix keeps the target frame at one pixel per point.
 #[test]
-fn logical_content_at_the_opened_size_keeps_the_window_frame() {
+fn logical_content_at_the_opened_size_keeps_the_target_frame() {
   let sink: Arc<dyn FrameSink> = Arc::new(Sink::default());
   let logical = StreamContext {
     opened_scale: 1.,
@@ -159,7 +187,7 @@ impl FrameSink for PanickingSink {
 #[test]
 fn a_panicking_sink_does_not_unwind_into_the_sample_queue() {
   let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-  let stream = start_stream(NativeWindowStream { id: Some(id) }, context(Arc::new(PanickingSink)), |_| ok()).unwrap();
+  let stream = start_stream(NativeCaptureStream { id: Some(id) }, context(Arc::new(PanickingSink)), |_| ok()).unwrap();
   deliver_frame(native_frame(id, 800, 600, 1.));
   deliver_frame(native_frame(id, 800, 600, 1.));
   drop(stream);
@@ -203,7 +231,7 @@ impl FrameSink for EventSink {
 fn unchanged_content_after_a_suspension_resumes_the_sink() {
   let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
   let sink = Arc::new(EventSink::default());
-  let stream = start_stream(NativeWindowStream { id: Some(id) }, context(sink.clone()), |_| ok()).unwrap();
+  let stream = start_stream(NativeCaptureStream { id: Some(id) }, context(sink.clone()), |_| ok()).unwrap();
   deliver_unchanged(id, 1);
   deliver_interruption(id, false, "suspended".to_string());
   deliver_unchanged(id, 2);

@@ -5,18 +5,20 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-// Resident ScreenCaptureKit window streams behind
-// `auv_driver_common::CaptureStream`.
+// Resident ScreenCaptureKit window and display streams behind
+// `auv_driver_common::CaptureStream`. Both run through one `ContentStream`;
+// only the content filter and the window-only settings differ.
 //
 // Each stream pushes frame metadata into Rust (`native_capture_stream_*`) from
 // its SCK sample queue. Pixels stay in the IOSurface-backed `CVPixelBuffer`
 // SCK handed out: the buffer is retained behind an integer handle until Rust
 // releases it, and CPU RGBA is produced only by `copy_stream_frame_rgba`.
 //
-// Lifecycle: `prepare_window_stream` resolves the window and builds the
-// SCStream without starting it, Rust installs its callback context, then
-// `start_capture_stream` activates capture. A static window may produce only
-// one complete frame, so the context must exist before activation.
+// Lifecycle: `prepare_capture_stream` resolves the window or display and
+// builds the SCStream without starting it, Rust installs its callback
+// context, then `start_capture_stream` activates capture. Static content may
+// produce only one complete frame, so the context must exist before
+// activation.
 
 private func nowUptimeNs() -> Int64 {
   Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
@@ -62,10 +64,16 @@ final class RetainedFrames {
 }
 
 @available(macOS 14.0, *)
-private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
+private final class ContentStream: NSObject, SCStreamOutput, SCStreamDelegate {
   private static let queueKey = DispatchSpecificKey<UInt64>()
 
   let id: UInt64
+  /// "window" or "display", for interruption reasons.
+  private let targetNoun: String
+  /// Whether the output follows the content size (`followWindowSize`). Only
+  /// window streams do; see TODO(macos-display-stream-mode-change) in
+  /// `native/capture_stream.rs`.
+  private let followsContentSize: Bool
   /// Configured output pixels per point (1 for a logical stream) over the
   /// content's backing pixels per point. `contentScale` counts output pixels
   /// per backing pixel, so a logical stream on a 2x display reports 0.5.
@@ -97,8 +105,10 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   /// A scheduled output resize and the pixel size it applies.
   private var resize: (work: DispatchWorkItem, width: Int, height: Int)?
 
-  init(id: UInt64, outputPerBackingPixel: CGFloat) {
+  init(id: UInt64, targetNoun: String, followsContentSize: Bool, outputPerBackingPixel: CGFloat) {
     self.id = id
+    self.targetNoun = targetNoun
+    self.followsContentSize = followsContentSize
     self.outputPerBackingPixel = outputPerBackingPixel
     queue = DispatchQueue(label: "auv.capture-stream.\(id)", qos: .userInteractive)
     queue.setSpecific(key: Self.queueKey, value: id)
@@ -198,7 +208,9 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     case .complete:
       guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
       let content = contentPixelRect(buffer: buffer, contentRect: contentRect, scaleFactor: scaleFactor)
-      followWindowSize(stream, content: content, contentScale: contentScale)
+      if followsContentSize {
+        followWindowSize(stream, content: content, contentScale: contentScale)
+      }
       let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
       // PTS is on the host time clock (`mach_absolute_time`); in ns it is the
       // CLOCK_UPTIME_RAW domain the arrival time uses.
@@ -218,8 +230,14 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     // a Space lookup through private APIs; deferred until the owner approves that slice.
     case .idle:
       native_capture_stream_unchanged(id, arrival)
+    // TODO(macos-display-stream-gone): for a display, `.blank` and
+    // `.suspended` (a sleeping or mirrored display) are reported as a
+    // suspension too, and a disconnected display is expected to end the
+    // stream through `didStopWithError` (lost), as for a window. Neither is
+    // checked live: the slice ran on one Mac with one display that was not
+    // put to sleep. Check them with a second display or a display-sleep run.
     case .blank, .suspended:
-      native_capture_stream_interrupted(id, false, "ScreenCaptureKit reported the window \(status == .blank ? "blank" : "suspended")".intoRustString())
+      native_capture_stream_interrupted(id, false, "ScreenCaptureKit reported the \(targetNoun) \(status == .blank ? "blank" : "suspended")".intoRustString())
     case .stopped:
       markEnded()
       native_capture_stream_interrupted(id, true, "ScreenCaptureKit stopped the stream".intoRustString())
@@ -299,10 +317,10 @@ private func contentPixelRect(buffer: CVPixelBuffer, contentRect: CGRect, scaleF
   return rect.isEmpty ? full : rect
 }
 
-/// Open streams by Rust stream id. Values are `WindowStream`s, typed as
+/// Open streams by Rust stream id. Values are `ContentStream`s, typed as
 /// `AnyObject` because the class is only available on macOS 14+.
-private final class WindowStreams {
-  static let shared = WindowStreams()
+private final class ContentStreams {
+  static let shared = ContentStreams()
   private let lock = NSLock()
   private var streams: [UInt64: AnyObject] = [:]
 
@@ -327,31 +345,50 @@ private final class WindowStreams {
 
 private func streamOpenError(_ message: String, _ recovery: String) -> NativeStreamOpenResponse {
   NativeStreamOpenResponse(
-    pixel_width: 0, pixel_height: 0, window_x: 0, window_y: 0, window_width: 0, window_height: 0, point_pixel_scale: 0,
+    pixel_width: 0, pixel_height: 0, frame_x: 0, frame_y: 0, frame_width: 0, frame_height: 0, point_pixel_scale: 0,
     error_message: message.intoRustString(), recovery_hint: recovery.intoRustString())
 }
 
-/// Resolves the window and builds its SCStream without starting it.
-func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse {
+/// Resolves the window or display and builds its SCStream without starting
+/// it.
+func prepare_capture_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse {
   guard #available(macOS 14.0, *) else {
     return streamOpenError("capture streams require macOS 14.0 or newer", "use a supported macOS version")
   }
-  guard request.window_id >= 0, request.window_id <= Int64(UInt32.max) else {
-    return streamOpenError("window id \(request.window_id) is not a CGWindowID", "resolve the window again and retry")
+  let isWindow: Bool
+  let targetNoun: String
+  switch request.target {
+  case .Window:
+    isWindow = true
+    targetNoun = "window"
+  case .Display:
+    isWindow = false
+    targetNoun = "display"
+  }
+  guard request.target_id >= 0, request.target_id <= Int64(UInt32.max) else {
+    return streamOpenError(
+      "\(targetNoun) id \(request.target_id) is not a \(isWindow ? "CGWindowID" : "CGDirectDisplayID")",
+      "resolve the \(targetNoun) again and retry")
   }
   // NOTICE(capture-stream-open-cost): the `SCShareableContent` lookup is most
   // of a one-shot window capture's cost. A stream pays it once at open
   // instead of on every capture.
-  let target: WindowCaptureTarget
-  switch resolveWindowCaptureTarget(windowID: UInt32(request.window_id), logical: request.logical, deadline: .now() + .seconds(10)) {
-  case .success(let resolved):
-    target = resolved
+  let id = UInt32(request.target_id)
+  let deadline = DispatchTime.now() + .seconds(10)
+  let resolved =
+    isWindow
+    ? resolveWindowCaptureTarget(windowID: id, logical: request.logical, deadline: deadline)
+    : resolveDisplayCaptureTarget(displayID: id, logical: request.logical, deadline: deadline)
+  let target: CaptureTarget
+  switch resolved {
+  case .success(let found):
+    target = found
   case .failure(.lookupTimedOut):
     return streamOpenError("ScreenCaptureKit content lookup timed out after 10s", "verify Screen Recording permission and retry")
   case .failure(.lookupFailed(let error)):
     return streamOpenError("ScreenCaptureKit content lookup failed: \(error)", "verify Screen Recording permission and retry")
-  case .failure(.windowNotFound(let missing)):
-    return streamOpenError("window \(missing) not found", "resolve the window again and retry")
+  case .failure(.notFound(let missing)):
+    return streamOpenError("\(missing) not found", "resolve the \(targetNoun) again and retry")
   }
 
   let configuration = target.configuration
@@ -368,27 +405,28 @@ func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpen
   // one. Rust passes the depth so it can account for the frames it holds;
   // see `WINDOW_STREAM_QUEUE_DEPTH` in `native/capture_stream.rs`.
   configuration.queueDepth = Int(min(max(request.queue_depth, 3), 8))
-  // Owner decision (streams only): include sheets, popovers and menus of the
-  // window, as OBS does on macOS 14.2+ and as WGC `IncludeSecondaryWindows`
-  // does on Windows. One-shot window captures keep their output; see
-  // TODO(window-capture-child-windows) in `Capture.swift`.
-  if #available(macOS 14.2, *) {
+  // Owner decision (window streams only): include sheets, popovers and menus
+  // of the window, as OBS does on macOS 14.2+ and as WGC
+  // `IncludeSecondaryWindows` does on Windows. One-shot window captures keep
+  // their output; see TODO(window-capture-child-windows) in `Capture.swift`.
+  // A display filter shows every window on the display anyway.
+  if isWindow, #available(macOS 14.2, *) {
     configuration.includeChildWindows = true
   }
 
   let outputScale = request.logical ? 1.0 : target.pointPixelScale
-  let stream = WindowStream(
-    id: request.stream_id,
+  let stream = ContentStream(
+    id: request.stream_id, targetNoun: targetNoun, followsContentSize: isWindow,
     outputPerBackingPixel: target.pointPixelScale > 0 ? outputScale / target.pointPixelScale : 1)
   if let error = stream.prepare(filter: target.filter, configuration: configuration) {
-    return streamOpenError("ScreenCaptureKit stream preparation failed: \(error)", "verify the window is capturable and retry")
+    return streamOpenError("ScreenCaptureKit stream preparation failed: \(error)", "verify the \(targetNoun) is capturable and retry")
   }
-  WindowStreams.shared.insert(request.stream_id, stream)
-  let frame = target.window.frame
+  ContentStreams.shared.insert(request.stream_id, stream)
+  let frame = target.frame
   return NativeStreamOpenResponse(
     pixel_width: Int64(configuration.width), pixel_height: Int64(configuration.height),
-    window_x: Double(frame.minX), window_y: Double(frame.minY),
-    window_width: Double(frame.width), window_height: Double(frame.height),
+    frame_x: Double(frame.minX), frame_y: Double(frame.minY),
+    frame_width: Double(frame.width), frame_height: Double(frame.height),
     point_pixel_scale: Double(target.pointPixelScale),
     error_message: nil, recovery_hint: nil)
 }
@@ -396,11 +434,11 @@ func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpen
 /// Activates a prepared stream. Rust installs its callback context before
 /// calling this.
 func start_capture_stream(stream_id: UInt64) -> NativeActionResponse {
-  guard #available(macOS 14.0, *), let stream = WindowStreams.shared.get(stream_id) as? WindowStream else {
-    return nativeActionError("capture stream was not prepared", "prepare a window stream before starting it")
+  guard #available(macOS 14.0, *), let stream = ContentStreams.shared.get(stream_id) as? ContentStream else {
+    return nativeActionError("capture stream was not prepared", "prepare a capture stream before starting it")
   }
   if let error = stream.start() {
-    return nativeActionError("ScreenCaptureKit stream start failed: \(error)", "verify the window is capturable and retry")
+    return nativeActionError("ScreenCaptureKit stream start failed: \(error)", "verify the capture target is capturable and retry")
   }
   return nativeActionOk()
 }
@@ -408,7 +446,7 @@ func start_capture_stream(stream_id: UInt64) -> NativeActionResponse {
 /// Stops a prepared or started stream and drains its sample queue. Unknown
 /// ids are already stopped.
 func stop_capture_stream(stream_id: UInt64) -> NativeActionResponse {
-  guard #available(macOS 14.0, *), let stream = WindowStreams.shared.remove(stream_id) as? WindowStream else {
+  guard #available(macOS 14.0, *), let stream = ContentStreams.shared.remove(stream_id) as? ContentStream else {
     return nativeActionOk()
   }
   if let error = stream.stop() {
