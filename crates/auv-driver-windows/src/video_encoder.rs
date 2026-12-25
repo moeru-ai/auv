@@ -245,7 +245,7 @@ mod native {
   use std::time::{Duration, Instant};
 
   use auv_driver_common::{
-    DriverError, DriverResult, EncodedChunk, EncodedSink, EncoderInfo, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig,
+    DriverError, DriverResult, EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig,
     host_monotonic_ns,
   };
   use windows::Win32::Foundation::{LUID, RECT};
@@ -660,7 +660,7 @@ mod native {
         Ok(event) => event,
         Err(error) => {
           if error.code() != MF_E_SHUTDOWN {
-            shared.sink.failed(format!("reading encoder events failed: {error}"));
+            shared.sink.failed(backend(format!("reading encoder events failed: {error}")));
           }
           break;
         }
@@ -675,7 +675,7 @@ mod native {
         shared.changed.notify_all();
       } else if kind == METransformHaveOutput.0 {
         if let Err(message) = take_output(source, shared, &mut sequence_header, &mut output_sample) {
-          shared.sink.failed(message);
+          shared.sink.failed(backend(message));
         }
       } else if kind == METransformDrainComplete.0 {
         lock(&shared.state).drained = true;
@@ -689,7 +689,7 @@ mod native {
         // https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts
         // SAFETY: a live event.
         let status = unsafe { event.GetStatus() }.map_or_else(|error| error.to_string(), |status| format!("{status:?}"));
-        shared.sink.failed(format!("the encoder reported an error: {status}"));
+        shared.sink.failed(backend(format!("the encoder reported an error: {status}")));
         break;
       }
     }
@@ -783,7 +783,7 @@ mod native {
     };
     let completed = lock(&shared.state).in_flight.complete(sample_time);
     if completed.dropped > 0 {
-      shared.sink.failed(format!("the encoder returned no output for {} frame(s)", completed.dropped));
+      shared.sink.failed(backend(format!("the encoder returned no output for {} frame(s)", completed.dropped)));
     }
     let Some(time) = completed.time else {
       return Err(format!("the encoder returned a frame at {sample_time} that was not submitted"));
@@ -1059,11 +1059,11 @@ mod native {
   }
 
   impl VideoEncoder for MfVideoEncoder {
-    fn info(&self) -> EncoderInfo {
-      self.info.clone()
+    fn info(&self) -> &EncoderInfo {
+      &self.info
     }
 
-    fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()> {
+    fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()> {
       let Some(transform) = self.transform.clone() else {
         return Err(backend("encoding a frame failed: the video encoder is finished"));
       };
@@ -1109,7 +1109,9 @@ mod native {
       };
       self.take_input_request()?;
       lock(&self.shared.state).in_flight.submit(sample_time, frame.time, index);
-      if force_key && let Some(codec) = &self.codec {
+      if key_frame == KeyFrame::Force
+        && let Some(codec) = &self.codec
+      {
         // SAFETY: a property write on a live encoder; it applies to the next input.
         let _ = unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
       }

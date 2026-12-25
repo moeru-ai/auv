@@ -20,8 +20,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use auv_driver_common::{
-  CaptureStreamCapability, Driver, EncodedChunk, EncodedSink, FrameSink, PixelSize, StreamConfig, StreamFrame, StreamInterruption,
-  VideoCodec, VideoEncoderCapability, VideoEncoderConfig, host_monotonic_ns,
+  CaptureStreamCapability, Driver, DriverError, EncodedChunk, EncodedSink, FrameSink, KeyFrame, PixelSize, StreamConfig, StreamFrame,
+  StreamInterruption, VideoCodec, VideoEncoderCapability, VideoEncoderConfig, host_monotonic_ns,
 };
 use auv_driver_macos::MacosDriver;
 use auv_video::h264;
@@ -69,8 +69,8 @@ impl EncodedSink for Chunks {
     self.changed.notify_all();
   }
 
-  fn failed(&self, reason: String) {
-    self.failures.lock().unwrap().push(reason);
+  fn failed(&self, error: DriverError) {
+    self.failures.lock().unwrap().push(error.to_string());
   }
 }
 
@@ -112,12 +112,17 @@ fn stream_frames_encode_to_decodable_h264_access_units() {
       eprintln!("encoder open took {:.1} ms", (opened - opening) as f64 / 1e6);
       // Frames the stream delivered while the session was being created.
       *tap.skipped.lock().unwrap() = 0;
-      let info = encoder.info();
+      let info = encoder.info().clone();
       let mut submitted = vec![first.time];
-      encoder.encode(&first, false).expect("encode the first frame");
+      encoder.encode(&first, KeyFrame::Auto).expect("encode the first frame");
       drop(first);
       for frame in frames.iter() {
-        encoder.encode(&frame, submitted.len() == FORCED_KEY_AT).expect("encode a stream frame");
+        let key_frame = if submitted.len() == FORCED_KEY_AT {
+          KeyFrame::Force
+        } else {
+          KeyFrame::Auto
+        };
+        encoder.encode(&frame, key_frame).expect("encode a stream frame");
         submitted.push(frame.time);
       }
       encoder.finish().expect("finish the encoder");

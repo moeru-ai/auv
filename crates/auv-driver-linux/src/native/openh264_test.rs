@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use auv_driver_common::geometry::Rect;
-use auv_driver_common::{FramePixels, FrameTime};
+use auv_driver_common::{DriverError, FramePixels, FrameTime};
 use auv_video::h264::{NalType, annex_b_nal_units};
 
 use super::*;
@@ -142,8 +142,8 @@ impl EncodedSink for Chunks {
     self.0.lock().unwrap().push(chunk);
   }
 
-  fn failed(&self, reason: String) {
-    panic!("encoder failed: {reason}");
+  fn failed(&self, error: DriverError) {
+    panic!("encoder failed: {error}");
   }
 }
 
@@ -157,18 +157,14 @@ fn config(size: PixelSize, target_bitrate_kbps: u32) -> VideoEncoderConfig {
   }
 }
 
-struct Named;
+struct Named(EncoderInfo);
 
 impl VideoEncoder for Named {
-  fn info(&self) -> EncoderInfo {
-    EncoderInfo {
-      name: "nvenc.test".to_string(),
-      hardware: true,
-      fallback_reason: None,
-    }
+  fn info(&self) -> &EncoderInfo {
+    &self.0
   }
 
-  fn encode(&mut self, _frame: &StreamFrame, _force_key: bool) -> DriverResult<()> {
+  fn encode(&mut self, _frame: &StreamFrame, _key_frame: KeyFrame) -> DriverResult<()> {
     Ok(())
   }
 
@@ -179,7 +175,12 @@ impl VideoEncoder for Named {
 
 #[test]
 fn an_open_nvenc_encoder_is_kept() {
-  let encoder = fall_back(Ok(Box::new(Named)), config(PixelSize::new(640, 360), 4000), Arc::new(Chunks::default())).unwrap();
+  let named = Named(EncoderInfo {
+    name: "nvenc.test".to_string(),
+    hardware: true,
+    fallback_reason: None,
+  });
+  let encoder = fall_back(Ok(Box::new(named)), config(PixelSize::new(640, 360), 4000), Arc::new(Chunks::default())).unwrap();
 
   assert_eq!(encoder.info().name, "nvenc.test");
 }
@@ -385,7 +386,7 @@ fn openh264_encodes_rgba_frames_into_decodable_h264_access_units() {
   let sink = Arc::new(Chunks::default());
   let nvenc = Err(DriverError::unsupported("NVENC video encoding without an NVIDIA GPU"));
   let mut encoder = fall_back(nvenc, config(size, 2000), sink.clone()).expect("openh264 opens");
-  let info = encoder.info();
+  let info = encoder.info().clone();
   assert!(!info.hardware);
   assert!(info.name.starts_with("openh264.2."), "{}", info.name);
   assert_eq!(
@@ -407,7 +408,16 @@ fn openh264_encodes_rgba_frames_into_decodable_h264_access_units() {
     let mut i420 = Vec::new();
     rgba_to_i420(scaled.as_raw(), size, &mut i420).unwrap();
     sources.push(i420[..640 * 360].to_vec());
-    encoder.encode(&frame(index, image), index == 100).expect("frame encodes");
+    encoder
+      .encode(
+        &frame(index, image),
+        if index == 100 {
+          KeyFrame::Force
+        } else {
+          KeyFrame::Auto
+        },
+      )
+      .expect("frame encodes");
   }
   encoder.finish().expect("encoder finishes");
 
@@ -468,7 +478,7 @@ fn openh264_encode_timings() {
     for index in 0..count {
       let frame = frame(index, frames[index as usize % frames.len()].clone());
       let started = Instant::now();
-      encoder.encode(&frame, false).unwrap();
+      encoder.encode(&frame, KeyFrame::Auto).unwrap();
       total += started.elapsed();
     }
     encoder.finish().unwrap();

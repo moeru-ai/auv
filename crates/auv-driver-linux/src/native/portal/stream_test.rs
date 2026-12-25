@@ -46,7 +46,7 @@ fn frame(arrival_ns: i64, width: u32, height: u32, bounds: Rect) -> StreamFrame 
     bounds,
     scale_factor: f64::from(width) / bounds.size.width,
     origin: None,
-    backend: SHM_BACKEND.to_string(),
+    backend: SHM_BACKEND,
     pixels: Arc::new(SolidPixels(PixelSize::new(width, height))),
   }
 }

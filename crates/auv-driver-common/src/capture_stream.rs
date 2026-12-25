@@ -140,7 +140,9 @@ pub struct StreamFrame {
   pub scale_factor: f64,
   /// Image top-left in its owning space, as for [`Capture::origin`].
   pub origin: Option<Position>,
-  pub backend: String,
+  /// Fixed per backend, so a static name: a stream frame is delivered up to
+  /// 60 times a second, and an owned name would allocate on every one.
+  pub backend: &'static str,
   pub pixels: Arc<dyn FramePixels>,
 }
 
@@ -177,7 +179,7 @@ impl StreamFrame {
       image,
       bounds: self.bounds,
       scale_factor: self.scale_factor,
-      backend: self.backend.clone(),
+      backend: self.backend.to_string(),
       fallback_reason: None,
     })
   }

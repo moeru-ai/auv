@@ -173,7 +173,7 @@ struct SlotSink {
   taps: Arc<FrameTaps>,
   /// The backend of the previous frame, so a change (for example a DMA-BUF
   /// stream falling back to SHM) is logged once.
-  backend: Mutex<String>,
+  backend: Mutex<&'static str>,
 }
 
 impl FrameSink for SlotSink {
@@ -182,7 +182,7 @@ impl FrameSink for SlotSink {
       let mut backend = self.backend.lock().expect("stream backend mutex poisoned");
       if *backend != frame.backend {
         tracing::info!(stream = %self.stream_id, backend = %frame.backend, width = frame.pixel_size.width, height = frame.pixel_size.height, "capture stream frame backend");
-        backend.clone_from(&frame.backend);
+        *backend = frame.backend;
       }
     }
     let frame = Arc::new(frame);
@@ -507,7 +507,7 @@ impl Shared {
       stream_id: id.clone(),
       slot: Arc::clone(&slot),
       taps: Arc::clone(&taps),
-      backend: Mutex::new(String::new()),
+      backend: Mutex::new(""),
     });
     let driver = Arc::clone(&self.driver);
     let open_target = target.clone();

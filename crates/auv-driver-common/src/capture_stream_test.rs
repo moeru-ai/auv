@@ -35,7 +35,7 @@ fn frame_with(pixels: RgbaImage, pixel_size: PixelSize) -> StreamFrame {
       },
       WindowPoint::new(0.0, 0.0),
     )),
-    backend: "test.stream".to_string(),
+    backend: "test.stream",
     pixels: Arc::new(SolidPixels(pixels)),
   }
 }

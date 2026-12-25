@@ -28,7 +28,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use auv_api_proto::auv::api::driver::v1 as proto;
-use auv_driver::{EncodedChunk, EncodedSink, EncoderInfo, PixelSize, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig};
+use auv_driver::{
+  DriverError, EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, PixelSize, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig,
+};
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -472,9 +474,9 @@ impl EncodedSink for HubSink {
     state.publish(Arc::new(chunk));
   }
 
-  fn failed(&self, reason: String) {
-    tracing::warn!(%reason, "stream video encoder failed a frame");
-    lock(&self.state).encoder_failed(&reason);
+  fn failed(&self, error: DriverError) {
+    tracing::warn!(%error, "stream video encoder failed a frame");
+    lock(&self.state).encoder_failed(&error.to_string());
   }
 }
 
@@ -680,8 +682,12 @@ impl Worker {
           None => break,
         },
       };
-      let force = self.force_key.swap(false, Ordering::SeqCst) || reopened;
-      if let Err(error) = encoder.encode(&frame, force) {
+      let key_frame = if self.force_key.swap(false, Ordering::SeqCst) || reopened {
+        KeyFrame::Force
+      } else {
+        KeyFrame::Auto
+      };
+      if let Err(error) = encoder.encode(&frame, key_frame) {
         tracing::warn!(stream = %self.stream_id, %error, "stream video frame was not encoded");
         lock(&self.state).encoder_failed(&format!("the video encoder failed a frame: {error}"));
       }
@@ -712,7 +718,7 @@ impl Worker {
     };
     match self.driver.open_video_encoder(config, sink) {
       Ok(opened) => {
-        let info = opened.info();
+        let info = opened.info().clone();
         tracing::info!(stream = %self.stream_id, encoder = %info.name, width = size.width, height = size.height, "stream video encoder opened");
         let mut state = lock(&self.state);
         state.info = Some(info);

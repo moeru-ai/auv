@@ -326,7 +326,9 @@ mod live {
   use std::time::{Duration, Instant};
 
   use auv_driver_common::geometry::{PixelSize, Rect};
-  use auv_driver_common::{EncodedChunk, EncodedSink, FrameTime, SourceTimeKind, StreamFrame, VideoEncoder, host_monotonic_ns};
+  use auv_driver_common::{
+    DriverError, EncodedChunk, EncodedSink, FrameTime, KeyFrame, SourceTimeKind, StreamFrame, VideoEncoder, host_monotonic_ns,
+  };
   use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
   };
@@ -358,8 +360,8 @@ mod live {
       self.changed.notify_all();
     }
 
-    fn failed(&self, reason: String) {
-      self.collected.lock().unwrap().failures.push(reason);
+    fn failed(&self, error: DriverError) {
+      self.collected.lock().unwrap().failures.push(error.to_string());
       self.changed.notify_all();
     }
   }
@@ -442,7 +444,7 @@ mod live {
       bounds: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
       scale_factor: 1.0,
       origin: None,
-      backend: "test.synthetic".to_string(),
+      backend: "test.synthetic",
       pixels,
     }
   }
@@ -485,7 +487,16 @@ mod live {
       let pixels = pool.frame(&source, (width, height));
       let frame = stream_frame(pixels, width, height, index, 1_000_000_000 + i64::from(index) * 16_666_667);
       let submitted = Instant::now();
-      encoder.encode(&frame, index == 45).expect("the encoder takes the frame");
+      encoder
+        .encode(
+          &frame,
+          if index == 45 {
+            KeyFrame::Force
+          } else {
+            KeyFrame::Auto
+          },
+        )
+        .expect("the encoder takes the frame");
       submit_ms.push(submitted.elapsed().as_secs_f64() * 1000.0);
     }
     encoder.finish().expect("the encoder drains");
@@ -555,7 +566,7 @@ mod live {
     for (index, (width, height)) in [(1920, 1080), (1920, 1080), (1000, 700), (1000, 700)].into_iter().enumerate() {
       let source = source_texture(&d3d, width, height);
       let frame = stream_frame(pool.frame(&source, (width, height)), width, height, index as u32, index as i64 * 16_666_667);
-      encoder.encode(&frame, false).expect("the encoder takes the frame");
+      encoder.encode(&frame, KeyFrame::Auto).expect("the encoder takes the frame");
     }
     encoder.finish().expect("the encoder drains");
     let collected = sink.collected.lock().unwrap();
@@ -572,7 +583,7 @@ mod live {
     let mut encoder = open_on(encoder_device, config(640, 360, 60), sink.clone()).expect("a hardware H.264 encoder");
     let source = source_texture(&other_device, 640, 360);
     let frame = stream_frame(TestFramePool::new(Arc::clone(&other_device)).frame(&source, (640, 360)), 640, 360, 0, 0);
-    let error = encoder.encode(&frame, false).unwrap_err();
+    let error = encoder.encode(&frame, KeyFrame::Auto).unwrap_err();
     assert!(error.to_string().contains("another D3D11 device"), "{error}");
     encoder.finish().expect("an encoder with no frames finishes");
   }
@@ -595,7 +606,7 @@ mod live {
         drop(self.encoder.lock().unwrap().take());
         self.dropped.notify_all();
       }
-      fn failed(&self, _: String) {}
+      fn failed(&self, _: DriverError) {}
     }
     let d3d = create_test_d3d_context().expect("a D3D11 device");
     let sink = Arc::new(DroppingSink {
@@ -607,7 +618,7 @@ mod live {
     let frame = stream_frame(TestFramePool::new(Arc::clone(&d3d)).frame(&source, (640, 360)), 640, 360, 0, 0);
     // Holding the slot makes the sink's first chunk wait until the encoder is in it.
     let mut slot = sink.encoder.lock().unwrap();
-    encoder.encode(&frame, false).expect("the encoder takes the frame");
+    encoder.encode(&frame, KeyFrame::Auto).expect("the encoder takes the frame");
     *slot = Some(Box::new(encoder));
     let (slot, timeout) = sink.dropped.wait_timeout_while(slot, Duration::from_secs(5), |slot| slot.is_some()).unwrap();
     assert!(!timeout.timed_out() && slot.is_none(), "the sink dropped the encoder on the event thread");

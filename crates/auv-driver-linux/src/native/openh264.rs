@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use auv_driver_common::error::{DriverError, DriverResult};
 use auv_driver_common::geometry::PixelSize;
 use auv_driver_common::{
-  EncodedChunk, EncodedSink, EncoderInfo, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig, host_monotonic_ns,
+  EncodedChunk, EncodedSink, EncoderInfo, KeyFrame, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig, host_monotonic_ns,
 };
 use libloading::Library;
 
@@ -440,14 +440,14 @@ fn openh264_check(status: c_int, what: &str) -> DriverResult<()> {
 }
 
 impl VideoEncoder for Openh264Encoder {
-  fn info(&self) -> EncoderInfo {
-    self.info.clone()
+  fn info(&self) -> &EncoderInfo {
+    &self.info
   }
 
   /// Encodes one frame on the calling thread. A failure is returned, not
   /// also sent to [`EncodedSink::failed`]: the call is synchronous, so the
   /// caller owns the error.
-  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()> {
+  fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()> {
     if self.finished {
       return Err(backend("the openh264 encoder has finished"));
     }
@@ -479,7 +479,7 @@ impl VideoEncoder for Openh264Encoder {
     picture.uiTimeStamp = frame.time.arrival_time_ns / 1_000_000;
     let output = self.output.as_mut_ptr();
     let vtable = self.vtable();
-    if force_key {
+    if key_frame == KeyFrame::Force {
       // SAFETY: an initialized encoder; -1 asks for an IDR on every layer.
       openh264_check(unsafe { (vtable.ForceIntraFrame)(self.encoder, true, -1) }, "ForceIntraFrame")?;
     }

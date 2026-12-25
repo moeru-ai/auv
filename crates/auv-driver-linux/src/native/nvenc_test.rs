@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use auv_driver_common::geometry::Rect;
-use auv_driver_common::{FramePixels, FrameTime};
+use auv_driver_common::{DriverError, FramePixels, FrameTime};
 
 use super::*;
 
@@ -93,8 +93,8 @@ impl EncodedSink for Chunks {
     self.0.lock().unwrap().push(chunk);
   }
 
-  fn failed(&self, reason: String) {
-    panic!("encoder failed: {reason}");
+  fn failed(&self, error: DriverError) {
+    panic!("encoder failed: {error}");
   }
 }
 
@@ -155,10 +155,19 @@ fn nvenc_encodes_rgba_frames_into_h264_access_units() {
       bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
       scale_factor: 1.0,
       origin: None,
-      backend: "test".into(),
+      backend: "test",
       pixels: Arc::new(Pixels(image)),
     };
-    encoder.encode(&frame, index == 100).expect("frame encodes");
+    encoder
+      .encode(
+        &frame,
+        if index == 100 {
+          KeyFrame::Force
+        } else {
+          KeyFrame::Auto
+        },
+      )
+      .expect("frame encodes");
   }
   encoder.finish().expect("encoder finishes");
 

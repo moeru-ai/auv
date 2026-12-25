@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use auv_driver_common::{
-  DriverError, DriverResult, EncodedChunk, EncodedSink, EncoderInfo, FrameTime, StreamFrame, VideoCodec, VideoEncoder, VideoEncoderConfig,
+  DriverError, DriverResult, EncodedChunk, EncodedSink, EncoderInfo, FrameTime, KeyFrame, StreamFrame, VideoCodec, VideoEncoder,
+  VideoEncoderConfig,
 };
 
 use super::binding::ffi;
 use super::capture_stream::{call_sink, retained_handle};
+use crate::session::backend;
 
 /// The sink of one encoder and the times of frames submitted to it.
 struct EncoderContext {
@@ -137,11 +139,11 @@ pub(crate) struct NativeVideoEncoder {
 }
 
 impl VideoEncoder for NativeVideoEncoder {
-  fn info(&self) -> EncoderInfo {
-    self.info.clone()
+  fn info(&self) -> &EncoderInfo {
+    &self.info
   }
 
-  fn encode(&mut self, frame: &StreamFrame, force_key: bool) -> DriverResult<()> {
+  fn encode(&mut self, frame: &StreamFrame, key_frame: KeyFrame) -> DriverResult<()> {
     let Some(id) = self.id else {
       return Err(DriverError::FailedPrecondition {
         message: "the video encoder is finished".to_string(),
@@ -171,7 +173,7 @@ impl VideoEncoder for NativeVideoEncoder {
     // The stream's source time keeps the encoder's timeline on the frame
     // clock; the arrival time stands in when the OS gave none.
     let pts_ns = frame.time.source_time_ns.unwrap_or(frame.time.arrival_time_ns);
-    let response = ffi::encode_stream_frame(id, handle, pts_ns, submission, force_key);
+    let response = ffi::encode_stream_frame(id, handle, pts_ns, submission, key_frame == KeyFrame::Force);
     if response.ok {
       return Ok(());
     }
@@ -213,17 +215,17 @@ pub(super) fn deliver_sample(sample: ffi::NativeEncodedSample, parameter_sets: &
     return;
   };
   let Some(time) = context.pending().remove(&sample.submission) else {
-    call_sink(|| context.sink.failed(format!("VideoToolbox returned submission {}, which is not pending", sample.submission)));
+    call_sink(|| context.sink.failed(backend(format!("VideoToolbox returned submission {}, which is not pending", sample.submission))));
     return;
   };
   if sample.key && parameter_sets.is_empty() {
-    call_sink(|| context.sink.failed(format!("VideoToolbox key frame {} has no SPS/PPS", time.source_sequence)));
+    call_sink(|| context.sink.failed(backend(format!("VideoToolbox key frame {} has no SPS/PPS", time.source_sequence))));
     return;
   }
   let mut data = Vec::with_capacity(parameter_sets.len() + avcc.len() + avcc.len() / 64 + 16);
   data.extend_from_slice(parameter_sets);
   if let Err(reason) = append_annex_b(&mut data, avcc, sample.nal_length_size as usize) {
-    call_sink(|| context.sink.failed(format!("frame {}: {reason}", time.source_sequence)));
+    call_sink(|| context.sink.failed(backend(format!("frame {}: {reason}", time.source_sequence))));
     return;
   }
   let chunk = EncodedChunk {
@@ -244,7 +246,7 @@ pub(super) fn deliver_failure(encoder_id: u64, submission: u64, reason: String) 
     Some(sequence) => format!("frame {sequence}: {reason}"),
     None => format!("submission {submission}: {reason}"),
   };
-  call_sink(|| context.sink.failed(message));
+  call_sink(|| context.sink.failed(backend(message)));
 }
 
 /// Forgets a submission VideoToolbox dropped on purpose.
