@@ -33,6 +33,8 @@ pub(crate) mod openh264;
 ))]
 mod openh264_sys;
 #[cfg(target_os = "linux")]
+mod shm_buffer;
+#[cfg(target_os = "linux")]
 pub(crate) mod uinput;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_virtual;

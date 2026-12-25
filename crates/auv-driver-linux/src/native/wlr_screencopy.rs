@@ -2,7 +2,7 @@
 //!
 //! On Wayland compositors such as niri, Sway, and Hyprland that expose this protocol,
 //! any output can be captured on demand with orientation restored without a ScreenCast dialog.
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use auv_driver_common::error::DriverResult;
@@ -27,6 +27,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
   zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
+use super::shm_buffer::ShmBuffer;
 use crate::error::{backend, not_found};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,79 +48,6 @@ impl OutputInfo {
       return None;
     }
     Some(Rect::new(f64::from(x), f64::from(y), f64::from(width), f64::from(height)))
-  }
-}
-
-struct ShmBuffer {
-  _fd: OwnedFd,
-  pool: WlShmPool,
-  buffer: WlBuffer,
-  map: *mut u8,
-  length: usize,
-  format: wl_shm::Format,
-  width: u32,
-  height: u32,
-  stride: u32,
-}
-
-impl ShmBuffer {
-  fn allocate(shm: &WlShm, format: wl_shm::Format, width: u32, height: u32, stride: u32, qh: &QueueHandle<State>) -> DriverResult<Self> {
-    if width == 0 || height == 0 || stride == 0 {
-      return Err(backend("wlr-screencopy returned invalid buffer dimensions"));
-    }
-    if u64::from(stride) < u64::from(width) * 4 {
-      return Err(backend(format!("wlr-screencopy stride {stride} is narrower than row width {}", u64::from(width) * 4)));
-    }
-    let length = usize::try_from(u64::from(stride) * u64::from(height)).map_err(|_| backend("wlr-screencopy buffer size overflows"))?;
-    // SAFETY: `name` is a valid NUL-terminated C string with standard CLOEXEC flags.
-    let raw_fd = unsafe { libc::memfd_create(c"auv-wlr-screencopy".as_ptr(), libc::MFD_CLOEXEC) };
-    if raw_fd < 0 {
-      return Err(backend(format!("create screencopy memfd: {}", std::io::Error::last_os_error())));
-    }
-    // SAFETY: `raw_fd` is a freshly created fd uniquely owned by this scope.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: `fd` is valid and `length` is positive.
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), length as libc::off_t) } < 0 {
-      return Err(backend(format!("resize screencopy memfd: {}", std::io::Error::last_os_error())));
-    }
-    let pool_len = i32::try_from(length).map_err(|_| backend("wlr-screencopy buffer exceeds i32 pool size"))?;
-    let pool = shm.create_pool(fd.as_fd(), pool_len, qh, ());
-    let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
-    // SAFETY: mapping covers the exact resized exclusive memfd and is unmapped in Drop.
-    let map = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
-    if map == libc::MAP_FAILED {
-      buffer.destroy();
-      pool.destroy();
-      return Err(backend(format!("mmap screencopy memfd: {}", std::io::Error::last_os_error())));
-    }
-    Ok(Self {
-      _fd: fd,
-      pool,
-      buffer,
-      map: map.cast(),
-      length,
-      format,
-      width,
-      height,
-      stride,
-    })
-  }
-
-  fn bytes(&self) -> &[u8] {
-    // SAFETY: only read after the compositor sends Ready; mapping lifetime is bound to `self`.
-    unsafe { std::slice::from_raw_parts(self.map, self.length) }
-  }
-}
-
-impl Drop for ShmBuffer {
-  fn drop(&mut self) {
-    // Dropping wayland-client proxies does not send destroy; destroy the buffer before the pool.
-    self.buffer.destroy();
-    self.pool.destroy();
-    // SAFETY: `self.map` was mapped by `allocate` with fixed length `self.length`.
-    unsafe {
-      libc::munmap(self.map.cast(), self.length);
-    }
   }
 }
 
@@ -169,7 +97,7 @@ impl State {
       }
     };
     if let Some(frame) = self.frame.as_ref() {
-      frame.copy(&buffer.buffer);
+      frame.copy(buffer.wl_buffer());
     }
     self.buffer = Some(buffer);
   }
@@ -379,7 +307,7 @@ pub fn capture_output(display_id: Option<&str>, target_bounds: Option<Rect>) -> 
     Err(backend("compositor failed wlr-screencopy capture"))
   } else {
     let buffer = state.buffer.as_ref().ok_or_else(|| backend("wlr-screencopy finished without buffer"))?;
-    decode_shm_to_rgba(buffer.bytes(), buffer.format, buffer.width, buffer.height, buffer.stride, state.y_invert, transform)
+    decode_shm_to_rgba(buffer.bytes(), buffer.format(), buffer.width(), buffer.height(), buffer.stride(), state.y_invert, transform)
   };
   if let Some(frame) = state.frame.take() {
     frame.destroy();
