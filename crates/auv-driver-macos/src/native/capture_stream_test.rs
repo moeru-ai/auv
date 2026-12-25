@@ -17,6 +17,7 @@ fn context(sink: Arc<dyn FrameSink>) -> StreamContext {
     sink,
     opened_frame: Rect::new(10., 20., 400., 300.),
     opened_scale: 2.,
+    backing_scale: 2.,
     origin: None,
     suspended: AtomicBool::new(false),
   }
@@ -107,6 +108,27 @@ fn smaller_window_content_reports_its_own_size() {
   let (bounds, scale) = frame_geometry(&context(sink), PixelSize::new(600, 400), 1.);
   assert_eq!(bounds, Rect::new(10., 20., 300., 200.));
   assert_eq!(scale, 2.);
+}
+
+// ROOT CAUSE:
+//
+// If a stream was opened at logical resolution on a 2x display, SCK reported
+// `contentScale` 0.5 for content at the opened size, because it counts output
+// pixels per backing pixel. The scale was taken as the opened scale times it.
+//
+// Before the fix, a logical frame reported scale 0.5 and twice the window
+// size.
+// The fix keeps the window frame at one pixel per point.
+#[test]
+fn logical_content_at_the_opened_size_keeps_the_window_frame() {
+  let sink: Arc<dyn FrameSink> = Arc::new(Sink::default());
+  let logical = StreamContext {
+    opened_scale: 1.,
+    ..context(sink)
+  };
+  let (bounds, scale) = frame_geometry(&logical, PixelSize::new(400, 300), 0.5);
+  assert_eq!(bounds, Rect::new(10., 20., 400., 300.));
+  assert_eq!(scale, 1.);
 }
 
 #[test]

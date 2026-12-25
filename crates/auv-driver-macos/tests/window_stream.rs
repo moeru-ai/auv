@@ -276,3 +276,43 @@ fn stopping_a_stream_whose_window_process_exited_is_a_no_op() {
   stream.stop().expect("stopping an ended stream is a no-op");
   stream.stop().expect("stopping twice is a no-op");
 }
+
+// ROOT CAUSE:
+//
+// If a stream was opened at logical resolution, ScreenCaptureKit reported
+// `contentScale` 0.5 on a 2x display: it is output pixels per backing pixel,
+// not per configured pixel. The stream read it as a window larger than the
+// output, so frames reported half the scale and twice the window size, and
+// window streams resized the output to backing pixels.
+//
+// Before the fix, logical window frames turned into native-size frames with
+// doubled bounds after the resize settled.
+// The fix keeps logical frames at one pixel per point with the window's bounds.
+#[test]
+#[ignore = "opens a test-owned AppKit window and streams it; requires Screen Recording permission"]
+fn logical_window_stream_keeps_one_pixel_per_point() {
+  let mut fixture = Fixture::spawn();
+  fixture.window_id = fixture.expect("ready", Duration::from_secs(60));
+  let session = MacosDriver.open_local().unwrap();
+  let window = fixture_window(&session, &fixture.window_id);
+  let sink = Arc::new(RecordingSink::default());
+  let mut config = StreamConfig::default();
+  config.resolution = auv_driver_common::CaptureResolution::Logical;
+  let mut stream = session.open_window_stream(&window, config, sink.clone()).expect("open the logical window stream");
+  sink.wait_until(Duration::from_secs(5), "the first frame", |state| !state.frames.is_empty());
+  // Past the 150 ms resize settle time, so a wrong output resize shows.
+  std::thread::sleep(Duration::from_millis(600));
+  let newest = sink.state.lock().unwrap().newest.clone().unwrap();
+  stream.stop().expect("stop the stream");
+  // NOTICE: list the window again; a listing taken while the window is still
+  // being shown can report a few points less (seen: 474x348 for 480x352).
+  let window = fixture_window(&session, &fixture.window_id);
+  eprintln!(
+    "logical window stream: {}x{} px, bounds {:?}, scale {}; window {:?}",
+    newest.pixel_size.width, newest.pixel_size.height, newest.bounds, newest.scale_factor, window.frame
+  );
+  assert!((newest.scale_factor - 1.0).abs() < 0.01, "one pixel per point: {}", newest.scale_factor);
+  assert!((f64::from(newest.pixel_size.width) - window.frame.size.width).abs() <= 1.0, "{:?}", newest.pixel_size);
+  assert!((newest.bounds.size.width - window.frame.size.width).abs() <= 1.0, "{:?}", newest.bounds);
+  assert!((newest.bounds.size.height - window.frame.size.height).abs() <= 1.0, "{:?}", newest.bounds);
+}

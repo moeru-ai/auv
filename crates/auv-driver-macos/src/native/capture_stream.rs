@@ -46,6 +46,9 @@ struct StreamContext {
   /// Output pixels per window point at open: the backing scale, or 1 for
   /// logical streams.
   opened_scale: f64,
+  /// Backing pixels per window point at open, also for logical streams. SCK
+  /// reports `content_scale` against it.
+  backing_scale: f64,
   origin: Option<Position>,
   /// Whether the sink was last told [`StreamInterruption::Suspended`]. SCK
   /// has no "resumed" status: a suspension ends with a complete frame, which
@@ -70,6 +73,8 @@ pub(crate) struct PreparedWindowStream {
   pixel_size: PixelSize,
   /// Window frame in points, as ScreenCaptureKit saw it at open.
   window_frame: Rect,
+  /// `SCShareableContentInfo.pointPixelScale` of the window at open.
+  backing_scale: f64,
 }
 
 /// Resolves the window `window_id` and builds its ScreenCaptureKit stream.
@@ -98,6 +103,7 @@ pub(crate) fn prepare_window_stream(window_id: i64, logical: bool, max_fps: u32)
     stream,
     pixel_size,
     window_frame: Rect::new(response.window_x, response.window_y, response.window_width, response.window_height),
+    backing_scale: response.point_pixel_scale,
   })
 }
 
@@ -116,6 +122,11 @@ impl PreparedWindowStream {
         sink,
         opened_frame: self.window_frame,
         opened_scale,
+        backing_scale: if self.backing_scale.is_finite() && self.backing_scale > 0.0 {
+          self.backing_scale
+        } else {
+          opened_scale
+        },
         origin,
         suspended: AtomicBool::new(false),
       },
@@ -233,23 +244,26 @@ pub(super) fn deliver_frame(native: ffi::NativeStreamFrame) {
 /// side resizes the output to a grown window (`followWindowSize` in
 /// `CaptureStream.swift`), SCK shrinks it by `content_scale`, so the frame's
 /// scale drops with it and its bounds keep the real window size. A move to a
-/// display with another backing scale is not followed (`opened_scale` is
+/// display with another backing scale is not followed (`backing_scale` is
 /// fixed).
 fn frame_geometry(context: &StreamContext, pixel_size: PixelSize, content_scale: f64) -> (Rect, f64) {
-  let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
-    content_scale
+  // `content_scale` is output pixels per backing pixel (measured on macOS
+  // 27.2, 2026-12-25: a logical stream on a 2x display reports 0.5 at its
+  // opened size), so the frame's pixels per point are the backing scale
+  // times it. An invalid value keeps the opened scale.
+  let scale = if content_scale.is_finite() && content_scale > 0.0 {
+    context.backing_scale * content_scale
   } else {
-    1.0
+    context.opened_scale
   };
-  let scale = context.opened_scale * content_scale;
-  if scale <= 0.0 {
+  if !scale.is_finite() || scale <= 0.0 {
     return (context.opened_frame, 1.0);
   }
   let origin = context.opened_frame.origin;
   let bounds = Rect::new(origin.x, origin.y, f64::from(pixel_size.width) / scale, f64::from(pixel_size.height) / scale);
-  // Unscaled content at the opened size keeps the window frame exactly, as a
-  // one-shot capture reports it.
-  if content_scale == 1.0
+  // Content at the opened size and scale keeps the window frame exactly, as
+  // a one-shot capture reports it.
+  if (scale - context.opened_scale).abs() < 1e-6
     && (bounds.size.width - context.opened_frame.size.width).abs() < 1.0
     && (bounds.size.height - context.opened_frame.size.height).abs() < 1.0
   {

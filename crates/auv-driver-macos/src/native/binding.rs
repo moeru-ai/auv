@@ -374,6 +374,9 @@ pub(crate) mod ffi {
     window_y: f64,
     window_width: f64,
     window_height: f64,
+    /// Backing pixels per point of the window (`pointPixelScale`), also for
+    /// a logical stream.
+    point_pixel_scale: f64,
     error_message: Option<String>,
     recovery_hint: Option<String>,
   }
@@ -391,8 +394,10 @@ pub(crate) mod ffi {
     /// Content size in buffer pixels.
     width: u32,
     height: u32,
-    /// `SCStreamFrameInfo.contentScale`: below 1 when SCK shrank a window
-    /// larger than the configured size into the buffer.
+    /// `SCStreamFrameInfo.contentScale`: output pixels per backing pixel of
+    /// the content. Below 1 when SCK shrank content larger than the
+    /// configured size into the buffer, and for every logical stream on a
+    /// display with a backing scale above 1.
     content_scale: f64,
   }
 

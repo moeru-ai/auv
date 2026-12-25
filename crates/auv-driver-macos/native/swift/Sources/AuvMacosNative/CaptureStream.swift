@@ -66,6 +66,10 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   private static let queueKey = DispatchSpecificKey<UInt64>()
 
   let id: UInt64
+  /// Configured output pixels per point (1 for a logical stream) over the
+  /// content's backing pixels per point. `contentScale` counts output pixels
+  /// per backing pixel, so a logical stream on a 2x display reports 0.5.
+  private let outputPerBackingPixel: CGFloat
   private let queue: DispatchQueue
   private var stream: SCStream?
   /// Set once SCK ended the stream on its own (`didStopWithError`, a
@@ -93,8 +97,9 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   /// A scheduled output resize and the pixel size it applies.
   private var resize: (work: DispatchWorkItem, width: Int, height: Int)?
 
-  init(id: UInt64) {
+  init(id: UInt64, outputPerBackingPixel: CGFloat) {
     self.id = id
+    self.outputPerBackingPixel = outputPerBackingPixel
     queue = DispatchQueue(label: "auv.capture-stream.\(id)", qos: .userInteractive)
     queue.setSpecific(key: Self.queueKey, value: id)
   }
@@ -225,7 +230,8 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
-  /// Resizes the output to the window's pixel size once the size settles.
+  /// Resizes the output to the window's size in output pixels once the size
+  /// settles.
   ///
   /// SCK keeps the configured output size: a grown window is shrunk into it
   /// (`contentScale` < 1) and a shrunk one leaves the buffer partly empty.
@@ -234,8 +240,9 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
   /// every frame, so this waits until it is stable for `settle`.
   private func followWindowSize(_ stream: SCStream, content: CGRect, contentScale: CGFloat) {
     guard let configuration else { return }
-    let width = max(1, Int((content.width / contentScale).rounded()))
-    let height = max(1, Int((content.height / contentScale).rounded()))
+    // Backing pixels of the whole window, at the configured output scale.
+    let width = max(1, Int((content.width / contentScale * outputPerBackingPixel).rounded()))
+    let height = max(1, Int((content.height / contentScale * outputPerBackingPixel).rounded()))
     // NOTICE(capture-stream-resize-tolerance): content rects round to whole
     // pixels; a 1 px difference is rounding, not a resize.
     if abs(width - configuration.width) <= 1, abs(height - configuration.height) <= 1 {
@@ -320,7 +327,7 @@ private final class WindowStreams {
 
 private func streamOpenError(_ message: String, _ recovery: String) -> NativeStreamOpenResponse {
   NativeStreamOpenResponse(
-    pixel_width: 0, pixel_height: 0, window_x: 0, window_y: 0, window_width: 0, window_height: 0,
+    pixel_width: 0, pixel_height: 0, window_x: 0, window_y: 0, window_width: 0, window_height: 0, point_pixel_scale: 0,
     error_message: message.intoRustString(), recovery_hint: recovery.intoRustString())
 }
 
@@ -369,7 +376,10 @@ func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpen
     configuration.includeChildWindows = true
   }
 
-  let stream = WindowStream(id: request.stream_id)
+  let outputScale = request.logical ? 1.0 : target.pointPixelScale
+  let stream = WindowStream(
+    id: request.stream_id,
+    outputPerBackingPixel: target.pointPixelScale > 0 ? outputScale / target.pointPixelScale : 1)
   if let error = stream.prepare(filter: target.filter, configuration: configuration) {
     return streamOpenError("ScreenCaptureKit stream preparation failed: \(error)", "verify the window is capturable and retry")
   }
@@ -379,6 +389,7 @@ func prepare_window_stream(request: NativeStreamOpenRequest) -> NativeStreamOpen
     pixel_width: Int64(configuration.width), pixel_height: Int64(configuration.height),
     window_x: Double(frame.minX), window_y: Double(frame.minY),
     window_width: Double(frame.width), window_height: Double(frame.height),
+    point_pixel_scale: Double(target.pointPixelScale),
     error_message: nil, recovery_hint: nil)
 }
 

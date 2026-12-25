@@ -121,6 +121,9 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
 @available(macOS 14.0, *)
 struct WindowCaptureTarget {
   let window: SCWindow
+  /// Backing pixels per point of the filtered content (`pointPixelScale`),
+  /// also for a logical configuration.
+  let pointPixelScale: CGFloat
   let filter: SCContentFilter
   let configuration: SCStreamConfiguration
 }
@@ -172,13 +175,15 @@ func resolveWindowCaptureTarget(
   // 2026-10-07). `pointPixelScale` (macOS 14+) is the backing scale of the
   // filtered content; see
   // https://developer.apple.com/documentation/screencapturekit/scshareablecontentinfo.
-  let scale = logical ? 1.0 : CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
+  let pointPixelScale = CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
+  let scale = logical ? 1.0 : pointPixelScale
   configuration.width = max(1, Int((window.frame.width * scale).rounded()))
   configuration.height = max(1, Int((window.frame.height * scale).rounded()))
   configuration.pixelFormat = kCVPixelFormatType_32BGRA
   configuration.colorSpaceName = CGColorSpace.sRGB
   configuration.showsCursor = false
-  return .success(WindowCaptureTarget(window: window, filter: filter, configuration: configuration))
+  return .success(
+    WindowCaptureTarget(window: window, pointPixelScale: pointPixelScale, filter: filter, configuration: configuration))
 }
 
 private func nativeCaptureWindowForAuv(
