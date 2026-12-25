@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-use crate::h264::{self, NalType};
+use crate::h264::{self, NalType, ParameterSets};
 
 /// Media timescale in ticks per second: 90 kHz, so a 60 Hz frame is exactly
 /// 1500 ticks. Sample durations and decode times use this unit.
@@ -68,9 +68,10 @@ impl fmt::Display for TrackError {
 impl std::error::Error for TrackError {}
 
 impl Track {
-  /// A track of `width` x `height` pixels decoded with `sps` and `pps`, NAL
-  /// units without start codes (see [`h264::parameter_sets`]).
-  pub fn new(width: u32, height: u32, sps: &[u8], pps: &[u8]) -> Result<Self, TrackError> {
+  /// A track of `width` x `height` pixels decoded with `parameter_sets`, as
+  /// [`h264::parameter_sets`] reads them from a key frame.
+  pub fn new(width: u32, height: u32, parameter_sets: ParameterSets<'_>) -> Result<Self, TrackError> {
+    let ParameterSets { sps, pps } = parameter_sets;
     let size = (u16::try_from(width), u16::try_from(height));
     let (Ok(narrow_width @ 1..), Ok(narrow_height @ 1..)) = size else {
       return Err(TrackError::SizeOutOfRange { width, height });
@@ -96,12 +97,19 @@ impl Track {
 }
 
 /// One sample of a fragment: an access unit in AVCC form and its duration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Sample {
   /// NAL units with 4-byte big-endian length prefixes.
   data: Vec<u8>,
   duration: u32,
   key: bool,
+}
+
+impl fmt::Debug for Sample {
+  // The payload is elided: a key sample is hundreds of KiB.
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.debug_struct("Sample").field("data_len", &self.data.len()).field("duration", &self.duration).field("key", &self.key).finish()
+  }
 }
 
 impl Sample {

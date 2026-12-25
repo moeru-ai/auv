@@ -8,7 +8,7 @@
 /// byte (ISO/IEC 14496-10 Table 7-1).
 ///
 /// Only the types AUV inspects have named constants; any other value is still
-/// representable through [`NalType::value`].
+/// representable through [`NalType::get`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NalType(u8);
 
@@ -28,7 +28,7 @@ impl NalType {
   }
 
   /// The raw `nal_unit_type`, `0..=31`.
-  pub fn value(self) -> u8 {
+  pub fn get(self) -> u8 {
     self.0
   }
 }

@@ -48,7 +48,7 @@ fn nal_type_reads_the_low_five_header_bits() {
   assert_eq!(NalType::of(&PPS), Some(NalType::PPS));
   assert_eq!(NalType::of(&IDR), Some(NalType::IDR));
   assert_eq!(NalType::of(&[0x41, 0x9a]), Some(NalType::SLICE));
-  assert_eq!(NalType::of(&[0x09, 0xf0]).map(NalType::value), Some(9));
+  assert_eq!(NalType::of(&[0x09, 0xf0]).map(NalType::get), Some(9));
   assert_eq!(NalType::of(&[]), None);
 }
 

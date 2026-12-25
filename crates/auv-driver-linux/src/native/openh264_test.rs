@@ -428,7 +428,7 @@ fn openh264_encodes_rgba_frames_into_decodable_h264_access_units() {
   assert_eq!(keys, [0, 60, 100]);
   for (index, chunk) in chunks.iter().enumerate() {
     assert!(chunk.data.starts_with(&[0, 0, 0, 1]), "chunk {index} is Annex B");
-    let types = annex_b_nal_units(&chunk.data).filter_map(NalType::of).map(NalType::value).collect::<Vec<_>>();
+    let types = annex_b_nal_units(&chunk.data).filter_map(NalType::of).map(NalType::get).collect::<Vec<_>>();
     if chunk.key {
       assert_eq!(&types[..2], &[7, 8], "IDR {index} starts with SPS and PPS: {types:?}");
       assert!(types[2..].iter().all(|kind| *kind == 5), "IDR {index} carries IDR slices: {types:?}");

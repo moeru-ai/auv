@@ -31,6 +31,7 @@ use std::time::Duration;
 use auv_api_proto::auv::api::driver::v1 as proto;
 use auv_driver::EncodedChunk;
 use auv_video::fmp4;
+use auv_video::h264::ParameterSets;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -276,7 +277,15 @@ impl SegmentWriter {
   }
 
   fn open_segment(&mut self, format: &VideoFormat, chunk: &EncodedChunk) -> std::io::Result<()> {
-    let track = fmp4::Track::new(format.size.width, format.size.height, &format.sps, &format.pps).map_err(|error| {
+    let track = fmp4::Track::new(
+      format.size.width,
+      format.size.height,
+      ParameterSets {
+        sps: &format.sps,
+        pps: &format.pps,
+      },
+    )
+    .map_err(|error| {
       std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the encoder's parameter sets are not muxable: {error}"))
     })?;
     let index = self.next_index;

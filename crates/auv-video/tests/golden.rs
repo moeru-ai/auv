@@ -57,7 +57,7 @@ fn is_key(access_unit: &[u8]) -> bool {
 fn mux(stream: &[u8]) -> Vec<u8> {
   let units = access_units(stream);
   let sets = h264::parameter_sets(&units[0]).expect("first access unit carries SPS and PPS");
-  let track = Track::new(WIDTH, HEIGHT, sets.sps, sets.pps).expect("valid track");
+  let track = Track::new(WIDTH, HEIGHT, sets).expect("valid track");
   let mut writer = Fragmenter::new(&track);
   let mut file = writer.init_segment().to_vec();
   for group in units.chunks(FRAMES_PER_FRAGMENT) {
