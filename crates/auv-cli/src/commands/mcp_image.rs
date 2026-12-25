@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 // separate encoded-source budget alongside the decoded pixel and output limits.
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSION_IMAGES: usize = 128;
 
 #[derive(Default)]
