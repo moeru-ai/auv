@@ -12,7 +12,8 @@ import { postStep } from './worker'
 export interface EpisodeOptions {
   /** An existing directory; frames go to `frames/` inside it. */
   directory: string
-  guest: Guest
+  // An episode only reads frames and delivers actions.
+  guest: Pick<Guest, 'deliver' | 'read'>
   instruction: string
   maxSteps: number
   signal: AbortSignal

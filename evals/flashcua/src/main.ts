@@ -1,11 +1,10 @@
 import process from 'node:process'
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import { connect } from '@auv-js/sdk/node'
-
+import { connectRunner, count, loopback } from './cli'
 import { EpisodeError, runEpisode } from './episode'
 import { openGuest } from './guest'
 
@@ -63,11 +62,8 @@ async function main(): Promise<void> {
   await mkdir(directory, { mode: 0o700 })
   const signal = AbortSignal.timeout(timeoutMs)
 
-  const paired = values.profiles && values.profile ? await pairedProfile(resolve(values.profiles), values.profile) : undefined
-  const connection = paired
-    ? await connect({ credential: paired.credential, endpoint: paired.endpoint, signal, transport: 'grpc' })
-    : await connect({ discover: true, signal })
-  const guest = await openGuest(connection, { deviceId: paired?.deviceId, displayStream: values['display-stream'], maxSize, maxStreamFrameAge }, signal)
+  const { connection, deviceId } = await connectRunner(values, signal)
+  const guest = await openGuest(connection, { deviceId, displayStream: values['display-stream'], maxSize, maxStreamFrameAge }, signal)
 
   try {
     const result = await runEpisode({ directory, guest, instruction, maxSteps, signal, waitMs, worker })
@@ -88,34 +84,6 @@ main().catch((error: unknown) => {
   console.error(error)
   process.exitCode = 1
 })
-
-function count(value: string, flag: string): number {
-  const parsed = Number(value)
-  if (!Number.isSafeInteger(parsed) || parsed < 0)
-    throw new Error(`${flag} must be a non-negative integer`)
-  return parsed
-}
-
-/**
- * The probe sends desktop frames and injects input, so both ends must be
- * reached over loopback: a port forward to the guest and to the GPU host.
- */
-function loopback(value: string, what: string): URL {
-  const url = new URL(value)
-  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname))
-    throw new Error(`${what} must be an http loopback URL, got ${value}`)
-  return url
-}
-
-/** Reads one paired Device profile (`device_id`, `device_credential`, `endpoint`) of an AUV profiles file. */
-async function pairedProfile(file: string, name: string) {
-  const profile = (JSON.parse(await readFile(file, 'utf8')) as { profiles?: Record<string, Record<string, unknown>> }).profiles?.[name]
-  const { device_credential: credential, device_id: deviceId, endpoint } = profile ?? {}
-  if (typeof deviceId !== 'string' || !deviceId || typeof credential !== 'string' || !credential || typeof endpoint !== 'string')
-    throw new Error(`Profile ${name} in ${file} is not a paired Device`)
-  loopback(endpoint, `Profile ${name} endpoint`)
-  return { credential, deviceId, endpoint }
-}
 
 function size(value: string | undefined): undefined | { height: number, width: number } {
   if (value === undefined)
