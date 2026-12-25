@@ -84,6 +84,12 @@ jobs:
           df -h /
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
+        # NOTICE(linux-pipewire-runtime): `auv-driver-linux` tests create a
+        # real PipeWire context (no daemon; the remote is a socket pair).
+        # `pw_context_new` loads `client.conf` (from `pipewire-bin`) and the
+        # protocol-native module (from `libpipewire-0.3-modules`); Ubuntu's
+        # `libpipewire-0.3-dev` installs neither, and the context fails with
+        # "Creation failed".
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -93,6 +99,8 @@ jobs:
             libxrandr-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libpipewire-0.3-modules \
+            pipewire-bin \
             libwayland-dev \
             libxkbcommon-dev \
             libegl-dev \
