@@ -1,10 +1,35 @@
-import type { AuvConnection, InputActionProgress, RunnerClient } from '@auv-js/sdk/node'
+import type { AuvConnection, CaptureImage, InputActionProgress, RunnerClient } from '@auv-js/sdk/node'
 
 import type { InputAction, ScreenRect } from './actions'
 
 import { CaptureSource, createAuv, ImageEncoding, inputActionProgress, InputDeliveryPath, InputPolicy, MouseButton, StreamFallbackCause } from '@auv-js/sdk/node'
 
 import { screenPoint } from './actions'
+
+/** Where a capture's pixels came from. */
+export interface CaptureEvidence {
+  arrivalTimeNs?: string
+  backend?: string
+  captureId: string
+  source: 'one-shot' | 'stream'
+  sourceSequence?: string
+  streamFallback?: { cause: string, detail: string }
+  streamId?: string
+}
+
+/**
+ * A primary display capture the Runner holds: its reference and metadata,
+ * never its pixels. Fetch pixels with `Guest.image` on `evidence.captureId`.
+ */
+export interface DisplayCapture {
+  bounds: ScreenRect
+  evidence: CaptureEvidence
+  /** Physical pixel size of the stored capture. */
+  pixelSize?: { height: number, width: number }
+  scaleFactor: number
+  /** ThumbHash of the whole capture (about 20 bytes); empty when the Runner sent none. */
+  thumbhash: Uint8Array
+}
 
 /** The exact JPEG the model gets, and the screen bounds its pixels cover. */
 export interface Frame {
@@ -14,25 +39,25 @@ export interface Frame {
   timing: { display_ms: number, fetch_ms: number }
 }
 
-/** Where a frame came from, recorded per step. */
-export interface FrameEvidence {
-  arrivalTimeNs?: string
-  backend?: string
+/** Where a frame came from and the JPEG the model got, recorded per step. */
+export interface FrameEvidence extends CaptureEvidence {
   bytes: number
-  captureId: string
   height: number
-  source: 'one-shot' | 'stream'
-  sourceSequence?: string
-  streamFallback?: { cause: string, detail: string }
-  streamId?: string
   width: number
 }
 
 export interface Guest {
+  /** Captures the primary display without fetching pixels. */
+  capture: (signal: AbortSignal) => Promise<DisplayCapture>
   /** Releases the stream lease, then closes the connection. */
   close: () => Promise<void>
-  /** Delivers one action against the bounds of the frame the model saw. Never throws for a failed delivery; see `InputReceipt.error`. */
+  /** Delivers one FlashCUA action against the bounds of the frame the model saw. Never throws for a failed delivery; see `InputReceipt.error`. */
   deliver: (action: InputAction, bounds: ScreenRect, signal: AbortSignal) => Promise<InputReceipt>
+  /** Fetches the pixels of a capture this Runner holds. */
+  image: (captureId: string, options: { encoding: ImageEncoding, maxSize?: { height: number, width: number } }, signal: AbortSignal) => Promise<CaptureImage>
+  /** Delivers one input in logical screen space. Never throws for a failed delivery; see `InputReceipt.error`. */
+  input: (input: ScreenInput, signal: AbortSignal) => Promise<InputReceipt>
+  /** Captures the primary display and fetches its JPEG within `GuestOptions.maxSize`. */
   read: (signal: AbortSignal) => Promise<Frame>
 }
 
@@ -63,6 +88,16 @@ export interface InputReceipt {
   operation: InputAction[0]
   progress?: InputActionProgress
 }
+
+/**
+ * One input in logical screen space, as `CapturedFrame.bounds`. Keys are AUV
+ * key names, delivered as one combination to the focused application.
+ */
+export type ScreenInput
+  = | { count: 1 | 2, kind: 'click', x: number, y: number }
+    | { keys: string[], kind: 'keys' }
+    | { kind: 'move', x: number, y: number }
+    | { kind: 'type', text: string }
 
 type InputActionResult = NonNullable<Awaited<ReturnType<RunnerClient['input']['click']>>['action']>
 
@@ -106,53 +141,70 @@ export async function openGuest(connection: AuvConnection, options: GuestOptions
     }
   }
 
+  async function capture(callSignal: AbortSignal): Promise<DisplayCapture> {
+    const { capture } = await runner.displays.capture(undefined, { maxStreamFrameAge: options.maxStreamFrameAge, signal: callSignal })
+    if (!capture?.ref?.captureId)
+      throw new Error('The display capture omitted its reference')
+    const { bounds } = capture
+    if (!bounds || !(bounds.width > 0) || !(bounds.height > 0))
+      throw new Error('The display capture omitted its screen bounds')
+    const streamed = capture.source === CaptureSource.STREAM
+    // Check before anyone fetches pixels: another stream means another target.
+    if (lease && streamed && capture.stream?.streamId !== lease.streamId)
+      throw new Error('The display capture came from a different stream')
+    return {
+      bounds: { height: bounds.height, width: bounds.width, x: bounds.x, y: bounds.y },
+      evidence: {
+        backend: capture.backend || undefined,
+        captureId: capture.ref.captureId,
+        source: streamed ? 'stream' : 'one-shot',
+        ...(streamed && {
+          arrivalTimeNs: capture.frameTime?.arrivalTimeNs.toString(),
+          sourceSequence: capture.frameTime?.sourceSequence.toString(),
+          streamId: capture.stream?.streamId,
+        }),
+        ...(capture.streamFallback && {
+          streamFallback: { cause: StreamFallbackCause[capture.streamFallback.cause] ?? String(capture.streamFallback.cause), detail: capture.streamFallback.detail },
+        }),
+      },
+      pixelSize: capture.pixelSize && { height: capture.pixelSize.height, width: capture.pixelSize.width },
+      scaleFactor: capture.scaleFactor,
+      thumbhash: capture.thumbhash,
+    }
+  }
+
+  async function input(screenInput: ScreenInput, callSignal: AbortSignal): Promise<InputReceipt> {
+    const operation = screenInput.kind === 'click' && screenInput.count === 2 ? 'double' : screenInput.kind
+    const start = performance.now()
+    try {
+      const result = await send(runner.input, screenInput, callSignal)
+      return { action: result, durationMs: performance.now() - start, error: deliveryError(result), operation }
+    }
+    catch (cause) {
+      return { durationMs: performance.now() - start, error: String(cause), operation, progress: inputActionProgress(cause) }
+    }
+  }
+
+  const image: Guest['image'] = (captureId, { encoding, maxSize }, callSignal) =>
+    runner.captures.image(captureId, { encoding, maxSize, signal: callSignal })
+
   return {
+    capture,
     close,
-    async deliver(action, bounds, callSignal) {
-      const start = performance.now()
-      try {
-        const result = await send(runner.input, action, bounds, callSignal)
-        return { action: result, durationMs: performance.now() - start, error: deliveryError(result), operation: action[0] }
-      }
-      catch (cause) {
-        return { durationMs: performance.now() - start, error: String(cause), operation: action[0], progress: inputActionProgress(cause) }
-      }
-    },
+    deliver: (action, bounds, callSignal) => input(screenInput(action, bounds), callSignal),
+    image,
+    input,
     async read(callSignal) {
       const start = performance.now()
-      const { capture } = await runner.displays.capture(undefined, { maxStreamFrameAge: options.maxStreamFrameAge, signal: callSignal })
+      const { bounds, evidence } = await capture(callSignal)
       const captured = performance.now()
-      if (!capture?.ref?.captureId)
-        throw new Error('The display capture omitted its reference')
-      const { bounds } = capture
-      if (!bounds || !(bounds.width > 0) || !(bounds.height > 0))
-        throw new Error('The display capture omitted its screen bounds')
-      const streamed = capture.source === CaptureSource.STREAM
-      // Check before fetching pixels: another stream means another target.
-      if (lease && streamed && capture.stream?.streamId !== lease.streamId)
-        throw new Error('The display capture came from a different stream')
-      const image = await runner.captures.image(capture, { encoding: ImageEncoding.JPEG, maxSize: options.maxSize, signal: callSignal })
-      if (image.encoding !== ImageEncoding.JPEG || image.data.length === 0 || !image.width || !image.height)
+      const jpeg = await image(evidence.captureId, { encoding: ImageEncoding.JPEG, maxSize: options.maxSize }, callSignal)
+      if (jpeg.encoding !== ImageEncoding.JPEG || jpeg.data.length === 0 || !jpeg.width || !jpeg.height)
         throw new Error('GetCaptureImage returned no JPEG')
       return {
-        bounds: { height: bounds.height, width: bounds.width, x: bounds.x, y: bounds.y },
-        evidence: {
-          backend: capture.backend || undefined,
-          bytes: image.data.length,
-          captureId: capture.ref.captureId,
-          height: image.height,
-          source: streamed ? 'stream' : 'one-shot',
-          width: image.width,
-          ...(streamed && {
-            arrivalTimeNs: capture.frameTime?.arrivalTimeNs.toString(),
-            sourceSequence: capture.frameTime?.sourceSequence.toString(),
-            streamId: capture.stream?.streamId,
-          }),
-          ...(capture.streamFallback && {
-            streamFallback: { cause: StreamFallbackCause[capture.streamFallback.cause] ?? String(capture.streamFallback.cause), detail: capture.streamFallback.detail },
-          }),
-        },
-        jpeg: image.data,
+        bounds,
+        evidence: { ...evidence, bytes: jpeg.data.length, height: jpeg.height, width: jpeg.width },
+        jpeg: jpeg.data,
         timing: { display_ms: captured - start, fetch_ms: performance.now() - captured },
       }
     },
@@ -169,20 +221,35 @@ function deliveryError(result: InputActionResult | undefined): string | undefine
   return delivered ? undefined : 'Missing or unsuccessful input delivery receipt'
 }
 
-async function send(input: RunnerClient['input'], action: InputAction, bounds: ScreenRect, signal: AbortSignal): Promise<InputActionResult | undefined> {
-  // Keys and text go to the focused application. Screen clicks carry no
-  // policy: a window-targeted policy on a screen point fails on Wayland.
-  const policy = InputPolicy.FOREGROUND_PREFERRED
+/** Maps a FlashCUA action onto the screen bounds of the frame the model saw. */
+function screenInput(action: InputAction, bounds: ScreenRect): ScreenInput {
   switch (action[0]) {
     case 'click':
     case 'double':
-      return (await input.click(screenPoint(action[1], action[2], bounds), {
+      return { count: action[0] === 'double' ? 2 : 1, kind: 'click', ...screenPoint(action[1], action[2], bounds) }
+    case 'keys':
+      // FlashCUA names the return key `enter`; AUV key names are lower case.
+      return { keys: action.slice(1).map(key => key.toLowerCase() === 'enter' ? 'return' : key.toLowerCase()), kind: 'keys' }
+    case 'move':
+      return { kind: 'move', ...screenPoint(action[1], action[2], bounds) }
+    case 'type':
+      return { kind: 'type', text: action[1] }
+  }
+}
+
+async function send(input: RunnerClient['input'], screenInput: ScreenInput, signal: AbortSignal): Promise<InputActionResult | undefined> {
+  // Keys and text go to the focused application. Screen clicks carry no
+  // policy: a window-targeted policy on a screen point fails on Wayland.
+  const policy = InputPolicy.FOREGROUND_PREFERRED
+  switch (screenInput.kind) {
+    case 'click':
+      return (await input.click({ x: screenInput.x, y: screenInput.y }, {
         button: MouseButton.LEFT,
-        click: { count: action[0] === 'double' ? 2 : 1 },
+        click: { count: screenInput.count },
       }, { signal })).action
     case 'keys':
       return (await input.pressKeys({
-        options: { keys: action.slice(1).map(key => key.toLowerCase() === 'enter' ? 'return' : key.toLowerCase()) },
+        options: { keys: screenInput.keys },
         policy,
         target: { recipient: { case: 'foreground', value: true } },
       }, { signal })).action
@@ -194,7 +261,7 @@ async function send(input: RunnerClient['input'], action: InputAction, bounds: S
         curve: { start: { x: 0, y: 0 } },
         mapping: { height: 1, width: 1 },
         options: {},
-        start: { source: { case: 'point', value: screenPoint(action[1], action[2], bounds) } },
+        start: { source: { case: 'point', value: { x: screenInput.x, y: screenInput.y } } },
       }, { signal })
       for await (const { event } of stream) {
         if (event.case === 'completed')
@@ -203,6 +270,6 @@ async function send(input: RunnerClient['input'], action: InputAction, bounds: S
       throw new Error('MoveMouse ended without completion evidence')
     }
     case 'type':
-      return (await input.typeText(action[1], { policy }, { signal })).action
+      return (await input.typeText(screenInput.text, { policy }, { signal })).action
   }
 }
