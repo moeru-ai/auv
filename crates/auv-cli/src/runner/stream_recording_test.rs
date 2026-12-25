@@ -841,7 +841,18 @@ async fn a_recording_on_a_lease_stops_when_the_lease_is_closed() {
   driver.wait_for_stops(1).await;
 }
 
-#[tokio::test(start_paused = true)]
+// ROOT CAUSE:
+//
+// If another test in this binary installed the process-wide Runner recording
+// first (`recording_test.rs`), the writer's last segment waited on the trace
+// dispatch worker, a std thread. A clock paused from the start cannot see
+// that wait, so the idle runtime auto-advanced straight to `STOP_DEADLINE`
+// and `stop` returned DeadlineExceeded on slow CI runners.
+//
+// Before the fix, the test paused the clock before starting the recording.
+// The fix records and stops in real time and pauses only for the linger,
+// which waits on tokio timers alone.
+#[tokio::test]
 async fn stopping_a_recording_on_a_target_releases_its_stream() {
   let driver = Arc::new(FakeDriver::default());
   let root = scratch();
@@ -851,6 +862,7 @@ async fn stopping_a_recording_on_a_target_releases_its_stream() {
   let recording = stop(&service, id(&started)).await.unwrap();
 
   assert!(recording.error.is_empty(), "{}", recording.error);
+  tokio::time::pause();
   // Within the linger, not the 60 s default idle timeout of the owned lease.
   tokio::time::timeout(Duration::from_secs(30), driver.wait_for_stops(1)).await.expect("the stream stops after its linger");
 }
