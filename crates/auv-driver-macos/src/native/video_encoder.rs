@@ -75,7 +75,11 @@ fn context(encoder_id: u64) -> Option<Arc<EncoderContext>> {
 /// without one. Why a preferred session was refused is reported in
 /// `EncoderInfo::fallback_reason`.
 pub(crate) fn open(config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> DriverResult<NativeVideoEncoder> {
-  let VideoCodec::H264 = config.codec;
+  match config.codec {
+    VideoCodec::H264 => {}
+    // A codec added to the contract is refused until this backend learns it.
+    _ => return Err(DriverError::unsupported("a non-H.264 codec on the VideoToolbox encoder")),
+  }
   if config.size.width == 0 || config.size.height == 0 {
     return Err(DriverError::InvalidInput {
       message: format!("video encoder size {}x{} is empty", config.size.width, config.size.height),

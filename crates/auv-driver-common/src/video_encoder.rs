@@ -19,6 +19,7 @@ use crate::{DriverError, DriverResult};
 /// refuses 6016x3384) and AV1 are deferred until a consumer needs them; the
 /// viewer and the recorder both take H.264.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum VideoCodec {
   #[default]
   H264,
@@ -104,7 +105,11 @@ pub struct EncoderInfo {
 }
 
 /// Whether [`VideoEncoder::encode`] must make a frame a key frame.
+///
+/// Backends check for [`KeyFrame::Force`], so a variant they do not know
+/// falls back to [`KeyFrame::Auto`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum KeyFrame {
   /// The encoder decides, from its key frame interval.
   #[default]

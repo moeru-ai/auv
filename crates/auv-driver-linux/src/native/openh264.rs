@@ -305,6 +305,8 @@ impl Openh264Encoder {
   fn open(config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>, fallback_reason: Option<String>) -> DriverResult<Self> {
     match config.codec {
       VideoCodec::H264 => {}
+      // A codec added to the contract is refused until this backend learns it.
+      _ => return Err(DriverError::unsupported("a non-H.264 codec on the openh264 encoder")),
     }
     let size = config.size;
     if size.width < 2 || size.height < 2 || !size.width.is_multiple_of(2) || !size.height.is_multiple_of(2) {
