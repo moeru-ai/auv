@@ -740,6 +740,7 @@ export function createRunnerClient(connection: AuvConnection, route: RunnerRoute
       // legacy shortcut string becomes one foreground PressKeys combination.
       pressKey: (key, options = {}) => unary(InputService.method.pressKeys, {
         options: { keys: splitKeyCombination(key), settle: options.settle },
+        policy: InputPolicy.FOREGROUND_PREFERRED,
         target: { recipient: { case: 'foreground', value: true } },
       }, options),
       pressKeys: (request, options) => unary(InputService.method.pressKeys, request, options),
