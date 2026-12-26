@@ -1664,3 +1664,29 @@ async fn capture_tool_arguments_are_rejected_before_dispatch() {
     }
   }
 }
+
+#[tokio::test]
+async fn capture_read_image_rejects_requests_cancelled_before_admission() {
+  let server = McpServer::new(std::path::PathBuf::from("unused")).unwrap().with_local_runner(false);
+  let _occupied = server.image_read_slots.acquire_many(2).await.unwrap();
+  let cancellation = auv_cli_invoke::InvokeCancellation::new();
+  cancellation.cancel();
+  let error = super::MCP_REQUEST_CANCELLATION
+    .scope(
+      cancellation,
+      server.capture_read_image(rmcp::handler::server::wrapper::Parameters(
+        super::super::capture_tools::CaptureReadImageRequest {
+          capture_id: "cap-1".into(),
+          format: super::super::capture_tools::CaptureImageFormat::Jpeg,
+          max_width: 2048,
+          max_height: 2048,
+          device_name: None,
+          device_id: None,
+        },
+      )),
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+  assert!(error.message.contains("cancelled"), "expected cancelled error, got: {}", error.message);
+}
