@@ -55,7 +55,7 @@ fn configured_input_backend(probe: &auv_driver::LinuxPortalProbe) -> DriverResul
 fn selected_input_backend(configured: Option<&str>, probe: &auv_driver::LinuxPortalProbe) -> DriverResult<auv_driver::LinuxInputBackend> {
   match configured {
     None | Some("auto") => {
-      if probe.remote_desktop.available == auv_driver::PermissionStatus::Missing
+      if probe.remote_desktop.available != auv_driver::PermissionStatus::Granted
         && probe.wayland_virtual_input.available == auv_driver::PermissionStatus::Granted
       {
         Ok(auv_driver::LinuxInputBackend::WaylandVirtual)
@@ -256,6 +256,22 @@ mod tests {
       LinuxInputBackend::Uinput
     );
     assert!(selected_input_backend(Some("invalid"), &probe(PermissionStatus::Granted, PermissionStatus::Granted)).is_err());
+  }
+
+  #[test]
+  fn auto_backend_falls_back_to_wayland_virtual_when_portal_probe_is_unknown() {
+    assert_eq!(
+      selected_input_backend(None, &probe(PermissionStatus::Unknown, PermissionStatus::Granted)).unwrap(),
+      LinuxInputBackend::WaylandVirtual
+    );
+    assert_eq!(
+      selected_input_backend(Some("auto"), &probe(PermissionStatus::Unknown, PermissionStatus::Granted)).unwrap(),
+      LinuxInputBackend::WaylandVirtual
+    );
+    assert_eq!(
+      selected_input_backend(None, &probe(PermissionStatus::Unknown, PermissionStatus::Missing)).unwrap(),
+      LinuxInputBackend::Portal
+    );
   }
 
   #[test]
