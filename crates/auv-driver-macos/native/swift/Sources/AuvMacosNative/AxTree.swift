@@ -117,11 +117,12 @@ private func axSizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGS
 private func axBounds(_ element: AXUIElement) -> (Int64, Int64, Int64, Int64) {
   let point = axPointAttribute(element, kAXPositionAttribute as String) ?? .zero
   let size = axSizeAttribute(element, kAXSizeAttribute as String) ?? .zero
+  // Malformed app-supplied geometry uses the same zero fallback as missing AX values.
   return (
-    Int64(point.x.rounded()),
-    Int64(point.y.rounded()),
-    Int64(size.width.rounded()),
-    Int64(size.height.rounded())
+    finiteRoundedInt64(point.x) ?? 0,
+    finiteRoundedInt64(point.y) ?? 0,
+    finiteRoundedInt64(size.width) ?? 0,
+    finiteRoundedInt64(size.height) ?? 0
   )
 }
 
