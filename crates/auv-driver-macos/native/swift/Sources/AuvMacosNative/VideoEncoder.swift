@@ -207,6 +207,11 @@ private func sessionAttempts() -> [SessionAttempt] {
 }
 
 func open_video_encoder(request: NativeVideoEncoderOpenRequest) -> NativeVideoEncoderOpenResponse {
+  guard let width = Int32(exactly: request.width), let height = Int32(exactly: request.height), width > 0, height > 0 else {
+    return encoderOpenError(
+      "VideoToolbox encoder size \(request.width)x\(request.height) is out of range",
+      "use a positive size within Int32 bounds")
+  }
   var session: VTCompressionSession?
   var attempt: SessionAttempt?
   var refused: [String] = []
@@ -219,7 +224,7 @@ func open_video_encoder(request: NativeVideoEncoderOpenRequest) -> NativeVideoEn
   for candidate in sessionAttempts() {
     var created: VTCompressionSession?
     let status = VTCompressionSessionCreate(
-      allocator: nil, width: Int32(request.width), height: Int32(request.height), codecType: kCMVideoCodecType_H264,
+      allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
       encoderSpecification: candidate.specification as CFDictionary, imageBufferAttributes: nil, compressedDataAllocator: nil,
       outputCallback: nil, refcon: nil, compressionSessionOut: &created)
     if status == noErr, let created {

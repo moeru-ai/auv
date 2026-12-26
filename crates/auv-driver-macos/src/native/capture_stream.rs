@@ -49,7 +49,7 @@ const STREAM_QUEUE_DEPTH: u32 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamSource {
   /// A `CGWindowID`, through a desktop-independent window filter.
-  Window(i64),
+  Window(u32),
   /// A `CGDirectDisplayID`, through a display filter that excludes no
   /// windows.
   Display(u32),
@@ -112,7 +112,7 @@ pub(crate) struct PreparedStream {
 pub(crate) fn prepare_stream(source: StreamSource, logical: bool, max_fps: u32) -> AuvResult<PreparedStream> {
   let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
   let (target, target_id) = match source {
-    StreamSource::Window(window_id) => (ffi::NativeStreamTarget::Window, window_id),
+    StreamSource::Window(window_id) => (ffi::NativeStreamTarget::Window, i64::from(window_id)),
     StreamSource::Display(display_id) => (ffi::NativeStreamTarget::Display, i64::from(display_id)),
   };
   let response = ffi::prepare_capture_stream(ffi::NativeStreamOpenRequest {

@@ -24,6 +24,18 @@ private func nowUptimeNs() -> Int64 {
   Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
 }
 
+/// Converts a ScreenCaptureKit presentation timestamp to host nanoseconds, or
+/// `-1` when the timestamp is absent or non-numeric.
+///
+/// Check `isNumeric` rather than `isValid`: `.indefinite` and infinite
+/// `CMTime` values are valid in CoreMedia and convert to value `0`, which
+/// Rust would treat as a real epoch timestamp instead of `None`.
+func streamSourceTimeNs(_ pts: CMTime) -> Int64 {
+  guard pts.isNumeric else { return -1 }
+  let converted = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundHalfAwayFromZero)
+  return converted.isNumeric ? converted.value : -1
+}
+
 private func streamError(_ code: Int, _ message: String) -> NSError {
   NSError(domain: "AuvMacosNative.CaptureStream", code: code, userInfo: [NSLocalizedDescriptionKey: message])
 }
@@ -214,7 +226,7 @@ private final class ContentStream: NSObject, SCStreamOutput, SCStreamDelegate {
       let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
       // PTS is on the host time clock (`mach_absolute_time`); in ns it is the
       // CLOCK_UPTIME_RAW domain the arrival time uses.
-      let source = pts.isValid ? CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundHalfAwayFromZero).value : -1
+      let source = streamSourceTimeNs(pts)
       sequence += 1
       let handle = RetainedFrames.shared.retain(RetainedFrame(buffer: buffer, content: content))
       native_capture_stream_frame(NativeStreamFrame(
