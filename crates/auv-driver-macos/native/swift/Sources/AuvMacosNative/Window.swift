@@ -4,18 +4,6 @@ import CoreGraphics
 import Darwin
 import Foundation
 
-private func boundsDict(_ value: NSDictionary?) -> [String: Int64]? {
-  guard let value else { return nil }
-  var rect = CGRect.zero
-  guard CGRectMakeWithDictionaryRepresentation(value, &rect) else { return nil }
-  return [
-    "x": Int64(rect.origin.x.rounded()),
-    "y": Int64(rect.origin.y.rounded()),
-    "width": Int64(rect.size.width.rounded()),
-    "height": Int64(rect.size.height.rounded())
-  ]
-}
-
 func list_displays() -> NativeDisplayListResponse {
   // Frames stay in Cocoa coordinates (bottom-left origin, y up) in
   // `NSScreen.screens` order; the first screen is the primary display.
@@ -218,11 +206,15 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
 
   for window in rawWindowInfo {
     let alpha = window[kCGWindowAlpha as String] as? Double ?? 1.0
-    let bounds = boundsDict(window[kCGWindowBounds as String] as? NSDictionary)
     // Dropped before the owner lookup: `.optionAll` returns hundreds of
     // transparent or degenerate helper windows, and each new owner costs an
     // `NSRunningApplication` lookup.
-    if alpha <= 0 || (bounds?["width"] ?? 0) <= 1 || (bounds?["height"] ?? 0) <= 1 {
+    if alpha <= 0 {
+      continue
+    }
+    guard let bounds = parseWindowBounds(window[kCGWindowBounds as String] as? NSDictionary),
+          bounds.width > 1,
+          bounds.height > 1 else {
       continue
     }
     let ownerName = (window[kCGWindowOwnerName as String] as? String) ?? "Unknown"
@@ -255,10 +247,10 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
     windowNumbers.append(windowNumber)
     layers.append(Int64(layer))
     titles.append(title)
-    xValues.append(bounds?["x"] ?? 0)
-    yValues.append(bounds?["y"] ?? 0)
-    widthValues.append(bounds?["width"] ?? 0)
-    heightValues.append(bounds?["height"] ?? 0)
+    xValues.append(bounds.x)
+    yValues.append(bounds.y)
+    widthValues.append(bounds.width)
+    heightValues.append(bounds.height)
     onScreenFlags.append(onScreen)
     axStateFlags.append(ax != nil)
     minimizedFlags.append(ax?.minimized ?? false)
