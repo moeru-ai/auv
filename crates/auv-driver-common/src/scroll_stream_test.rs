@@ -192,3 +192,120 @@ fn cancel_ends_without_ramping_and_an_idle_stream_reports_no_action() {
   assert_eq!(result.delivered, Scroll::new(0.0, 0.0));
   assert!(input.calls.borrow().is_empty());
 }
+
+// ROOT CAUSE:
+//
+// If explicit cancellation arrived while a low-rate stream slept, only the
+// control flag changed because it did not notify the sleeping executor.
+//
+// Before the fix, delivery waited a full sample period to stop.
+// The fix wakes that sleep and returns without another sample.
+#[test]
+fn explicit_cancel_wakes_a_sleeping_low_rate_stream_without_another_sample() {
+  let control = ScrollStreamControl::new();
+  control.set_velocity(ScrollVelocity::new(0.0, 1_000.0)).unwrap();
+  let remote = control.clone();
+  let (started_tx, started_rx) = std::sync::mpsc::channel();
+  let worker = std::thread::spawn(move || {
+    let input = recording();
+    started_tx.send(()).unwrap();
+    let (result, progress) = run(
+      &input,
+      &remote,
+      ScrollStreamOptions {
+        sample_rate_hz: 1,
+        ..options(Some(10.0), 5_000)
+      },
+    );
+    (result, progress, input.calls.into_inner())
+  });
+  started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  // Give the stream time to enter its first one-second sample wait.
+  std::thread::sleep(Duration::from_millis(20));
+  let cancelled = Instant::now();
+  control.cancel();
+  let (result, progress, calls) = worker.join().unwrap();
+  let latency = cancelled.elapsed();
+  assert!(latency < Duration::from_millis(50), "explicit cancellation took {latency:?}");
+  assert_eq!(result.reason, ScrollStreamStopReason::Cancelled);
+  assert_eq!(result.delivered, Scroll::new(0.0, 0.0));
+  assert!(result.action.is_none());
+  assert!(progress.is_empty());
+  assert!(calls.is_empty());
+}
+
+#[test]
+fn transport_cancellation_wakes_a_sleeping_stream_with_an_error() {
+  use crate::input_cancellation::{InputCancellation, with_input_cancellation};
+
+  let cancellation = Arc::new(InputCancellation::default());
+  let remote = cancellation.clone();
+  let (started_tx, started_rx) = std::sync::mpsc::channel();
+  let worker = std::thread::spawn(move || {
+    let input = recording();
+    let control = ScrollStreamControl::new();
+    control.set_velocity(ScrollVelocity::new(0.0, 1_000.0)).unwrap();
+    let mut progress = Vec::new();
+    let result = with_input_cancellation(remote, || {
+      started_tx.send(()).unwrap();
+      input.scroll_stream(
+        &test_window(),
+        WindowPoint::new(10.0, 20.0),
+        &control,
+        ScrollStreamOptions {
+          sample_rate_hz: 1,
+          ..options(None, 5_000)
+        },
+        ScrollOptions::default(),
+        &mut |update| progress.push(update),
+      )
+    });
+    assert!(current_input_cancellation().is_none());
+    (result, progress, input.calls.into_inner())
+  });
+  started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  std::thread::sleep(Duration::from_millis(20));
+  let cancelled = Instant::now();
+  cancellation.cancel();
+  let (result, progress, calls) = worker.join().unwrap();
+  let latency = cancelled.elapsed();
+  assert!(latency < Duration::from_millis(50), "transport cancellation took {latency:?}");
+  assert!(matches!(result, Err(DriverError::InvalidInput { message }) if message == "scroll motion cancelled"));
+  assert!(progress.is_empty());
+  assert!(calls.is_empty());
+}
+
+#[test]
+fn explicit_cancel_preserves_prior_delivery_and_leaves_transport_uncancelled() {
+  use crate::input_cancellation::{InputCancellation, with_input_cancellation};
+
+  let input = recording();
+  let control = ScrollStreamControl::new();
+  control.set_velocity(ScrollVelocity::new(0.0, 1_000.0)).unwrap();
+  let cancellation = Arc::new(InputCancellation::default());
+  let mut progress = Vec::new();
+  let result = with_input_cancellation(cancellation.clone(), || {
+    input.scroll_stream(
+      &test_window(),
+      WindowPoint::new(10.0, 20.0),
+      &control,
+      options(None, 5_000),
+      ScrollOptions {
+        settle: Duration::from_millis(10),
+        ..ScrollOptions::default()
+      },
+      &mut |update| {
+        progress.push(update);
+        control.cancel();
+      },
+    )
+  })
+  .unwrap();
+  assert_eq!(result.reason, ScrollStreamStopReason::Cancelled);
+  assert_eq!(progress.len(), 1);
+  assert_eq!(input.calls.borrow().len(), 1);
+  assert_eq!(result.delivered, input.calls.borrow()[0].0);
+  assert_eq!(result.action.unwrap().selected_path, InputDeliveryPath::WindowTargetedWheel);
+  assert!(!cancellation.is_cancelled());
+  assert!(current_input_cancellation().is_none());
+}
