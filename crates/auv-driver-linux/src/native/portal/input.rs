@@ -8,22 +8,29 @@ use auv_driver_common::geometry::Point;
 use auv_driver_common::input::{Click, MouseButton, Scroll};
 use evdev::KeyCode;
 
-use crate::error::{backend, invalid_input};
-use crate::input::{combine_release, with_held_keys};
+use crate::error::backend;
+use crate::input::with_held_keys;
+use crate::native::click::{ClickInput, ClickPlan, ClickTiming};
 use crate::native::eis::EisInput;
 use crate::native::keymap::Keymap;
 
 use super::persistence::{RestoreTokenKind, RestoreTokenStore};
 use super::request::{run, run_with_consent, session_connection};
 
-// NOTICE(portal-pointer-settle): games may update hover hit-testing only once
-// per rendered frame. Let an absolute EIS motion survive one 60 Hz frame
-// before pressing so the click is dispatched to the newly hovered control.
-const POINTER_SETTLE_DURATION: Duration = Duration::from_millis(20);
-// NOTICE(portal-game-click-pulse): some games sample mouse state once per
-// rendered frame. Hold the EIS button across two 60 Hz frames so a delivered
-// click is observable even when press begins just after a frame boundary.
-const CLICK_PRESS_DURATION: Duration = Duration::from_millis(34);
+const CLICK_TIMING: ClickTiming = ClickTiming {
+  // NOTICE(portal-pointer-settle): games may update hover hit-testing only once
+  // per rendered frame. Let an absolute EIS motion survive one 60 Hz frame
+  // before pressing so the click is dispatched to the newly hovered control.
+  pointer_settle: Duration::from_millis(20),
+  // NOTICE(portal-game-click-pulse): some games sample mouse state once per
+  // rendered frame. Hold the EIS button across two 60 Hz frames so a delivered
+  // click is observable even when press begins just after a frame boundary.
+  button_hold: Duration::from_millis(34),
+  // NOTICE: no modifier settle, as before this backend shared the click plan.
+  // The Mutter modifier-ordering delay in `uinput.rs` was not reproduced on
+  // EIS; add one here only with a live reproduction.
+  modifier_settle: Duration::ZERO,
+};
 
 pub struct InputSession {
   session: Session<RemoteDesktop>,
@@ -89,7 +96,7 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    let (count, interval) = click_parts(&click)?;
+    let plan = ClickPlan::new(click, CLICK_TIMING)?;
     self.require_pointer()?;
     if !modifiers.is_empty() {
       self.require_keyboard()?;
@@ -99,27 +106,14 @@ impl InputSession {
     } else {
       self.eis.keymap()?.held_keys(modifiers)?
     };
-    self.eis.move_to(point)?;
-    std::thread::sleep(POINTER_SETTLE_DURATION);
-    with_held_keys(
+    plan.perform(
       &modifier_keys,
-      |key, pressed| self.eis.key_transition(key, pressed),
-      || {
-        for index in 0..count {
-          // A failed reply may follow delivery: attempt release even when the
-          // press reports an error, before unwinding modifier state.
-          let press = self.eis.button(point, button, true);
-          if press.is_ok() {
-            std::thread::sleep(CLICK_PRESS_DURATION);
-          }
-          let release = self.eis.button(point, button, false);
-          combine_release(press, release)?;
-          if index + 1 < count && !interval.is_zero() {
-            std::thread::sleep(interval);
-          }
-        }
-        Ok(())
+      |input| match input {
+        ClickInput::Move => self.eis.move_to(point),
+        ClickInput::Key { key, down } => self.eis.key_transition(key, down),
+        ClickInput::Button { down } => self.eis.button(point, button, down),
       },
+      std::thread::sleep,
     )
   }
 
@@ -178,14 +172,6 @@ impl Drop for InputSession {
     self.eis.shutdown();
     let _ = run("close input session", self.session.close());
   }
-}
-
-fn click_parts(click: &Click) -> DriverResult<(u8, Duration)> {
-  let count = click.count();
-  if count == 0 {
-    return Err(invalid_input("repeated click count must be greater than zero"));
-  }
-  Ok((count, click.interval().unwrap_or(Duration::ZERO)))
 }
 
 #[cfg(test)]

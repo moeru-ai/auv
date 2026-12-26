@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod click;
+#[cfg(target_os = "linux")]
 pub(crate) mod dl;
 #[cfg(target_os = "linux")]
 pub(crate) mod eis;
