@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::thread;
-use std::time::Duration;
 
 use auv_driver_common::error::DriverResult;
 use auv_driver_common::geometry::{Point, Rect};
@@ -41,15 +40,6 @@ use crate::native::click::{ClickInput, ClickPlan, ClickTiming};
 use crate::native::keymap::Keymap;
 
 const EXTENT: u32 = 65_535;
-/// Same pointer settle and button hold as the portal backend.
-/// NOTICE: no modifier settle, as before this module shared the click plan.
-/// The Mutter modifier-ordering delay in `uinput.rs` has not been reproduced on
-/// wlroots virtual input; add one here only with a live reproduction.
-const CLICK_TIMING: ClickTiming = ClickTiming {
-  pointer_settle: Duration::from_millis(20),
-  button_hold: Duration::from_millis(34),
-  modifier_settle: Duration::ZERO,
-};
 const BUTTON_LEFT: u32 = 0x110;
 const BUTTON_RIGHT: u32 = 0x111;
 const BUTTON_MIDDLE: u32 = 0x112;
@@ -109,6 +99,7 @@ pub(crate) struct InputSession {
   held_keys: HashSet<KeyCode>,
   held_buttons: Vec<(u32, usize)>,
   wheel_remainder: (f64, f64),
+  click_timing: ClickTiming,
 }
 
 // `wayland_client::Connection` and proxies are Send; `xkb::State` is only accessed
@@ -122,7 +113,7 @@ impl std::fmt::Debug for InputSession {
 }
 
 impl InputSession {
-  pub fn open() -> DriverResult<Self> {
+  pub fn open(timing: crate::InputTiming) -> DriverResult<Self> {
     let connection = Connection::connect_to_env().map_err(|error| backend(format!("connect to Wayland compositor: {error}")))?;
     let (globals, mut queue) =
       registry_queue_init::<State>(&connection).map_err(|error| backend(format!("initialize Wayland registry: {error}")))?;
@@ -212,6 +203,7 @@ impl InputSession {
       held_keys: HashSet::new(),
       held_buttons: Vec::new(),
       wheel_remainder: (0.0, 0.0),
+      click_timing: timing.into(),
     })
   }
 
@@ -262,7 +254,7 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    let plan = ClickPlan::new(click, CLICK_TIMING)?;
+    let plan = ClickPlan::new(click, self.click_timing)?;
     let modifier_keys = if modifiers.is_empty() {
       Vec::new()
     } else {
@@ -485,18 +477,6 @@ mod tests {
     let expected = ((now.tv_sec as u64) * 1_000 + (now.tv_nsec as u64) / 1_000_000) as u32;
     let stamped = event_time_ms();
     assert!(stamped.wrapping_sub(expected) < 50, "stamped {stamped} ms, CLOCK_MONOTONIC {expected} ms");
-  }
-
-  #[test]
-  fn click_timing_keeps_the_settle_and_hold_without_modifier_waits() {
-    assert_eq!(
-      CLICK_TIMING,
-      ClickTiming {
-        pointer_settle: Duration::from_millis(20),
-        button_hold: Duration::from_millis(34),
-        modifier_settle: Duration::ZERO,
-      }
-    );
   }
 
   #[test]

@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::{PersistMode, Session};
 use ashpd::enumflags2::BitFlags;
@@ -17,25 +15,11 @@ use crate::native::keymap::Keymap;
 use super::persistence::{RestoreTokenKind, RestoreTokenStore};
 use super::request::{run, run_with_consent, session_connection};
 
-const CLICK_TIMING: ClickTiming = ClickTiming {
-  // NOTICE(portal-pointer-settle): games may update hover hit-testing only once
-  // per rendered frame. Let an absolute EIS motion survive one 60 Hz frame
-  // before pressing so the click is dispatched to the newly hovered control.
-  pointer_settle: Duration::from_millis(20),
-  // NOTICE(portal-game-click-pulse): some games sample mouse state once per
-  // rendered frame. Hold the EIS button across two 60 Hz frames so a delivered
-  // click is observable even when press begins just after a frame boundary.
-  button_hold: Duration::from_millis(34),
-  // NOTICE: no modifier settle, as before this backend shared the click plan.
-  // The Mutter modifier-ordering delay in `uinput.rs` was not reproduced on
-  // EIS; add one here only with a live reproduction.
-  modifier_settle: Duration::ZERO,
-};
-
 pub struct InputSession {
   session: Session<RemoteDesktop>,
   devices: BitFlags<DeviceType>,
   eis: EisInput,
+  click_timing: ClickTiming,
   wheel_remainder: (f64, f64),
 }
 
@@ -46,7 +30,7 @@ impl std::fmt::Debug for InputSession {
 }
 
 impl InputSession {
-  pub fn open(restore_tokens: Option<&RestoreTokenStore>, app_id: Option<&ashpd::AppID>) -> DriverResult<Self> {
+  pub fn open(restore_tokens: Option<&RestoreTokenStore>, app_id: Option<&ashpd::AppID>, timing: crate::InputTiming) -> DriverResult<Self> {
     let connection = session_connection(app_id)?;
     let remote_desktop = run("open RemoteDesktop", RemoteDesktop::with_connection(connection))?;
     let session = run("create input session", remote_desktop.create_session(Default::default()))?;
@@ -80,6 +64,7 @@ impl InputSession {
       session,
       devices,
       eis,
+      click_timing: timing.into(),
       wheel_remainder: (0.0, 0.0),
     })
   }
@@ -96,7 +81,7 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    let plan = ClickPlan::new(click, CLICK_TIMING)?;
+    let plan = ClickPlan::new(click, self.click_timing)?;
     self.require_pointer()?;
     if !modifiers.is_empty() {
       self.require_keyboard()?;

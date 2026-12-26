@@ -119,12 +119,13 @@ impl PermissionApi<'_> {
     if state.input_session.is_none() {
       match state.input_backend {
         crate::InputBackend::Portal => {
-          let session = crate::native::portal::InputSession::open(state.restore_tokens.as_ref(), state.portal_app_id.as_ref())?;
+          let session =
+            crate::native::portal::InputSession::open(state.restore_tokens.as_ref(), state.portal_app_id.as_ref(), state.input_timing)?;
           state.input_session = Some(std::sync::Arc::new(std::sync::Mutex::new(crate::input::InputSession::Portal(session))));
         }
         #[cfg(target_os = "linux")]
         crate::InputBackend::WaylandVirtual => {
-          let session = crate::native::wayland_virtual::InputSession::open()?;
+          let session = crate::native::wayland_virtual::InputSession::open(state.input_timing)?;
           state.input_session = Some(std::sync::Arc::new(std::sync::Mutex::new(crate::input::InputSession::WaylandVirtual(session))));
         }
         #[cfg(not(target_os = "linux"))]

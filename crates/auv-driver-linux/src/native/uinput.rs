@@ -1,6 +1,5 @@
 //! Foreground input through named virtual devices; never reads physical inputs.
 use std::thread;
-use std::time::Duration;
 
 use auv_driver_common::{
   DriverResult,
@@ -14,26 +13,16 @@ use evdev::{
 use super::click::{ClickInput, ClickPlan, ClickTiming};
 use super::keymap::Keymap;
 use crate::{
+  InputTiming,
   capture::list_displays,
   error::{backend, invalid_input},
   input::{combine_release, keysym},
 };
 
-const CLICK_TIMING: ClickTiming = ClickTiming {
-  pointer_settle: Duration::from_millis(20),
-  // NOTICE: hold the button above libinput's ~25 ms button debounce so the
-  // compositor does not drop a short press as a bounce.
-  button_hold: Duration::from_millis(34),
-  // NOTICE: Mutter can dispatch a pointer frame before pending keyboard
-  // modifiers, even on one evdev device. Live GTK probes reproduced this.
-  // Allow modifier propagation before the click or next pointer action;
-  // remove when a compositor input-state acknowledgement is available.
-  modifier_settle: Duration::from_millis(40),
-};
-
 #[derive(Debug)]
 pub(crate) struct InputSession {
   device: VirtualDevice,
+  click_timing: ClickTiming,
   keys: AttributeSet<KeyCode>,
   wheel_remainder: (f64, f64),
   /// Cumulative high-resolution units, used to emit legacy notches when the
@@ -42,7 +31,7 @@ pub(crate) struct InputSession {
 }
 
 impl InputSession {
-  pub fn open() -> DriverResult<Self> {
+  pub fn open(timing: InputTiming) -> DriverResult<Self> {
     let keymap = Keymap::load()?;
     let keys: AttributeSet<KeyCode> = keymap.keys().chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
     let axes: AttributeSet<RelativeAxisCode> = [
@@ -66,13 +55,13 @@ impl InputSession {
           .build()
       })
       .map_err(|error| backend(format!("create AUV input through /dev/uinput: {error}; grant this user access to /dev/uinput")))?;
-    // NOTICE: uinput creation precedes udev/libinput discovery. There is no
-    // compositor-neutral device-ready acknowledgement. Allow discovery before
-    // the first event, as described in docs.kernel.org/input/uinput.html.
-    // Remove this delay when a compositor acknowledgement is available.
-    thread::sleep(Duration::from_millis(250));
+    // See the NOTICE on the uinput `device_ready` default in `InputTiming::for_backend`.
+    if !timing.device_ready.is_zero() {
+      thread::sleep(timing.device_ready);
+    }
     Ok(Self {
       device,
+      click_timing: timing.into(),
       keys,
       wheel_remainder: (0.0, 0.0),
       hi_res_total: (0, 0),
@@ -100,7 +89,7 @@ impl InputSession {
   }
 
   pub fn click_at(&mut self, point: Point, button: auv_driver_common::MouseButton, click: Click, modifiers: &[i32]) -> DriverResult<()> {
-    let plan = ClickPlan::new(click, CLICK_TIMING)?;
+    let plan = ClickPlan::new(click, self.click_timing)?;
     let modifiers = if modifiers.is_empty() {
       Vec::new()
     } else {
@@ -226,18 +215,6 @@ fn motion_events(point: Point, bounds: Rect) -> DriverResult<[InputEvent; 2]> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  #[test]
-  fn click_timing_keeps_the_settle_hold_and_modifier_waits() {
-    assert_eq!(
-      CLICK_TIMING,
-      ClickTiming {
-        pointer_settle: Duration::from_millis(20),
-        button_hold: Duration::from_millis(34),
-        modifier_settle: Duration::from_millis(40),
-      }
-    );
-  }
-
   #[test]
   fn absolute_events_map_logical_output_origin_and_reject_nonfinite_points() {
     let bounds = Rect::new(-800.0, 100.0, 800.0, 600.0);
