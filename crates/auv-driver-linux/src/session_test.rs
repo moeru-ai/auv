@@ -264,6 +264,7 @@ fn focused_foreground_click_result_passes_input_contract_validation() {
     mouse_disturbance: DisturbanceLevel::Temporary,
     focus_disturbance: DisturbanceLevel::Unknown,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   };
   let focus = InputActionResult {
     focus_disturbance: DisturbanceLevel::Foreground,

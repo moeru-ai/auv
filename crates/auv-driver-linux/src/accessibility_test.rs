@@ -16,6 +16,7 @@ fn select_node_reports_atspi_action_path() {
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Foreground,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   };
 
   assert_eq!(result.selected_path, InputDeliveryPath::AxPress);
@@ -46,6 +47,7 @@ fn focus_result_uses_ax_focus_path() {
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Foreground,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   };
 
   assert_eq!(window.reference.id, "atspi::1.1/window");
