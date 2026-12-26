@@ -51,6 +51,7 @@ async fn streamed_mouse_motion_rejects_cancel_before_begin() {
   assert_eq!(status.message(), "moveMouse cancel requires begin");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn overlay_thread_guard_rejects_a_different_execution_thread_without_ui() {
   let owner = std::thread::current().id();
@@ -58,6 +59,58 @@ fn overlay_thread_guard_rejects_a_different_execution_thread_without_ui() {
   let status =
     std::thread::spawn(move || ensure_overlay_owner_thread(owner).expect_err("different thread must fail")).join().expect("thread");
   assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[tokio::test]
+async fn overlay_service_rejects_empty_layers_without_desktop_access() {
+  // A malformed request exercises the actual service capability without
+  // entering either native renderer. Windows has no AppKit thread guard.
+  assert_eq!(<OverlayServiceServer<LocalOverlayService> as tonic::server::NamedService>::NAME, "auv.api.driver.v1.OverlayService");
+  let service = LocalOverlayService {
+    session: auv_driver::open_local().unwrap(),
+    #[cfg(target_os = "macos")]
+    owner_thread: std::thread::current().id(),
+  };
+  let status = service
+    .show_overlay(Request::new(proto::ShowOverlayRequest {
+      overlay: Some(proto::Overlay::default()),
+      options: None,
+    }))
+    .await
+    .unwrap_err();
+  assert_eq!(status.code(), tonic::Code::InvalidArgument);
+  assert_eq!(status.message(), "overlay.layers must not be empty");
+}
+
+#[test]
+fn overlay_options_preserve_manual_and_timed_removal_without_rendering() {
+  use auv_driver::overlay::Removal;
+  use proto::lifecycle_options::Removal as WireRemoval;
+
+  let options = |removal| {
+    overlay_options_from_proto(Some(proto::ShowOptions {
+      motion: None,
+      lifecycle: Some(proto::LifecycleOptions {
+        removal: Some(removal),
+      }),
+    }))
+    .unwrap()
+  };
+  assert_eq!(options(WireRemoval::Manual(())).lifecycle().removal(), Removal::Manual);
+  assert_eq!(
+    options(WireRemoval::AutoAfter(prost_types::Duration {
+      seconds: 2,
+      nanos: 500_000_000
+    }))
+    .lifecycle()
+    .removal(),
+    Removal::AutoAfter(std::time::Duration::from_millis(2500))
+  );
+  assert_eq!(
+    options(WireRemoval::AutoAfter(prost_types::Duration::default())).lifecycle().removal(),
+    Removal::AutoAfter(std::time::Duration::ZERO)
+  );
 }
 
 #[test]
@@ -1422,6 +1475,82 @@ async fn scroll_point_rpc_rejects_a_window_position_before_delivery() {
     .unwrap_err();
   assert_eq!(error.code(), tonic::Code::InvalidArgument);
   assert!(error.message().contains("ScrollWindow"), "{}", error.message());
+}
+
+#[test]
+fn scroll_point_maps_screen_and_display_coordinates_without_desktop_access() {
+  let screen = position_from_proto(proto::Position {
+    x: -120.5,
+    y: 42.25,
+    coordinate_space: Some(proto::position::CoordinateSpace::Screen(true)),
+  })
+  .unwrap();
+  assert_eq!(
+    screen_point_for_position(&screen, |_| panic!("screen coordinates require no display lookup")).unwrap(),
+    auv_driver::ScreenPoint::new(-120.5, 42.25)
+  );
+
+  let display = position_from_proto(proto::Position {
+    x: 20.5,
+    y: 30.25,
+    coordinate_space: Some(proto::position::CoordinateSpace::DisplayId("secondary".into())),
+  })
+  .unwrap();
+  let point = screen_point_for_position(&display, |id| {
+    assert_eq!(id, "secondary");
+    Ok(auv_driver::Point::new(-1920.0, 100.0))
+  })
+  .unwrap();
+  assert_eq!(point, auv_driver::ScreenPoint::new(-1899.5, 130.25));
+  assert_eq!(
+    screen_point_to_proto(point),
+    proto::ScreenPoint {
+      x: -1899.5,
+      y: 130.25
+    }
+  );
+  let error = screen_point_for_position(&display, |_| Err(Status::not_found("unknown Display"))).unwrap_err();
+  assert_eq!(error.code(), tonic::Code::NotFound);
+
+  assert_eq!(
+    duration_from_proto(
+      Some(prost_types::Duration {
+        seconds: 1,
+        nanos: 250_000_000
+      }),
+      std::time::Duration::ZERO,
+      "settle"
+    )
+    .unwrap(),
+    std::time::Duration::from_millis(1250)
+  );
+}
+
+#[tokio::test]
+async fn scroll_point_rejects_invalid_settle_before_display_lookup_or_hid() {
+  let service = LocalInputService {
+    session: auv_driver::open_local().unwrap(),
+  };
+  let status = service
+    .scroll_point(Request::new(proto::ScrollPointRequest {
+      position: Some(proto::Position {
+        x: 10.0,
+        y: 20.0,
+        coordinate_space: Some(proto::position::CoordinateSpace::DisplayId("must-not-be-looked-up".into())),
+      }),
+      scroll: Some(proto::Scroll {
+        delta_x: -40.0,
+        delta_y: 120.0,
+      }),
+      settle: Some(prost_types::Duration {
+        seconds: -1,
+        nanos: 0,
+      }),
+    }))
+    .await
+    .unwrap_err();
+  assert_eq!(status.code(), tonic::Code::InvalidArgument);
+  assert!(status.message().contains("settle"));
 }
 
 #[test]
