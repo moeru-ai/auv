@@ -390,7 +390,7 @@ fn window_state_report(state: &auv_driver::WindowState) -> String {
 
 #[derive(Clone, Debug, Args, serde::Serialize, serde::Deserialize)]
 #[command(
-  after_long_help = "Examples:\n  auv invoke window.capture --title Untitled\n  auv invoke window.capture --target com.apple.TextEdit --title Untitled\n  auv invoke window.capture --target notepad.exe\n\nOn Linux, app targets match the AT-SPI AccessibleId in window.list (APP ID in --wide output). Use --title when that field is absent. Linux captures a display crop and does not activate or unocclude the window.\n\nOn Windows, an app target is the executable file name shown as APP in window.list, matched exactly and ignoring case (for example notepad.exe). Windows renders the window itself with PrintWindow, without activating, raising or restoring it, and keeps the visible frame."
+  after_long_help = "Examples:\n  auv invoke window.capture --title Untitled\n  auv invoke window.capture --target window:12345\n  auv invoke window.capture --target com.apple.TextEdit --title Untitled\n  auv invoke window.capture --target notepad.exe\n\nOn Linux, app targets match the AT-SPI AccessibleId in window.list (APP ID in --wide output). Use --title when that field is absent. Linux captures a display crop and does not activate or unocclude the window.\n\nOn Windows, an app target is the executable file name shown as APP in window.list, matched exactly and ignoring case (for example notepad.exe). Windows renders the window itself with PrintWindow, without activating, raising or restoring it, and keeps the visible frame."
 )]
 struct CaptureWindowArgs {
   /// Window title text used to select the capture target.
@@ -402,7 +402,7 @@ struct CaptureWindowArgs {
   id = "window.capture",
   support = { macos: Supported, linux: Supported, windows: Supported },
   runner = Direct,
-  target = OptionalApplication,
+  target = OptionalWindow,
   group = "window",
   description = "Capture one single-display window without activating it and emit a coordinate contract. Linux uses an AT-SPI display crop; Windows uses PrintWindow.",
   input = CaptureWindowArgs,
@@ -410,14 +410,17 @@ struct CaptureWindowArgs {
 async fn capture_window(input: InvokeCommandInput, args: CaptureWindowArgs) -> crate::InvokeExecutionResult {
   #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
   {
-    let selector = window_selector(&input, args.title.as_deref())?;
+    if !matches!(input.target, Some(crate::ExecutionTarget::Window { .. })) {
+      let _ = window_selector(&input, args.title.as_deref())?;
+    }
     input.overlay_enabled()?;
     if input.dry_run {
       return Ok(InvokeCommandOutput::completed());
     }
 
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let (result, artifact) = capture_selected_window_recorded_with_session(&session, selector).await?;
+    let window = resolve_optional_local_window(&session, &input, args.title.as_deref())?;
+    let (result, artifact) = capture_window_recorded_with_session(&session, window).await?;
     input.cancellation.check().map_err(|error| error.to_string())?;
     let capture_overlay = Overlay::new().with_layer(
       CaptureFrame::new(result.window.frame).with_label(result.window.title.clone().unwrap_or_else(|| "selected window".to_string())),
@@ -509,6 +512,14 @@ async fn capture_selected_window_recorded_with_session(
   selector: auv_driver::WindowSelector,
 ) -> Result<(WindowCapture, Option<ArtifactMetadata>), String> {
   let window = session.window().resolve(selector).map_err(|error| error.to_string())?;
+  capture_window_recorded_with_session(session, window).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+async fn capture_window_recorded_with_session(
+  session: &auv_driver::LocalDriverSession,
+  window: auv_driver::Window,
+) -> Result<(WindowCapture, Option<ArtifactMetadata>), String> {
   let capture = session.window().capture(&window).map_err(|error| error.to_string())?;
   // NOTICE: window is the selector snapshot; a Driver can refresh geometry
   // before capture. The captured region is authoritative in capture.bounds.
@@ -535,7 +546,7 @@ struct FindWindowTextArgs {
   id = "window.findText",
   support = { macos: Supported, linux: Supported, windows: Supported },
   runner = Direct,
-  target = OptionalApplication,
+  target = OptionalWindow,
   group = "window",
   description = "Capture a resolved window and locate OCR text anchors in logical screen coordinates.",
   input = FindWindowTextArgs,
@@ -549,9 +560,8 @@ async fn find_window_text(input: InvokeCommandInput, args: FindWindowTextArgs) -
 
     let query = args.query;
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let result =
-      recognize_window_text_with_session(&session, window_selector(&input, args.title.as_deref())?, query, None, &input.cancellation)
-        .await?;
+    let window = resolve_optional_local_window(&session, &input, args.title.as_deref())?;
+    let result = recognize_window_text_for_window(&session, window, query, None, &input.cancellation).await?;
     let overlay = super::overlay::show_overlay(&input, &session, window_text_overlay(&result.matches, None), show_options(120, 420))?;
     Ok(window_text_matches_output(&input.command_id, &result, overlay)?)
   }
@@ -600,7 +610,7 @@ impl WaitForWindowTextArgs {
   id = "window.waitForText",
   support = { macos: Supported, linux: Supported, windows: Supported },
   runner = Direct,
-  target = OptionalApplication,
+  target = OptionalWindow,
   group = "window",
   description = "Poll resolved-window OCR until a text anchor appears or the timeout expires.",
   input = WaitForWindowTextArgs,
@@ -615,14 +625,8 @@ async fn wait_for_window_text(input: InvokeCommandInput, args: WaitForWindowText
 
     let query = args.query;
     let session = auv::local::open().map_err(|error| error.to_string())?;
-    let result = recognize_window_text_with_session(
-      &session,
-      window_selector(&input, args.title.as_deref())?,
-      query,
-      Some(options),
-      &input.cancellation,
-    )
-    .await?;
+    let window = resolve_optional_local_window(&session, &input, args.title.as_deref())?;
+    let result = recognize_window_text_for_window(&session, window, query, Some(options), &input.cancellation).await?;
     let overlay = super::overlay::show_overlay(&input, &session, window_text_overlay(&result.matches, None), show_options(120, 420))?;
     Ok(window_text_matches_output(&input.command_id, &result, overlay)?)
   }
@@ -696,7 +700,7 @@ impl WindowClickPolicyArg {
     linux: Partial("foreground portal delivery only; background_only input policy is rejected"),
     windows: Partial("background delivery posts window messages, so whether an application acts on them depends on its toolkit"),
   },
-  target = OptionalApplication,
+  target = OptionalWindow,
   group = "window",
   description = "Capture a resolved window, resolve an OCR text anchor, and click the match point in logical screen coordinates.",
   input = ClickWindowTextArgs,
@@ -711,9 +715,8 @@ async fn click_window_text(input: InvokeCommandInput, args: ClickWindowTextArgs)
     }
 
     let session = auv::local::open().map_err(crate::InvokeFailure::from)?;
-    let result =
-      click_recognized_window_text_with_session(&session, window_selector(&input, args.title.as_deref())?, args.query, args.index, options)
-        .await?;
+    let window = resolve_optional_local_window(&session, &input, args.title.as_deref())?;
+    let result = click_recognized_window_text_for_window(&session, window, args.query, args.index, options).await?;
     let overlay = super::overlay::show_overlay(
       &input,
       &session,
@@ -870,6 +873,17 @@ async fn click_recognized_window_text_with_session(
   options: auv_driver::ClickOptions,
 ) -> Result<WindowTextClick, crate::InvokeFailure> {
   let window = session.window().resolve(selector).map_err(crate::InvokeFailure::from)?;
+  click_recognized_window_text_for_window(session, window, query, index, options).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn click_recognized_window_text_for_window(
+  session: &auv_driver::LocalDriverSession,
+  window: auv_driver::Window,
+  query: String,
+  index: usize,
+  options: auv_driver::ClickOptions,
+) -> Result<WindowTextClick, crate::InvokeFailure> {
   let capture = session.window().capture(&window).map_err(crate::InvokeFailure::from)?;
   let matches = session
     .vision()
@@ -919,10 +933,22 @@ async fn recognize_window_text_with_session(
   wait: Option<auv_driver::WaitOptions>,
   cancellation: &crate::InvokeCancellation,
 ) -> Result<WindowTextRecognition, String> {
+  cancellation.check().map_err(|error| error.to_string())?;
+  let window = session.window().resolve(selector).map_err(|error| error.to_string())?;
+  recognize_window_text_for_window(session, window, query, wait, cancellation).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+async fn recognize_window_text_for_window(
+  session: &auv_driver::LocalDriverSession,
+  window: auv_driver::Window,
+  query: String,
+  wait: Option<auv_driver::WaitOptions>,
+  cancellation: &crate::InvokeCancellation,
+) -> Result<WindowTextRecognition, String> {
   use auv_driver::RelativeRect;
 
   cancellation.check().map_err(|error| error.to_string())?;
-  let window = session.window().resolve(selector).map_err(|error| error.to_string())?;
   let observe = || {
     let window = &window;
     let query = &query;
@@ -1012,6 +1038,22 @@ fn show_options(motion_ms: u64, auto_removal_ms: u64) -> auv_driver::overlay::Sh
   auv_driver::overlay::ShowOptions::new()
     .with_motion_ease(Duration::from_millis(motion_ms), auv_driver::overlay::Easing::EaseInOutExpo)
     .with_auto_removal_after(Duration::from_millis(auto_removal_ms))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn resolve_optional_local_window(
+  session: &auv_driver::LocalDriverSession,
+  input: &InvokeCommandInput,
+  title: Option<&str>,
+) -> Result<auv_driver::Window, crate::InvokeFailure> {
+  match input.target.as_ref() {
+    Some(crate::ExecutionTarget::Window { id }) => Ok(auv_driver::find_window(session.window().list()?, id)?),
+    Some(crate::ExecutionTarget::Application { .. }) | None => {
+      let selector = window_selector(input, title).map_err(crate::InvokeFailure::from)?;
+      Ok(session.window().resolve(selector)?)
+    }
+    Some(crate::ExecutionTarget::Display { .. }) => unreachable!("target validated"),
+  }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
