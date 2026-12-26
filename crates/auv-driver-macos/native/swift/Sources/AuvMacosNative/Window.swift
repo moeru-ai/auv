@@ -4,17 +4,9 @@ import CoreGraphics
 import Darwin
 import Foundation
 
-private func boundsDict(_ value: NSDictionary?) -> [String: Int64]? {
-  guard let value else { return nil }
-  var rect = CGRect.zero
-  guard CGRectMakeWithDictionaryRepresentation(value, &rect) else { return nil }
-  return [
-    "x": Int64(rect.origin.x.rounded()),
-    "y": Int64(rect.origin.y.rounded()),
-    "width": Int64(rect.size.width.rounded()),
-    "height": Int64(rect.size.height.rounded())
-  ]
-}
+// `safeRoundedInt64`, `boundsDict`, `validPid`, and `isVisibleAlpha` live in
+// `WindowParsing.swift` so pure coordinate, alpha, and PID parsing stays
+// testable without linking AppKit or `swift-bridge`.
 
 func list_displays() -> NativeDisplayListResponse {
   // Frames stay in Cocoa coordinates (bottom-left origin, y up) in
@@ -44,21 +36,36 @@ func list_displays() -> NativeDisplayListResponse {
     let frame = screen.frame
     let visibleFrame = screen.visibleFrame
     let scaleFactor = screen.backingScaleFactor
+    guard
+      scaleFactor.isFinite,
+      let boundsX = safeRoundedInt64(frame.origin.x),
+      let boundsY = safeRoundedInt64(frame.origin.y),
+      let boundsWidth = safeRoundedInt64(frame.width),
+      let boundsHeight = safeRoundedInt64(frame.height),
+      let visibleX = safeRoundedInt64(visibleFrame.origin.x),
+      let visibleY = safeRoundedInt64(visibleFrame.origin.y),
+      let visibleWidth = safeRoundedInt64(visibleFrame.width),
+      let visibleHeight = safeRoundedInt64(visibleFrame.height),
+      let pixelWidth = safeRoundedInt64(frame.width * scaleFactor),
+      let pixelHeight = safeRoundedInt64(frame.height * scaleFactor)
+    else {
+      continue
+    }
 
     ids.append(Int64(displayId))
     mainFlags.append(CGDisplayIsMain(displayId) != 0)
     builtInFlags.append(CGDisplayIsBuiltin(displayId) != 0)
-    boundsXValues.append(Int64(frame.origin.x.rounded()))
-    boundsYValues.append(Int64(frame.origin.y.rounded()))
-    boundsWidthValues.append(Int64(frame.width.rounded()))
-    boundsHeightValues.append(Int64(frame.height.rounded()))
-    visibleXValues.append(Int64(visibleFrame.origin.x.rounded()))
-    visibleYValues.append(Int64(visibleFrame.origin.y.rounded()))
-    visibleWidthValues.append(Int64(visibleFrame.width.rounded()))
-    visibleHeightValues.append(Int64(visibleFrame.height.rounded()))
+    boundsXValues.append(boundsX)
+    boundsYValues.append(boundsY)
+    boundsWidthValues.append(boundsWidth)
+    boundsHeightValues.append(boundsHeight)
+    visibleXValues.append(visibleX)
+    visibleYValues.append(visibleY)
+    visibleWidthValues.append(visibleWidth)
+    visibleHeightValues.append(visibleHeight)
     scaleFactors.append(Double(scaleFactor))
-    pixelWidthValues.append(Int64((frame.width * scaleFactor).rounded()))
-    pixelHeightValues.append(Int64((frame.height * scaleFactor).rounded()))
+    pixelWidthValues.append(pixelWidth)
+    pixelHeightValues.append(pixelHeight)
   }
 
   return NativeDisplayListResponse(
@@ -165,13 +172,15 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
 
   var applications: [Int: NSRunningApplication?] = [:]
   func application(_ pid: Int) -> NSRunningApplication? {
+    guard let validProcessId = validPid(pid) else { return nil }
     if let cached = applications[pid] { return cached }
-    let app = NSRunningApplication(processIdentifier: pid_t(pid))
+    let app = NSRunningApplication(processIdentifier: validProcessId)
     applications[pid] = app
     return app
   }
   var axStates: [Int: [Int64: WindowAxState]] = [:]
   func axState(_ pid: Int, _ windowNumber: Int64) -> WindowAxState? {
+    guard let validProcessId = validPid(pid) else { return nil }
     if axStates[pid] == nil {
       // NOTICE(window-list-ax-latency): the first AX message to a process costs
       // about 10-40 ms. Only regular (Dock) applications own user windows, so
@@ -180,7 +189,7 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
       // `NSRunningApplication(processIdentifier:)` can transiently miss a
       // live app on worker threads (see `inputProcessIsRunning`).
       let isRegular = application(pid).map { $0.activationPolicy == .regular } ?? true
-      axStates[pid] = isRegular ? windowAxStates(pid: pid_t(pid)) : [:]
+      axStates[pid] = isRegular ? windowAxStates(pid: validProcessId) : [:]
     }
     return axStates[pid]?[windowNumber]
   }
@@ -218,11 +227,21 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
 
   for window in rawWindowInfo {
     let alpha = window[kCGWindowAlpha as String] as? Double ?? 1.0
-    let bounds = boundsDict(window[kCGWindowBounds as String] as? NSDictionary)
-    // Dropped before the owner lookup: `.optionAll` returns hundreds of
-    // transparent or degenerate helper windows, and each new owner costs an
-    // `NSRunningApplication` lookup.
-    if alpha <= 0 || (bounds?["width"] ?? 0) <= 1 || (bounds?["height"] ?? 0) <= 1 {
+    // Dropped before bounds parsing and owner lookup: `.optionAll` returns
+    // hundreds of transparent or degenerate helper windows, and each new owner
+    // costs an `NSRunningApplication` lookup.
+    guard isVisibleAlpha(alpha) else {
+      continue
+    }
+    guard
+      let bounds = boundsDict(window[kCGWindowBounds as String] as? NSDictionary),
+      let x = bounds["x"],
+      let y = bounds["y"],
+      let width = bounds["width"],
+      let height = bounds["height"],
+      width > 1,
+      height > 1
+    else {
       continue
     }
     let ownerName = (window[kCGWindowOwnerName as String] as? String) ?? "Unknown"
@@ -255,10 +274,10 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
     windowNumbers.append(windowNumber)
     layers.append(Int64(layer))
     titles.append(title)
-    xValues.append(bounds?["x"] ?? 0)
-    yValues.append(bounds?["y"] ?? 0)
-    widthValues.append(bounds?["width"] ?? 0)
-    heightValues.append(bounds?["height"] ?? 0)
+    xValues.append(x)
+    yValues.append(y)
+    widthValues.append(width)
+    heightValues.append(height)
     onScreenFlags.append(onScreen)
     axStateFlags.append(ax != nil)
     minimizedFlags.append(ax?.minimized ?? false)
@@ -420,8 +439,8 @@ private func resolveMutationWindow(
   windowNumber: Int64,
   title: String
 ) -> (window: AXUIElement, path: String)? {
-  guard pid > 0 && pid <= Int64(Int32.max) else { return nil }
-  let appElement = AXUIElementCreateApplication(pid_t(pid))
+  guard let validProcessId = validPid(pid) else { return nil }
+  let appElement = AXUIElementCreateApplication(validProcessId)
   AXUIElementSetMessagingTimeout(appElement, windowMutationAxTimeout)
   let windows = windowAxElementArrayAttribute(appElement, kAXWindowsAttribute as String)
   var resolved: (AXUIElement, String)?
@@ -573,8 +592,8 @@ func bundle_ids_by_pid(request: NativeBundleIdsByPidRequest) -> NativeBundleIdsB
 // app (PR #177 live regressions). Process liveness must not depend on AppKit's
 // main-RunLoop cache: `https://developer.apple.com/documentation/appkit/nsrunningapplication`.
 private func inputProcessIsRunning(_ pid: Int64) -> Bool {
-  guard pid > 0, pid <= Int64(Int32.max) else { return false }
-  return kill(pid_t(pid), 0) == 0 || errno == EPERM
+  guard let validProcessId = validPid(pid) else { return false }
+  return kill(validProcessId, 0) == 0 || errno == EPERM
 }
 
 // Retain observed application identities across transient LaunchServices misses.
@@ -674,7 +693,10 @@ func confirm_input_focus(pid: Int64, window_number: Int64) -> NativeActionRespon
 /// window, so window capture uses it to tell a real resize from a transient
 /// presentation transform.
 func window_ax_size(pid: Int64, window_number: Int64) -> NativeWindowAxSizeResponse {
-  let appElement = AXUIElementCreateApplication(pid_t(pid))
+  guard let validProcessId = validPid(pid) else {
+    return NativeWindowAxSizeResponse(found: false, width: 0, height: 0, minimized: false)
+  }
+  let appElement = AXUIElementCreateApplication(validProcessId)
   let windows = windowAxElementArrayAttribute(appElement, kAXWindowsAttribute as String)
   guard let window = windows.first(where: { windowAxCgWindowId($0) == window_number }),
         let size = windowAxSizeAttribute(window, kAXSizeAttribute as String)
