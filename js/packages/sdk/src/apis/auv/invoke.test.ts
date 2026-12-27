@@ -1,8 +1,9 @@
-import type { Transport } from '../../transport/types'
+import type { DuplexCall, Transport } from '../../transport/types'
 
 import { isWindows } from 'std-env'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { CaptureStreamService } from '../../gen/auv/api/driver/v1/capture_stream_pb'
 import {
   ListDisplaysRequestSchema,
   ListDisplaysResponseSchema,
@@ -20,6 +21,96 @@ import {
 import { setupAuvDaemon } from '../../tutils/auv-daemon'
 
 describe('typed remote invoke', () => {
+  async function subscribe(call: Partial<DuplexCall>) {
+    const connection = await connect({
+      local: true,
+      transport: {
+        close() {},
+        async connect() {},
+        async duplex() {
+          return {
+            close() {},
+            async halfClose() {},
+            responses: (async function* () { yield new Uint8Array() })(),
+            async send() {},
+            ...call,
+          }
+        },
+        async unary() { throw new Error('unexpected unary call') },
+      },
+    })
+    const method = CaptureStreamService.method.subscribeVideo
+    return invokeServerStream(connection, {
+      input: method.input,
+      method: method.name,
+      output: method.output,
+      request: { stream: { selector: { case: 'lease', value: { leaseId: 'lease-1' } } } },
+      runnerClass: 'auv.core.local',
+      service: method.parent.typeName,
+    })
+  }
+
+  it('does not cancel a server stream after normal completion', async () => {
+    const close = vi.fn()
+    const responses = await subscribe({ close })
+    const iterator = responses[Symbol.asyncIterator]()
+    expect((await iterator.next()).done).toBe(false)
+    expect((await iterator.next()).done).toBe(true)
+    expect(close).not.toHaveBeenCalled()
+  })
+
+  // The caller only gets an iterable. Returning from it must cancel the
+  // underlying RPC or the transport keeps buffering unread responses.
+  it('closes the server stream when the consumer breaks early', async () => {
+    const close = vi.fn()
+    const responses = await subscribe({
+      close,
+      responses: (async function* () {
+        yield new Uint8Array()
+        yield new Uint8Array()
+      })(),
+    })
+    let seen = 0
+    for await (const response of responses) {
+      expect(response.event.case).toBeUndefined()
+      seen += 1
+      if (seen === 1)
+        break
+    }
+    expect(seen).toBe(1)
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes the server stream when response decoding fails', async () => {
+    const close = vi.fn()
+    const responses = await subscribe({
+      close,
+      responses: (async function* () {
+        yield new Uint8Array([0xFF])
+      })(),
+    })
+    await expect(async () => {
+      for await (const _ of responses) {
+        // Decoding the malformed frame throws before yielding.
+      }
+    }).rejects.toThrow('invalid Protobuf')
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['send', 'halfClose'] as const)('closes the server stream when %s fails without masking the error', async (step) => {
+    const failure = new Error(step)
+    const close = vi.fn(async () => {
+      throw new Error('cleanup failed')
+    })
+    await expect(subscribe({
+      close,
+      [step]: async () => {
+        throw failure
+      },
+    })).rejects.toBe(failure)
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects explicit Device placement on a local-only connection before dispatch', async () => {
     let dispatched = false
     const transport: Transport = {
