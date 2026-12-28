@@ -97,6 +97,28 @@ The default remains `portal`. Invalid values return a configuration error.
 For direct CLI and daemon-owned local Runners, set `AUV_LINUX_INPUT_BACKEND=uinput` before AUV starts.
 Restart the daemon to change its inherited configuration.
 
+### Input timing
+
+Every Linux input backend runs one click schedule: move, pointer settle,
+modifiers (with a modifier settle after each transition), press, button hold,
+release. uinput also waits after creating its device. The defaults keep the
+values each backend used before they became configurable:
+
+| Backend | pointer settle | button hold | modifier settle | device ready |
+| --- | --- | --- | --- | --- |
+| portal (EIS) | 20 ms | 34 ms | 0 | 0 |
+| wayland (virtual pointer/keyboard) | 20 ms | 34 ms | 0 | 0 |
+| uinput | 20 ms | 34 ms | 40 ms | 250 ms |
+
+Library hosts pass `LinuxDriver::with_input_timing(InputTiming)` or
+`LocalDriver::with_linux_input_timing(LinuxInputTiming)`, starting from
+`InputTiming::for_backend(..)` or `InputTiming::ZERO`. The driver never reads
+the environment for timing. The direct CLI and daemon-owned local Runners read
+`AUV_LINUX_INPUT_TIMING`, for example `zero` or `zero,button_hold_ms=34`
+(`default`/`zero` first, then `<wait>_ms=<0..=1000>` overrides).
+`auv doctor` reports the effective `input_timing`. A zero uinput button hold
+can fall under the ~25 ms libinput debounce.
+
 The initial uinput backend requires one output for absolute pointer mapping and
 agreement across configured XKB layouts for each requested key. Mapping supports unshifted/Shift levels. AltGr/compose,
 IME, lock-state-aware text, and multiple-layout tracking remain deferred.

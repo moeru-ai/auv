@@ -370,14 +370,15 @@ fn input_session(state: &Arc<Mutex<LinuxDriverSessionState>>) -> DriverResult<Ar
   let mut state = state.lock().map_err(|_| backend("linux driver session state poisoned"))?;
   if state.input_session.is_none() {
     let restore_tokens = state.restore_tokens.clone();
+    let timing = state.input_timing;
     let input = match state.input_backend {
-      InputBackend::Portal => InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref())?),
+      InputBackend::Portal => InputSession::Portal(PortalSession::open(restore_tokens.as_ref(), state.portal_app_id.as_ref(), timing)?),
       #[cfg(target_os = "linux")]
-      InputBackend::WaylandVirtual => InputSession::WaylandVirtual(crate::native::wayland_virtual::InputSession::open()?),
+      InputBackend::WaylandVirtual => InputSession::WaylandVirtual(crate::native::wayland_virtual::InputSession::open(timing)?),
       #[cfg(not(target_os = "linux"))]
       InputBackend::WaylandVirtual => return Err(DriverError::unsupported("Linux Wayland virtual input")),
       #[cfg(target_os = "linux")]
-      InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open()?),
+      InputBackend::Uinput => InputSession::Uinput(crate::native::uinput::InputSession::open(timing)?),
       #[cfg(not(target_os = "linux"))]
       InputBackend::Uinput => return Err(DriverError::unsupported("Linux uinput")),
     };
@@ -465,6 +466,11 @@ pub(crate) fn keyboard_result() -> InputActionResult {
   }
 }
 
+/// TODO(input-timing-evidence): the effective `InputTiming` is not part of the
+/// action result. `InputActionResult` and its proto projection have no field
+/// for delivery parameters, and adding one is a shared schema change across
+/// drivers, proto and SDK. Until an owner-approved slice adds it, the timing is
+/// visible once per driver configuration (`auv doctor`, `input_timing`).
 fn pointer_result() -> InputActionResult {
   InputActionResult {
     selected_path: InputDeliveryPath::ForegroundSystemEvents,

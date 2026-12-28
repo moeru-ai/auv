@@ -215,7 +215,11 @@ pub mod portal {
   pub struct InputSession;
 
   impl InputSession {
-    pub fn open(_restore_tokens: Option<&RestoreTokenStore>, _app_id: Option<&String>) -> DriverResult<InputSession> {
+    pub fn open(
+      _restore_tokens: Option<&RestoreTokenStore>,
+      _app_id: Option<&String>,
+      _timing: crate::InputTiming,
+    ) -> DriverResult<InputSession> {
       Err(DriverError::unsupported("linux.portal.input"))
     }
 
