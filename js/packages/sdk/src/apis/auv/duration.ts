@@ -38,7 +38,10 @@ function durationFromMillis(ms: number): Pick<Duration, 'nanos' | 'seconds'> {
   if (!Number.isFinite(ms))
     throw new TypeError(`A Duration in milliseconds must be finite, got ${ms}`)
   const seconds = Math.trunc(ms / 1000)
-  return { nanos: Math.round((ms - seconds * 1000) * 1_000_000), seconds: BigInt(seconds) }
+  const nanos = Math.round((ms - seconds * 1000) * 1_000_000)
+  if (Math.abs(nanos) === 1_000_000_000)
+    return { nanos: 0, seconds: BigInt(seconds + Math.sign(nanos)) }
+  return { nanos, seconds: BigInt(seconds) }
 }
 
 function fieldFromMillis(field: DescField, value: unknown): unknown {
