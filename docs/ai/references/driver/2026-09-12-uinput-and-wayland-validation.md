@@ -119,6 +119,14 @@ the environment for timing. The direct CLI and daemon-owned local Runners read
 `auv doctor` reports the effective `input_timing`. A zero uinput button hold
 can fall under the ~25 ms libinput debounce.
 
+Each delivered click also records the waits its schedule used in
+`InputActionResult.applied_timing` (`pointer_settle_ms`, `button_hold_ms`,
+`modifier_settle_ms`; the modifier settle is `0` for a click without
+modifiers), so the `auv.driver.input_action_result` artifact of a run shows the
+timing per action. Moves, button transitions, scrolls and keys insert no
+configurable wait and report none. `device_ready` runs once per session open
+and stays visible only through `auv doctor`.
+
 The initial uinput backend requires one output for absolute pointer mapping and
 agreement across configured XKB layouts for each requested key. Mapping supports unshifted/Shift levels. AltGr/compose,
 IME, lock-state-aware text, and multiple-layout tracking remain deferred.

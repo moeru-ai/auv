@@ -123,6 +123,14 @@ preserves the same fact; older messages without the field decode as false.
 Windows UIA focus confirms the selected element's keyboard focus before it sets this field.
 This does not establish a complete application workflow's success.
 
+`InputActionResult.applied_timing` records the configurable waits one action's
+delivery schedule used, as `AppliedInputTiming` in whole milliseconds
+(`pointer_settle_ms`, `button_hold_ms`, `modifier_settle_ms`). It is delivery
+evidence, not verification. Today only Linux clicks report it; drivers without
+configurable timing (macOS, Windows) and actions without configurable waits
+report none. Runner Protobuf field `applied_timing = 7` carries it, and the
+`auv.driver.input_action_result` artifact persists it.
+
 ## Inspector (deferred)
 
 An inspector is a future read-side component that may ingest durable trace

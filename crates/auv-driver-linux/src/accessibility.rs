@@ -66,6 +66,7 @@ pub fn focus_node(window: &Window, node_path: &str) -> DriverResult<InputActionR
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Foreground,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   })
 }
 
@@ -82,6 +83,7 @@ pub fn select_node(window: &Window, node_path: &str) -> DriverResult<InputAction
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Foreground,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   })
 }
 

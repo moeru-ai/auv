@@ -1509,6 +1509,7 @@ pub fn input_action_result_from_proto(action: proto::InputActionResult) -> Resul
     mouse_disturbance: disturbance(action.mouse_disturbance)?,
     focus_disturbance: disturbance(action.focus_disturbance)?,
     clipboard_disturbance: disturbance(action.clipboard_disturbance)?,
+    applied_timing: action.applied_timing.map(applied_input_timing_from_proto).transpose()?,
   };
   action.validate().map_err(CapabilityError::InvalidResponse)?;
   Ok(action)
@@ -1558,7 +1559,37 @@ pub fn input_action_result_to_proto(action: auv_driver::InputActionResult) -> Re
     focus_disturbance: disturbance(action.focus_disturbance) as i32,
     clipboard_disturbance: disturbance(action.clipboard_disturbance) as i32,
     verified: action.verified,
+    applied_timing: action.applied_timing.map(applied_input_timing_to_proto),
   })
+}
+
+fn applied_input_timing_from_proto(timing: proto::AppliedInputTiming) -> Result<auv_driver::AppliedInputTiming, CapabilityError> {
+  // The record keeps whole milliseconds, the unit the drivers produce.
+  let millis = |wait: Option<prost_types::Duration>, field: &'static str| -> Result<u64, CapabilityError> {
+    let wait = duration_from_proto(required(wait, "AppliedInputTiming omitted a wait")?, field)?;
+    Ok(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+  };
+  Ok(auv_driver::AppliedInputTiming {
+    pointer_settle_ms: millis(timing.pointer_settle, "AppliedInputTiming.pointer_settle")?,
+    button_hold_ms: millis(timing.button_hold, "AppliedInputTiming.button_hold")?,
+    modifier_settle_ms: millis(timing.modifier_settle, "AppliedInputTiming.modifier_settle")?,
+  })
+}
+
+fn applied_input_timing_to_proto(timing: auv_driver::AppliedInputTiming) -> proto::AppliedInputTiming {
+  let wait = |millis: u64| {
+    let wait = std::time::Duration::from_millis(millis);
+    prost_types::Duration {
+      // `u64::MAX` milliseconds is about 1.8e16 seconds, inside `i64`.
+      seconds: wait.as_secs() as i64,
+      nanos: wait.subsec_nanos() as i32,
+    }
+  };
+  proto::AppliedInputTiming {
+    pointer_settle: Some(wait(timing.pointer_settle_ms)),
+    button_hold: Some(wait(timing.button_hold_ms)),
+    modifier_settle: Some(wait(timing.modifier_settle_ms)),
+  }
 }
 
 impl ApplicationClient {

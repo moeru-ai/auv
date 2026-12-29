@@ -36,6 +36,7 @@ pub fn focus_node_path(pid: i32, path: &str, expected_role: &str) -> DriverResul
     mouse_disturbance: DisturbanceLevel::None,
     focus_disturbance: DisturbanceLevel::Temporary,
     clipboard_disturbance: DisturbanceLevel::None,
+    applied_timing: None,
   })
 }
 
