@@ -19,7 +19,18 @@ pub fn assess_readiness(
   } else {
     checks.push(ReadinessCheck::pass("screen_capture_kit", "screen_capture_kit permission granted"));
   }
-  checks.push(permission_check("automation_to_system_events", permissions.automation_to_system_events));
+  // NOTICE: AX and NSWorkspace replaced System Events for native activation.
+  // Hardened releases lack the Apple Events entitlement. Keep this diagnostic
+  // informational unless an operation actually requires System Events.
+  let automation = permissions.automation_to_system_events;
+  checks.push(if automation == PermissionStatus::Granted {
+    ReadinessCheck::pass("automation_to_system_events", "automation_to_system_events permission granted")
+  } else {
+    ReadinessCheck::unknown(
+      "automation_to_system_events",
+      format!("automation_to_system_events permission is {}; macOS native activation does not require System Events", automation.as_str()),
+    )
+  });
   checks.push(match target {
     Some(window) => ReadinessCheck::pass("target_window_present", format!("target window {} is present", window.reference.id)),
     None => ReadinessCheck::fail("target_window_present", "target window is missing or no longer matches the execution plan"),

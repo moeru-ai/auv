@@ -8,8 +8,7 @@ use super::types::AuvResult;
 pub struct NativeWindowCapture {
   pub image_width: i64,
   pub image_height: i64,
-  /// Window frame in points at capture time, as ScreenCaptureKit saw it.
-  /// Zero for display captures; their bounds are resolved by DisplayApi.
+  /// SCWindow.frame or SCDisplay.frame at capture time, in global points.
   pub window_frame: auv_driver_common::Rect,
   pub rgba_bytes: Vec<u8>,
 }
@@ -72,6 +71,11 @@ pub fn window_ax_size_for(pid: u32, window_number: i64) -> Option<WindowAxSize> 
     size: auv_driver_common::Size::new(response.width, response.height),
     minimized: response.minimized,
   })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_display_rgba(display_id: u32, logical: bool) -> AuvResult<NativeWindowCapture> {
+  decode_capture_response(super::binding::ffi::capture_display_image(display_id, logical))
 }
 
 #[cfg(target_os = "macos")]

@@ -9,6 +9,7 @@ use super::types::{
   AuvResult, ObservedDisplay, ObservedDisplaySnapshot, ObservedRect, ObservedWindow, ObservedWindowSnapshot, ObservedWindowState,
   compute_combined_bounds,
 };
+use auv_driver_common::error::{DriverError, DriverResult};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(target_os = "macos")]
@@ -133,6 +134,38 @@ pub fn write_window_frame(pid: i64, window_number: i64, origin: Option<(f64, f64
   }
 }
 
+/// Current global frame and backing scale, unavailable for disconnected or mirrored displays.
+#[cfg(target_os = "macos")]
+pub(crate) fn display_server_frame(display_id: u32) -> Option<(auv_driver_common::Rect, f64)> {
+  let response = super::binding::ffi::display_server_frame(display_id);
+  response.found.then(|| (auv_driver_common::Rect::new(response.x, response.y, response.width, response.height), response.scale_factor))
+}
+
+pub(crate) struct WindowServerOwner {
+  pub pid: i64,
+  pub owner_name: Option<String>,
+  pub executable_name: Option<String>,
+  pub localized_name: Option<String>,
+  pub bundle_id: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn window_server_owner(number: i64) -> DriverResult<Option<WindowServerOwner>> {
+  let response = super::binding::ffi::window_server_owner(number);
+  Ok(response.found.then_some(WindowServerOwner {
+    pid: response.owner_pid,
+    owner_name: response.owner_name,
+    executable_name: response.executable_name,
+    localized_name: response.localized_name,
+    bundle_id: response.bundle_id,
+  }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn window_server_owner(_number: i64) -> DriverResult<Option<WindowServerOwner>> {
+  Err(DriverError::unsupported("application.activate"))
+}
+
 /// The WindowServer frame `(x, y, width, height)` of a window, or `None` when
 /// the window no longer exists.
 pub fn window_server_frame(window_number: i64) -> AuvResult<Option<(f64, f64, f64, f64)>> {
@@ -170,6 +203,7 @@ pub fn decode_display_response(response: DecodedDisplayListResponse) -> AuvResul
     response.bounds_y_values.len(),
     response.bounds_width_values.len(),
     response.bounds_height_values.len(),
+    response.visible_bounds_known.len(),
     response.visible_x_values.len(),
     response.visible_y_values.len(),
     response.visible_width_values.len(),
@@ -182,7 +216,7 @@ pub fn decode_display_response(response: DecodedDisplayListResponse) -> AuvResul
     return Err("native display response had mismatched vector lengths".to_string());
   }
 
-  // The primary display (first in `NSScreen.screens`) has its Cocoa origin
+  // The primary display (first in the response) has its Cocoa origin
   // at 0,0, so its height maps Cocoa y to global CG y.
   let primary_height = response.bounds_height_values.first().copied().unwrap_or_default();
   let displays = (0..count)
@@ -202,25 +236,26 @@ pub fn decode_display_response(response: DecodedDisplayListResponse) -> AuvResul
           },
           primary_height,
         ),
-        visible_bounds: cocoa_to_global(
-          ObservedRect {
-            x: response.visible_x_values[index],
-            y: response.visible_y_values[index],
-            width: response.visible_width_values[index],
-            height: response.visible_height_values[index],
-          },
-          primary_height,
-        ),
+        visible_bounds: (response.visible_bounds_known[index]
+          && response.visible_width_values[index] > 0
+          && response.visible_height_values[index] > 0)
+          .then(|| {
+            cocoa_to_global(
+              ObservedRect {
+                x: response.visible_x_values[index],
+                y: response.visible_y_values[index],
+                width: response.visible_width_values[index],
+                height: response.visible_height_values[index],
+              },
+              primary_height,
+            )
+          }),
         scale_factor: response.scale_factors[index],
         pixel_width: response.pixel_width_values[index],
         pixel_height: response.pixel_height_values[index],
       })
     })
     .collect::<AuvResult<Vec<_>>>()?;
-
-  if displays.is_empty() {
-    return Err("display probe returned no connected displays".to_string());
-  }
 
   Ok(ObservedDisplaySnapshot {
     combined_bounds: compute_combined_bounds(&displays),
@@ -348,6 +383,7 @@ pub struct DecodedDisplayListResponse {
   pub bounds_y_values: Vec<i64>,
   pub bounds_width_values: Vec<i64>,
   pub bounds_height_values: Vec<i64>,
+  pub visible_bounds_known: Vec<bool>,
   pub visible_x_values: Vec<i64>,
   pub visible_y_values: Vec<i64>,
   pub visible_width_values: Vec<i64>,
@@ -440,6 +476,7 @@ impl From<NativeDisplayListResponse> for DecodedDisplayListResponse {
       bounds_y_values: value.bounds_y_values,
       bounds_width_values: value.bounds_width_values,
       bounds_height_values: value.bounds_height_values,
+      visible_bounds_known: value.visible_bounds_known,
       visible_x_values: value.visible_x_values,
       visible_y_values: value.visible_y_values,
       visible_width_values: value.visible_width_values,
@@ -521,6 +558,108 @@ pub fn running_application_pid(bundle_id: &str) -> AuvResult<i64> {
   {
     let _ = bundle_id;
     Err("application resolution is unavailable".into())
+  }
+}
+
+fn ambiguous_application(identifier: &str) -> DriverError {
+  DriverError::InvalidInput {
+    message: format!("application {identifier:?} has multiple running instances; select a window"),
+  }
+}
+
+/// Application-scoped input requires an existing, unambiguous instance.
+pub(crate) fn resolve_running_bundle(bundle_id: &str) -> DriverResult<i64> {
+  let bundle_id = bundle_id.trim();
+  if bundle_id.is_empty() {
+    return Err(DriverError::InvalidInput {
+      message: "application bundle id must not be empty".into(),
+    });
+  }
+  let pid = running_application_pid(bundle_id).map_err(|message| DriverError::Backend { message })?;
+  decode_running_pid(bundle_id, pid)
+}
+
+fn decode_running_pid(identifier: &str, pid: i64) -> DriverResult<i64> {
+  match pid {
+    0 => Err(DriverError::NotFound {
+      target: format!("running application {identifier:?}"),
+    }),
+    -1 => Err(ambiguous_application(identifier)),
+    -2 => Err(DriverError::Backend {
+      message: format!("could not verify live process identity for {identifier:?}"),
+    }),
+    pid if pid > 0 => Ok(pid),
+    _ => Err(DriverError::Backend {
+      message: "invalid running application pid".into(),
+    }),
+  }
+}
+
+pub(crate) fn activate_input_process(pid: i64) -> AuvResult<()> {
+  #[cfg(target_os = "macos")]
+  {
+    super::input::action_result("activate_input_process", super::binding::ffi::activate_input_process(pid))
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    let _ = pid;
+    Err("input process activation is unavailable".into())
+  }
+}
+
+#[derive(Debug)]
+pub(crate) struct FrontmostUnavailable {
+  pub reason: String,
+  pub retryable: bool,
+}
+
+/// Activation verification must never consult the workspace's cached frontmost app.
+#[cfg(target_os = "macos")]
+pub(crate) fn live_frontmost_application_id(requested_bundle_id: &str) -> Result<String, FrontmostUnavailable> {
+  let response = super::binding::ffi::live_frontmost_application_id(requested_bundle_id.into());
+  if let Some(reason) = response.unavailable_reason {
+    return Err(FrontmostUnavailable {
+      reason,
+      retryable: response.retryable,
+    });
+  }
+  response.bundle_id.ok_or_else(|| FrontmostUnavailable {
+    reason: "live AX focus returned no application bundle id".into(),
+    retryable: true,
+  })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn live_frontmost_application_id(_requested_bundle_id: &str) -> Result<String, FrontmostUnavailable> {
+  Err(FrontmostUnavailable {
+    reason: "live macOS AX focus is unavailable on this platform".into(),
+    retryable: false,
+  })
+}
+
+/// Returns true only when activation launched a stopped application.
+#[cfg(target_os = "macos")]
+pub(crate) fn activate_application(bundle_id: &str) -> DriverResult<bool> {
+  decode_application_activation(bundle_id, super::binding::ffi::activate_application(bundle_id.into()))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn activate_application(_bundle_id: &str) -> DriverResult<bool> {
+  Err(DriverError::unsupported("application.activate"))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_application_activation(bundle_id: &str, response: super::binding::ffi::NativeApplicationActivationResponse) -> DriverResult<bool> {
+  use super::binding::ffi::NativeApplicationActivationStatus as Status;
+  match response.status {
+    Status::Activated => Ok(false),
+    Status::Launched => Ok(true),
+    Status::NotFound => Err(DriverError::NotFound {
+      target: format!("application {bundle_id:?}"),
+    }),
+    Status::Ambiguous => Err(ambiguous_application(bundle_id)),
+    Status::Failed => super::error::native_result("activate_application", None, response.error_message, response.recovery_hint)
+      .map_err(|message| DriverError::Backend { message }),
   }
 }
 

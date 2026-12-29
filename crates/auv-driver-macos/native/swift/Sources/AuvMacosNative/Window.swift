@@ -2,6 +2,10 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Darwin
+#if SWIFT_PACKAGE
+import ApplicationActivation
+import DisplayGeometry
+#endif
 import Foundation
 
 private func boundsDict(_ value: NSDictionary?) -> [String: Int64]? {
@@ -16,11 +20,57 @@ private func boundsDict(_ value: NSDictionary?) -> [String: Int64]? {
   ]
 }
 
+private func menuBarFrames() -> [CGRect]? {
+  guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
+  return parseMenuBarFrames(windows)
+}
+
+// Without AX trust, only the menu band can be measured. Never prompt or
+// guess a Dock size while enumerating windows or displays.
+private func dockListFrame() -> CGRect? {
+  guard AXIsProcessTrusted(),
+        let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
+  let app = AXUIElementCreateApplication(dock.processIdentifier)
+  guard AXUIElementSetMessagingTimeout(app, windowListAxTimeout) == .success else { return nil }
+  guard let list = windowAxElementArrayAttribute(app, kAXChildrenAttribute as String).first(where: {
+    AXUIElementSetMessagingTimeout($0, windowListAxTimeout) == .success &&
+      windowAxStringAttribute($0, kAXRoleAttribute as String) == kAXListRole as String
+  }), let position = windowAxValueAttribute(list, kAXPositionAttribute as String),
+      let size = windowAxSizeAttribute(list, kAXSizeAttribute as String) else { return nil }
+  var origin = CGPoint.zero
+  guard AXValueGetValue(position, .cgPoint, &origin) else { return nil }
+  return CGRect(origin: origin, size: size)
+}
+
+private func displayScaleFactor(_ id: CGDirectDisplayID) -> Double {
+  guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return 1.0 }
+  return Double(mode.pixelWidth) / Double(mode.width)
+}
+
 func list_displays() -> NativeDisplayListResponse {
-  // Frames stay in Cocoa coordinates (bottom-left origin, y up) in
-  // `NSScreen.screens` order; the first screen is the primary display.
-  // `decode_display_response` converts them to global CG coordinates.
-  let screens = NSScreen.screens
+  // NOTICE: NSScreen registers a foreground app under a GUI host's identity.
+  // Use CG and preserve the primary-first Cocoa frames expected by Rust.
+  var count: UInt32 = 0
+  var status = CGGetActiveDisplayList(0, nil, &count)
+  var screens = [CGDirectDisplayID](repeating: 0, count: Int(count))
+  if status == .success && count > 0 {
+    status = CGGetActiveDisplayList(count, &screens, &count)
+  }
+  // Software mirrors share the source display's desktop coordinates.
+  screens = status == .success ? screens.prefix(Int(count)).filter {
+    CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay
+  } : []
+  if let main = screens.firstIndex(where: { CGDisplayIsMain($0) != 0 }) {
+    screens.insert(screens.remove(at: main), at: 0)
+  }
+  let primaryHeight = screens.first.map { CGDisplayBounds($0).height } ?? 0
+  let menus = menuBarFrames()
+  let domain = "com.apple.dock" as CFString
+  // A resident driver must see preference changes since its last enumeration.
+  let preferencesCurrent = CFPreferencesAppSynchronize(domain)
+  let autohide = CFPreferencesCopyAppValue("autohide" as CFString, domain) as? Bool == true
+  let orientation = CFPreferencesCopyAppValue("orientation" as CFString, domain) as? String ?? "bottom"
+  let dock = autohide ? nil : dockListFrame()
 
   var ids: [Int64] = []
   var mainFlags: [Bool] = []
@@ -29,6 +79,7 @@ func list_displays() -> NativeDisplayListResponse {
   var boundsYValues: [Int64] = []
   var boundsWidthValues: [Int64] = []
   var boundsHeightValues: [Int64] = []
+  var visibleBoundsKnown: [Bool] = []
   var visibleXValues: [Int64] = []
   var visibleYValues: [Int64] = []
   var visibleWidthValues: [Int64] = []
@@ -37,13 +88,16 @@ func list_displays() -> NativeDisplayListResponse {
   var pixelWidthValues: [Int64] = []
   var pixelHeightValues: [Int64] = []
 
-  for screen in screens {
-    let deviceDescription = screen.deviceDescription
-    let displayId =
-      (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-    let frame = screen.frame
-    let visibleFrame = screen.visibleFrame
-    let scaleFactor = screen.backingScaleFactor
+  for displayId in screens {
+    let bounds = CGDisplayBounds(displayId)
+    let visible = visibleDisplayFrame(bounds, menus: preferencesCurrent ? menus : nil, dock: dock, orientation: orientation, autohide: autohide)
+    let frame = cocoaFrame(bounds, primaryHeight: primaryHeight)
+    // Split bridge vectors require a slot even for unknown work areas.
+    let visibleFrame = visible.map { cocoaFrame($0, primaryHeight: primaryHeight) } ?? .zero
+    let visibleWidth = Int64(visibleFrame.width.rounded())
+    let visibleHeight = Int64(visibleFrame.height.rounded())
+    visibleBoundsKnown.append(visibleWidth > 0 && visibleHeight > 0)
+    let scaleFactor = displayScaleFactor(displayId)
 
     ids.append(Int64(displayId))
     mainFlags.append(CGDisplayIsMain(displayId) != 0)
@@ -54,8 +108,8 @@ func list_displays() -> NativeDisplayListResponse {
     boundsHeightValues.append(Int64(frame.height.rounded()))
     visibleXValues.append(Int64(visibleFrame.origin.x.rounded()))
     visibleYValues.append(Int64(visibleFrame.origin.y.rounded()))
-    visibleWidthValues.append(Int64(visibleFrame.width.rounded()))
-    visibleHeightValues.append(Int64(visibleFrame.height.rounded()))
+    visibleWidthValues.append(visibleWidth)
+    visibleHeightValues.append(visibleHeight)
     scaleFactors.append(Double(scaleFactor))
     pixelWidthValues.append(Int64((frame.width * scaleFactor).rounded()))
     pixelHeightValues.append(Int64((frame.height * scaleFactor).rounded()))
@@ -70,6 +124,7 @@ func list_displays() -> NativeDisplayListResponse {
     bounds_y_values: nativeVec(boundsYValues),
     bounds_width_values: nativeVec(boundsWidthValues),
     bounds_height_values: nativeVec(boundsHeightValues),
+    visible_bounds_known: nativeVec(visibleBoundsKnown),
     visible_x_values: nativeVec(visibleXValues),
     visible_y_values: nativeVec(visibleYValues),
     visible_width_values: nativeVec(visibleWidthValues),
@@ -77,8 +132,8 @@ func list_displays() -> NativeDisplayListResponse {
     scale_factors: nativeVec(scaleFactors),
     pixel_width_values: nativeVec(pixelWidthValues),
     pixel_height_values: nativeVec(pixelHeightValues),
-    error_message: nil,
-    recovery_hint: nil
+    error_message: status == .success ? nil : "CGGetActiveDisplayList failed (\(status.rawValue))".intoRustString(),
+    recovery_hint: status == .success ? nil : "verify the GUI session and retry".intoRustString()
   )
 }
 
@@ -130,23 +185,49 @@ private func frontmostFocusedWindow(_ frontmost: NSRunningApplication?) -> (know
 // first read (reproduced 2026-11-03: it still named the terminal 3 s after
 // `open -a TextEdit`, and changed only after `RunLoop.run(until:)`). That made
 // `window.focus` fail verification right after a successful activation. The
-// system-wide AX element answers live; NSWorkspace stays the fallback when AX
-// is not trusted or has no focused application.
+// system-wide AX element answers live. Only window listing may use the cached fallback.
 private func currentFrontmostApplication() -> NSRunningApplication? {
-  if AXIsProcessTrusted() {
-    let systemWide = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(systemWide, windowListAxTimeout)
-    var value: CFTypeRef?
-    if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &value) == .success,
-       let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
-      var pid: pid_t = 0
-      if AXUIElementGetPid(value as! AXUIElement, &pid) == .success,
-         let app = NSRunningApplication(processIdentifier: pid) {
-        return app
-      }
-    }
-  }
+  if AXIsProcessTrusted(), let app = axFocusedApplication() { return app }
   return NSWorkspace.shared.frontmostApplication
+}
+
+private func axFocusedApplication() -> NSRunningApplication? {
+  let systemWide = AXUIElementCreateSystemWide()
+  guard AXUIElementSetMessagingTimeout(systemWide, windowListAxTimeout) == .success,
+        let focused = windowAxElementAttribute(systemWide, kAXFocusedApplicationAttribute as String) else { return nil }
+  var pid: pid_t = 0
+  guard AXUIElementGetPid(focused, &pid) == .success, pid > 0,
+        let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
+  return app
+}
+
+// NOTICE: On macOS 27.2 beta, system-wide AX focus can keep returning
+// cannotComplete (-25204) while the target's own AXFrontmost remains live.
+private func targetFrontmostBundleId(_ requested: String) -> String? {
+  guard case .unique(let pid) = liveBundleApplications(requested).resolution else { return nil }
+  let element = AXUIElementCreateApplication(pid)
+  guard AXUIElementSetMessagingTimeout(element, windowListAxTimeout) == .success,
+        case .value(true) = readWindowAxBool(element, kAXFrontmostAttribute as String),
+        let app = NSRunningApplication(processIdentifier: pid),
+        verifyInputProcess(app) == .matched(pid),
+        let id = app.bundleIdentifier, matchesBundleIdentifier(id, requested: requested) else { return nil }
+  return id
+}
+
+func live_frontmost_application_id(requested_bundle_id: RustString) -> NativeLiveFrontmostResponse {
+  let observation = resolveLiveFrontmostBundleId(
+    axTrusted: AXIsProcessTrusted(),
+    axFocusedBundleId: axFocusedApplication()?.bundleIdentifier,
+    targetAppConfirmedFrontmostBundleId: targetFrontmostBundleId(requested_bundle_id.toString())
+  )
+  switch observation {
+  case .live(let id):
+    return NativeLiveFrontmostResponse(bundle_id: id.intoRustString(), unavailable_reason: nil, retryable: false)
+  case .transientUnavailable(let reason):
+    return NativeLiveFrontmostResponse(bundle_id: nil, unavailable_reason: reason.intoRustString(), retryable: true)
+  case .unavailable(let reason):
+    return NativeLiveFrontmostResponse(bundle_id: nil, unavailable_reason: reason.intoRustString(), retryable: false)
+  }
 }
 
 func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse {
@@ -374,14 +455,16 @@ private func windowAxCgWindowId(_ element: AXUIElement) -> Int64? {
   return Int64(windowId)
 }
 
+private func readWindowAxBool(_ element: AXUIElement, _ attribute: String) -> AXBooleanRead {
+  var value: CFTypeRef?
+  let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+  guard status == .success else { return .failed(status) }
+  guard let number = value as? NSNumber else { return .failed(.noValue) }
+  return .value(number.boolValue)
+}
+
 private func windowAxBoolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool {
-  guard let value = windowAxAttributeValue(element, attribute) else { return false }
-  if CFGetTypeID(value) == CFBooleanGetTypeID() {
-    return CFBooleanGetValue((value as! CFBoolean))
-  }
-  if let number = value as? NSNumber {
-    return number.boolValue
-  }
+  if case .value(let value) = readWindowAxBool(element, attribute) { return value }
   return false
 }
 
@@ -487,13 +570,53 @@ func write_window_frame(request: NativeWindowFrameWriteRequest) -> NativeActionR
   return nativeActionOk()
 }
 
+// Read the desktop again after capture. No AppKit registration or AX work
+// area lookup is needed to validate the image's global coordinates.
+func display_server_frame(display_id: UInt32) -> NativeDisplayServerFrameResponse {
+  guard CGDisplayIsActive(display_id) != 0,
+        CGDisplayMirrorsDisplay(display_id) == kCGNullDirectDisplay else {
+    return NativeDisplayServerFrameResponse(found: false, x: 0, y: 0, width: 0, height: 0, scale_factor: 0)
+  }
+  let bounds = CGDisplayBounds(display_id)
+  return NativeDisplayServerFrameResponse(
+    found: !bounds.isEmpty, x: bounds.origin.x, y: bounds.origin.y,
+    width: bounds.width, height: bounds.height, scale_factor: displayScaleFactor(display_id)
+  )
+}
+
+private func windowServerInfo(_ number: Int64) -> [String: Any]? {
+  guard number > 0, number <= Int64(UInt32.max),
+        let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]] else { return nil }
+  return windows.first { ($0[kCGWindowNumber as String] as? NSNumber)?.int64Value == number }
+}
+
+func window_server_owner(window_number: Int64) -> NativeWindowServerOwnerResponse {
+  guard let window = windowServerInfo(window_number),
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        inputProcessIsRunning(Int64(pid)) else {
+    return NativeWindowServerOwnerResponse(
+      found: false, owner_pid: 0, owner_name: nil, executable_name: nil, localized_name: nil, bundle_id: nil)
+  }
+  // WindowServer identifies the owner. Only trust extra AppKit metadata
+  // when it describes the executable currently running under that PID.
+  let executable = processExecutable(pid)
+  let app = NSRunningApplication(processIdentifier: pid).flatMap { candidate -> NSRunningApplication? in
+    guard let executable, let expected = candidate.executableURL,
+          executable.resolvingSymlinksInPath() == expected.resolvingSymlinksInPath() else { return nil }
+    return candidate
+  }
+  return NativeWindowServerOwnerResponse(
+    found: true, owner_pid: Int64(pid),
+    owner_name: (window[kCGWindowOwnerName as String] as? String)?.intoRustString(),
+    executable_name: executable?.lastPathComponent.intoRustString(),
+    localized_name: app?.localizedName?.intoRustString(),
+    bundle_id: app?.bundleIdentifier?.intoRustString()
+  )
+}
+
 func window_server_frame(window_number: Int64) -> NativeWindowServerFrameResponse {
   let missing = NativeWindowServerFrameResponse(found: false, x: 0, y: 0, width: 0, height: 0)
-  guard window_number > 0, window_number <= Int64(UInt32.max),
-        let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window_number)) as? [[String: Any]],
-        let window = windows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.int64Value == window_number }),
-        let bounds = window[kCGWindowBounds as String] as? NSDictionary
-  else { return missing }
+  guard let bounds = windowServerInfo(window_number)?[kCGWindowBounds as String] as? NSDictionary else { return missing }
   var rect = CGRect.zero
   guard CGRectMakeWithDictionaryRepresentation(bounds, &rect) else { return missing }
   return NativeWindowServerFrameResponse(
@@ -583,29 +706,205 @@ private func inputProcessIsRunning(_ pid: Int64) -> Bool {
 private let inputApplicationsLock = NSLock()
 private var inputApplications: [pid_t: NSRunningApplication] = [:]
 
-private func inputApplicationMatchesProcess(_ app: NSRunningApplication) -> Bool {
-  guard inputProcessIsRunning(Int64(app.processIdentifier)), let executable = app.executableURL else { return false }
+private func processExecutable(_ pid: pid_t) -> URL? {
   // NOTICE: libproc.h's PROC_PIDPATHINFO_MAXSIZE is 4*MAXPATHLEN; the SDK macro
   // is not imported into Swift. Keep this aligned with sys/proc_info.h.
   var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
   let capacity = UInt32(path.count)
-  guard proc_pidpath(app.processIdentifier, &path, capacity) > 0 else { return false }
-  return URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath() == executable.resolvingSymlinksInPath()
+  guard proc_pidpath(pid, &path, capacity) > 0 else { return nil }
+  return URL(fileURLWithPath: String(cString: path))
 }
 
-// Native process lookup does not launch an application or require a visible window.
-// 0 means not running; -1 means ambiguous. Rust maps these to typed errors.
-func running_application_pid(bundle_id: RustString) -> Int64 {
-  let bundleId = bundle_id.toString()
-  let observed = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleId }
+private func verifyInputProcess(_ app: NSRunningApplication) -> ProcessMatchVerification {
+  let pid = app.processIdentifier
+  guard inputProcessIsRunning(Int64(pid)) else { return .notMatching }
+  guard let executable = app.executableURL, let actual = processExecutable(pid) else { return .unverifiedLive(pid) }
+  return actual.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath() ? .matched(pid) : .notMatching
+}
+
+private func liveBundleApplications(_ bundleId: String) -> (resolution: BundleInstanceResolution, bundleURL: URL?) {
+  let workspace = NSWorkspace.shared
+  var observed = workspace.runningApplications.filter { matchesBundleIdentifier($0.bundleIdentifier, requested: bundleId) }
     + NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+  // A resident workspace snapshot may miss fresh instances. The direct
+  // lookup is case-sensitive, so also query the installed app's spelling.
+  if let canonicalId = workspace.urlForApplication(withBundleIdentifier: bundleId).flatMap({ Bundle(url: $0)?.bundleIdentifier }),
+     canonicalId != bundleId {
+    observed += NSRunningApplication.runningApplications(withBundleIdentifier: canonicalId)
+  }
   inputApplicationsLock.lock()
   defer { inputApplicationsLock.unlock() }
   inputApplications = inputApplications.filter { inputProcessIsRunning(Int64($0.key)) }
-  for app in observed { inputApplications[app.processIdentifier] = app }
-  let apps = inputApplications.values.filter { $0.bundleIdentifier == bundleId && inputApplicationMatchesProcess($0) }
-  if apps.count > 1 { return -1 }
-  return apps.first.map { Int64($0.processIdentifier) } ?? 0
+  let cached = inputApplications.values.filter { matchesBundleIdentifier($0.bundleIdentifier, requested: bundleId) }
+  let candidates = (cached + observed).map { app in
+    let verification = verifyInputProcess(app)
+    // An unverified candidate blocks this lookup, but cannot seed the cache.
+    if case .matched(let pid) = verification { inputApplications[pid] = app }
+    return verification
+  }
+  let resolution = resolveBundleInstances(candidates)
+  guard case .unique(let pid) = resolution else { return (resolution, nil) }
+  return (resolution, inputApplications[pid]?.bundleURL)
+}
+
+// Rust maps these sentinels to distinct typed errors for bundle lookups.
+private func runningPID(_ resolution: BundleInstanceResolution) -> Int64 {
+  switch resolution {
+  case .none: return 0
+  case .ambiguous: return -1
+  case .unverified: return -2
+  case .unique(let pid): return Int64(pid)
+  }
+}
+
+func running_application_pid(bundle_id: RustString) -> Int64 {
+  runningPID(liveBundleApplications(bundle_id.toString()).resolution)
+}
+
+// NSWorkspace delivers completion on a concurrent queue. Bound the whole
+// request, including a launch that never completes.
+private func openApplication(_ url: URL, expectedPID: pid_t? = nil) -> String? {
+  let configuration = NSWorkspace.OpenConfiguration()
+  configuration.activates = true
+  let done = DispatchSemaphore(value: 0)
+  let lock = NSLock()
+  var failure: String?
+  NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+    lock.lock()
+    if let error {
+      failure = error.localizedDescription
+    } else if let app {
+      if let expectedPID, app.processIdentifier != expectedPID {
+        failure = "LaunchServices activated process \(app.processIdentifier) instead of expected process \(expectedPID)"
+      }
+    } else {
+      failure = "LaunchServices returned no application"
+    }
+    lock.unlock()
+    done.signal()
+  }
+  guard done.wait(timeout: .now() + .seconds(10)) == .success else {
+    return "opening \(url.lastPathComponent) timed out after 10s"
+  }
+  lock.lock()
+  defer { lock.unlock() }
+  return failure
+}
+
+private func exitedProcess(_ pid: Int64) -> NativeActionResponse {
+  nativeActionError("target process \(pid) is no longer running", "resolve the target again")
+}
+
+// NOTICE: NSRunningApplication.activate triggers a LaunchServices Foreground
+// CHECKIN under GUI hosts, duplicating their Dock icon. Use AX by PID even
+// for bundleless apps until that behavior changes.
+private func requestFrontmost(_ element: AXUIElement) -> AXFrontmostAttempt {
+  let timeout = AXUIElementSetMessagingTimeout(element, windowMutationAxTimeout)
+  guard timeout == .success else { return .timeoutSetupFailed(timeout) }
+  return .writeReturned(AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue))
+}
+
+private func frontmostFailure(_ attempt: AXFrontmostAttempt, target: String) -> String {
+  switch attempt {
+  case .timeoutSetupFailed(let error):
+    return "AX messaging timeout setup failed (\(error.rawValue)) before AXFrontmost for \(target)"
+  case .writeReturned(.cannotComplete):
+    return "AXFrontmost delivery could not be confirmed (\(AXError.cannotComplete.rawValue)) for \(target)"
+  case .writeReturned(let error):
+    return "AXFrontmost write failed (\(error.rawValue)) for \(target)"
+  }
+}
+
+func activate_input_process(pid: Int64) -> NativeActionResponse {
+  guard inputProcessIsRunning(pid) else { return exitedProcess(pid) }
+  // A URL could reopen or launch a different instance after a PID check.
+  // Leave confirmation to the caller's focus/settle budget.
+  let attempt = requestFrontmost(AXUIElementCreateApplication(pid_t(pid)))
+  if attempt == .writeReturned(.success) { return nativeActionOk() }
+  guard inputProcessIsRunning(pid) else { return exitedProcess(pid) }
+  return nativeActionError(frontmostFailure(attempt, target: "process \(pid)"), "check Accessibility permission and focus the target")
+}
+
+func activate_application(bundle_id: RustString) -> NativeApplicationActivationResponse {
+  let id = bundle_id.toString()
+  let running = liveBundleApplications(id)
+  func result(_ status: NativeApplicationActivationStatus, _ error: String? = nil) -> NativeApplicationActivationResponse {
+    NativeApplicationActivationResponse(
+      status: status, error_message: error?.intoRustString(),
+      recovery_hint: error == nil ? nil : "check the application and Accessibility permission, then retry".intoRustString()
+    )
+  }
+
+  switch running.resolution {
+  case .unverified(let pid):
+    return result(.Failed, "could not verify live process \(pid) for \(id)")
+  case .ambiguous:
+    return result(.Ambiguous)
+  case .none:
+    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return result(.NotFound) }
+    if let error = openApplication(url) { return result(.Failed, error) }
+    return result(.Launched)
+  case .unique(let pid):
+    let element = AXUIElementCreateApplication(pid)
+    let attempt = requestFrontmost(element)
+    if attempt != .writeReturned(.success) && !inputProcessIsRunning(Int64(pid)) {
+      return result(.Failed, "target process \(pid) is no longer running")
+    }
+    func windowPresence() -> AXWindowPresence {
+      let budget = TimeInterval(windowListAxTimeout)
+      let uptime = { ProcessInfo.processInfo.systemUptime }
+      let deadline = uptime() + budget
+      guard AXUIElementSetMessagingTimeout(element, windowListAxTimeout) == .success,
+            let children = windowAxAttributeValue(element, kAXWindowsAttribute as String) as? [AXUIElement] else { return .unknown }
+      return inspectAxWindowPresence(childCount: children.count, bundleIdentifier: id, deadline: deadline, now: uptime) { index, remaining in
+        let child = children[index]
+        // Inspection skips reads below 50 ms. Never reset AX to its default with zero.
+        let timeout = Float(min(budget, remaining))
+        guard AXUIElementSetMessagingTimeout(child, timeout) == .success else { return nil }
+        return windowAxAttributeValue(child, kAXRoleAttribute as String) as? String
+      }
+    }
+    func nextStep() -> RunningActivationNextStep {
+      runningActivationNextStep(
+        attempt,
+        frontmost: readWindowAxBool(element, kAXFrontmostAttribute as String),
+        windowPresence: windowPresence()
+      )
+    }
+    switch nextStep() {
+    case .activated:
+      return result(.Activated)
+    case .fail:
+      guard inputProcessIsRunning(Int64(pid)) else {
+        return result(.Failed, "target process \(pid) is no longer running")
+      }
+      return result(.Failed, frontmostFailure(attempt, target: id))
+    case .reopen:
+      // NOTICE: Reopen can create unwanted windows. After a successful AX
+      // write, recheck that the app is still windowless and inactive (Finder).
+      // Rust verifies slow transitions for up to 2s.
+      if attempt == .writeReturned(.success) {
+        Thread.sleep(forTimeInterval: 0.25)
+        guard nextStep() == .reopen else { return result(.Activated) }
+      }
+    }
+    guard let url = running.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+      if attempt == .writeReturned(.success) { return result(.Activated) }
+      return result(.Failed, "\(frontmostFailure(attempt, target: id)) and no application URL was found")
+    }
+    let current = liveBundleApplications(id).resolution
+    switch verifyRunningReopenIdentity(expectedPID: pid, current: current) {
+    case .unverified(let candidate):
+      return result(.Failed, "could not verify live process \(candidate) for \(id)")
+    case .ambiguous:
+      return result(.Ambiguous)
+    case .changed:
+      return result(.Failed, "target process \(pid) exited or changed before activation completed")
+    case .sameInstance:
+      if let error = openApplication(url, expectedPID: pid) { return result(.Failed, error) }
+      return result(.Activated)
+    }
+  }
 }
 
 // Shared preparation validates before activation. Application scope uses 0 and
@@ -615,7 +914,7 @@ func validate_input_target(pid: Int64, window_number: Int64, require_window_focu
     return nativeActionError("accessibility permission denied", "grant Accessibility permission")
   }
   guard inputProcessIsRunning(pid) else {
-    return nativeActionError("target is not a running application", "resolve the target again")
+    return exitedProcess(pid)
   }
   if window_number == 0 { return nativeActionOk() }
   guard window_number > 0, window_number <= Int64(UInt32.max),
@@ -628,6 +927,7 @@ func validate_input_target(pid: Int64, window_number: Int64, require_window_focu
   }
   if require_window_focus {
     let appElement = AXUIElementCreateApplication(pid_t(pid))
+    AXUIElementSetMessagingTimeout(appElement, windowMutationAxTimeout)
     guard windowAxElementArrayAttribute(appElement, kAXWindowsAttribute as String)
       .contains(where: { windowAxCgWindowId($0) == window_number }) else {
       return nativeActionError("target window could not be resolved through AX", "resolve a current window with accessible focus support")
@@ -640,22 +940,28 @@ func validate_input_target(pid: Int64, window_number: Int64, require_window_focu
 // an exact window only when requested, then observe the required focus predicate.
 func confirm_input_focus(pid: Int64, window_number: Int64) -> NativeActionResponse {
   guard inputProcessIsRunning(pid) else {
-    return nativeActionError("target is not a running application", "resolve the target again")
+    return exitedProcess(pid)
   }
   let appElement = AXUIElementCreateApplication(pid_t(pid))
+  AXUIElementSetMessagingTimeout(appElement, windowMutationAxTimeout)
   if window_number != 0 {
     guard let window = windowAxElementArrayAttribute(appElement, kAXWindowsAttribute as String)
       .first(where: { windowAxCgWindowId($0) == window_number }) else {
       return nativeActionError("target window could not be resolved through AX", "resolve the target again")
     }
+    AXUIElementSetMessagingTimeout(window, windowMutationAxTimeout)
     let raise = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     if raise != .success {
       return nativeActionError("target window raise failed: \(raise.rawValue)", "focus the target window and retry")
     }
   }
+  let timeout = AXUIElementSetMessagingTimeout(appElement, windowListAxTimeout)
+  guard timeout == .success else {
+    return nativeActionError("failed to set AX focus polling timeout (\(timeout.rawValue))", "resolve the target again")
+  }
   let deadline = ProcessInfo.processInfo.systemUptime + 1.0
   repeat {
-    if !inputProcessIsRunning(pid) { break }
+    if !inputProcessIsRunning(pid) { return exitedProcess(pid) }
     // Read current focus from AX rather than the workspace's cached frontmost app.
     if windowAxBoolAttribute(appElement, kAXFrontmostAttribute as String) {
       if window_number == 0 { return nativeActionOk() }

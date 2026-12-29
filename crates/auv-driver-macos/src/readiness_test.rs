@@ -114,3 +114,23 @@ fn readiness_resolves_window_number_even_when_bundle_metadata_is_missing() {
   assert!(report.is_ready());
   assert_eq!(report.target_window_ref.as_deref(), Some("11"));
 }
+
+// ROOT CAUSE:
+//
+// A missing Apple Events entitlement blocked native AX activation even
+// though that path does not talk to System Events.
+#[test]
+fn readiness_treats_system_events_as_informational() {
+  let target = window("11", "com.apple.TextEdit", "Untitled", input().expected_window_frame.unwrap(), true);
+  for status in [PermissionStatus::Missing, PermissionStatus::Unknown] {
+    let permissions = PermissionProbe {
+      automation_to_system_events: status,
+      ..permissions()
+    };
+    let report = assess_readiness(&permissions, std::slice::from_ref(&target), Some(&target), &input());
+    assert_eq!(report.status, ReadinessStatus::Ready);
+    let check = report.checks.iter().find(|check| check.name == "automation_to_system_events").unwrap();
+    assert_eq!(check.status, auv_driver_common::ReadinessCheckStatus::Unknown);
+    assert!(check.reason.as_deref().unwrap().contains(status.as_str()));
+  }
+}

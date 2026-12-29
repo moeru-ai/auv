@@ -13,7 +13,8 @@ func probe_permissions() -> NativePermissionProbeResponse {
     screen_capture_kit_error: screenCaptureKit.errorMessage?.intoRustString(),
     accessibility: AXIsProcessTrusted()
       ? NativePermissionStatus.Granted
-      : NativePermissionStatus.Missing
+      : NativePermissionStatus.Missing,
+    automation_to_system_events: probeAutomationToSystemEvents()
   )
 }
 
@@ -51,4 +52,16 @@ private func probeScreenCaptureKitAccess() -> ScreenCaptureKitProbe {
     )
   }
   return result
+}
+
+private func probeAutomationToSystemEvents() -> NativePermissionStatus {
+  let bundleID = "com.apple.systemevents"
+  let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+  // A diagnostic probe must neither launch System Events nor request consent.
+  switch AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, false) {
+  case noErr: return .Granted
+  case OSStatus(errAEEventNotPermitted), OSStatus(errAEEventWouldRequireUserConsent): return .Missing
+  // Includes procNotFound when System Events is stopped.
+  default: return .Unknown
+  }
 }

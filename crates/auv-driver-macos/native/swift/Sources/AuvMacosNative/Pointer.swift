@@ -85,6 +85,14 @@ private func showTeachClickReadyPanel(prompt: String) {
     return
   }
 
+  // Set policy before creating any windows in this interactive CLI.
+  let app = NSApplication.shared
+  let previousPolicy = app.activationPolicy()
+  let changedPolicy = previousPolicy != .accessory && app.setActivationPolicy(.accessory)
+  defer {
+    // AppKit can ignore unsupported transitions such as returning to .prohibited.
+    if changedPolicy { _ = app.setActivationPolicy(previousPolicy) }
+  }
   let panel = NSPanel(
     contentRect: NSRect(x: 0, y: 0, width: 360, height: 140),
     styleMask: [.titled, .closable, .nonactivatingPanel],
@@ -672,12 +680,16 @@ func click_window_point(
 }
 
 func current_mouse_location() -> NativeMouseLocationResponse {
-  let location = NSEvent.mouseLocation
-  let referenceHeight =
-    Double(NSScreen.main?.frame.height ?? NSScreen.screens.first?.frame.height ?? 0)
+  guard let location = CGEvent(source: nil)?.location else {
+    return NativeMouseLocationResponse(
+      x: 0, y: 0,
+      error_message: "failed to read the pointer location from CoreGraphics".intoRustString(),
+      recovery_hint: "verify the GUI session is active and retry".intoRustString()
+    )
+  }
   return NativeMouseLocationResponse(
     x: location.x,
-    y: referenceHeight - location.y,
+    y: location.y,
     error_message: nil,
     recovery_hint: nil
   )

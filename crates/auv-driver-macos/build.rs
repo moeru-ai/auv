@@ -1,6 +1,6 @@
 const MACOS_NATIVE_FFI_RS: &str = "src/native/binding.rs";
 const MACOS_NATIVE_SWIFT_PACKAGE: &str = "native/swift/Package.swift";
-const MACOS_NATIVE_SWIFT_TARGET_DIR: &str = "native/swift/Sources/AuvMacosNative";
+const MACOS_NATIVE_SWIFT_SOURCES: &str = "native/swift/Sources";
 const MACOS_NATIVE_SWIFT_MODULE: &str = "AuvMacosNative";
 
 fn main() {
@@ -68,7 +68,6 @@ fn build_macos_native() {
 
   println!("cargo:rerun-if-changed={MACOS_NATIVE_FFI_RS}");
   println!("cargo:rerun-if-changed={MACOS_NATIVE_SWIFT_PACKAGE}");
-  println!("cargo:rerun-if-changed={MACOS_NATIVE_SWIFT_TARGET_DIR}");
   println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
   println!("cargo:rerun-if-env-changed=SDKROOT");
 
@@ -78,12 +77,23 @@ fn build_macos_native() {
   let crate_bridge_dir = generated_dir.join("auv_driver_macos");
   let bridge_header = out_dir.join("native-bridging-header.h");
   let swift_lib = out_dir.join(format!("lib{MACOS_NATIVE_SWIFT_MODULE}.a"));
-  let swift_target_dir = manifest_dir.join(MACOS_NATIVE_SWIFT_TARGET_DIR);
-  let mut swift_sources = fs::read_dir(&swift_target_dir)
-    .expect("read AuvMacosNative Swift sources")
-    .map(|entry| entry.expect("read AuvMacosNative Swift source entry").path())
-    .filter(|path| path.extension().is_some_and(|extension| extension == "swift"))
-    .collect::<Vec<_>>();
+  // SwiftPM tests the pure modules separately. Cargo builds all three
+  // source directories into one static library, excluding Generated/.
+  let mut swift_sources = Vec::new();
+  for module in [
+    MACOS_NATIVE_SWIFT_MODULE,
+    "ApplicationActivation",
+    "DisplayGeometry",
+  ] {
+    let directory = manifest_dir.join(MACOS_NATIVE_SWIFT_SOURCES).join(module);
+    println!("cargo:rerun-if-changed={}", directory.display());
+    for entry in fs::read_dir(&directory).unwrap_or_else(|error| panic!("read {}: {error}", directory.display())) {
+      let path = entry.expect("read Swift source entry").path();
+      if path.extension().is_some_and(|extension| extension == "swift") {
+        swift_sources.push(path);
+      }
+    }
+  }
   swift_sources.sort();
   for source in &swift_sources {
     println!("cargo:rerun-if-changed={}", source.display());

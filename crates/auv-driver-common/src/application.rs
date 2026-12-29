@@ -42,7 +42,7 @@ impl ApplicationIdKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationActivationMethod {
-  /// macOS `tell application id "<bundle-id>" to activate`.
+  /// Historical wire label retained for compatibility. macOS uses native AX and NSWorkspace.
   AppleScriptActivate,
   /// Resolve the application's main visible window and foreground it
   /// (Windows `SetForegroundWindow`).
@@ -66,9 +66,9 @@ impl ApplicationActivationMethod {
 // NOTICE: there is no focus-disturbance field. Unlike input delivery, where
 // focus change is a side effect worth reporting, activation changes focus by
 // definition; the verification below already says whether it happened.
-// TODO(app-activate-attempts): every platform has a single strategy today, so
-// there are no attempts or fallback reasons to record. Add them, in the shape
-// of `InputActionResult.attempts`, when a platform gains a second strategy.
+// TODO(app-activate-attempts): the legacy macOS method label covers native
+// AX and NSWorkspace. Expose individual attempts and fallback reasons when
+// the activation result contract is extended across platforms.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationActivationResult {
   /// Application id supplied to the activation request.

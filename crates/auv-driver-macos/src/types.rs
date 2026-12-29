@@ -18,7 +18,8 @@ pub struct ObservedDisplay {
   pub is_main: bool,
   pub is_built_in: bool,
   pub bounds: ObservedRect,
-  pub visible_bounds: ObservedRect,
+  /// Unknown when the non-autohiding Dock cannot be measured through AX.
+  pub visible_bounds: Option<ObservedRect>,
   pub scale_factor: f64,
   pub pixel_width: i64,
   pub pixel_height: i64,
