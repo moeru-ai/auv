@@ -71,3 +71,8 @@ zbus = "5.15"
 # Parses the live encoder tests' H.264 output.
 auv-video = { version = "0.0.45", path = "../auv-video" }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# An in-process compositor for Wayland client tests; no live display needed.
+wayland-protocols = { version = "0.32", features = ["client", "server", "unstable"] }
+wayland-server = "0.31"
