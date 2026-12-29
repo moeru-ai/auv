@@ -7,7 +7,9 @@ Executable GUI evaluations live in
 test objects, tasks, and cases. Rust runs evaluations; shared desktop receivers
 use TypeScript. Raw run output stays local.
 
-Count: **95**
+Count: **98**
+
+- [`2026-12-29-macos-dock-host-icons.md`](2026-12-29-macos-dock-host-icons.md): inherited GUI host icons, native activation and capture, wire compatibility, and the direct CLI overlay boundary.
 
 - [`2026-12-25-macos-capture-stream.md`](2026-12-25-macos-capture-stream.md): macOS ScreenCaptureKit window and display streams on one native path: display frame geometry (bounds, screen origin, backing scale, `PresentTarget` times), the logical-stream `contentScale` fix, deferrals, live fps and frame-age evidence on a three-display Mac, and the MCP lease end-to-end run on a throwaway merge.
 

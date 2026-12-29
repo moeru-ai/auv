@@ -1353,7 +1353,9 @@ pointer, keyboard, or overlay presentation.
 On macOS, the first implementation is AX-backed and best-effort across
 applications. When a native window id is available, it should be treated as the
 authoritative target identity; title matching is only a fallback when no native
-window id was requested.
+window id was requested. For `window.focus`, macOS keeps `selected_path` as
+`ax_window_action` and records a foreground activation attempt as
+`platform_native`. An already-focused window needs no attempt.
 
 ## Overlay Display
 
@@ -1987,8 +1989,9 @@ One result type serves every platform. It records:
 - `requested_application_id` and `application_id_kind`: the application id
   from the request (see [Execution Target](#execution-target)) and which
   platform identity it names. The kind is part of the wire contract.
-- `method`: how the platform delivered the request. macOS uses
-  `apple_script_activate`. Windows uses `foreground_window`, which foregrounds
+- `method` identifies the activation method. macOS retains `apple_script_activate`
+  as a wire label for compatibility. The [native macOS implementation](ai/references/driver/2026-12-29-macos-dock-host-icons.md)
+  uses AX and NSWorkspace. Windows uses `foreground_window`, which foregrounds
   the application's main visible window.
 - `activated_window`: the window reference the platform foregrounded, when
   activation went through one window (Windows). It is absent on macOS.
@@ -1996,8 +1999,8 @@ One result type serves every platform. It records:
   foreground application was observed.
 
 The result has no focus-disturbance field, because activation changes focus by
-definition. It has no attempts or fallback reasons yet, because every platform
-has one strategy.
+definition. It does not expose individual attempts or fallback reasons.
+The macOS wire label covers both native paths.
 
 The CLI command is `application.activate`. The Runner API is
 `auv.api.driver.v1.ApplicationService/ActivateApplication`. The SDKs call it as
