@@ -212,6 +212,104 @@ fn live_gnome_shell_exposes_both_window_groups() {
   assert_eq!(groups.len(), 2, "Window group and Top window group are both exposed");
 }
 
+fn sway_window(connection: &str, title: &str) -> Window {
+  Window {
+    reference: WindowRef {
+      id: format!("{WINDOW_REF_PREFIX}{connection}/window"),
+    },
+    title: Some(title.to_string()),
+    // GTK 3 counts its 20 px client-side shadow into the AT-SPI size.
+    ..listed_window("app", Rect::new(0.0, 0.0, 676.0, 730.0))
+  }
+}
+
+fn sway_view(pid: u32, title: &str, x: f64) -> SwayView {
+  SwayView {
+    pid,
+    title: Some(title.to_string()),
+    app_id: None,
+    toplevel_identifier: None,
+    content: Rect::new(x, 28.0, 636.0, 690.0),
+    visible: true,
+  }
+}
+
+// ROOT CAUSE:
+//
+// A Wayland client does not know its screen position, so AT-SPI reports every
+// top-level window at (0, 0). The listing kept that origin on Sway. With two
+// windows side by side, a click relative to the right window landed on the
+// left one, and AUV reported it as delivered.
+//
+// The fix gives a window the content box of the Sway view that shows it.
+#[test]
+fn sway_windows_take_the_frame_of_their_view() {
+  let mut windows = [sway_window(":1.10", "Left"), sway_window(":1.11", "Right")];
+  let views = [sway_view(11, "Right", 642.0), sway_view(10, "Left", 2.0)];
+
+  apply_sway_views(&mut windows, &views, |reference| match reference.dest.as_str() {
+    ":1.10" => Some(10),
+    ":1.11" => Some(11),
+    _ => None,
+  });
+
+  assert_eq!(windows[0].frame, Rect::new(2.0, 28.0, 636.0, 690.0));
+  assert_eq!(windows[1].frame, Rect::new(642.0, 28.0, 636.0, 690.0));
+}
+
+#[test]
+fn a_window_on_a_hidden_sway_workspace_is_not_visible() {
+  let mut windows = [
+    sway_window(":1.10", "Shown"),
+    sway_window(":1.11", "Hidden"),
+  ];
+  let hidden = SwayView {
+    visible: false,
+    ..sway_view(11, "Hidden", 2.0)
+  };
+
+  apply_sway_views(&mut windows, &[sway_view(10, "Shown", 2.0), hidden], |reference| match reference.dest.as_str() {
+    ":1.10" => Some(10),
+    ":1.11" => Some(11),
+    _ => None,
+  });
+
+  assert!(windows[0].is_visible);
+  assert!(!windows[1].is_visible);
+}
+
+#[test]
+fn a_window_without_exactly_one_sway_view_keeps_its_frame() {
+  let mut windows = [
+    sway_window(":1.10", "Untitled"),
+    sway_window(":1.10", "Question"),
+    sway_window(":1.12", "Untitled"),
+  ];
+  let reported = windows[0].frame;
+  let views = [
+    sway_view(10, "Untitled", 2.0),
+    sway_view(10, "Untitled", 642.0),
+  ];
+
+  apply_sway_views(&mut windows, &views, |reference| (reference.dest == ":1.10").then_some(10));
+
+  assert!(windows.iter().all(|window| window.frame == reported), "{windows:?}");
+}
+
+#[test]
+fn an_untitled_popup_does_not_take_the_frame_of_its_application() {
+  // A GTK 3 popup menu as AT-SPI lists it next to its application window.
+  let mut menu = [Window {
+    title: None,
+    frame: Rect::new(0.0, 655.0, 114.0, 49.0),
+    ..sway_window(":1.10", "")
+  }];
+
+  apply_sway_views(&mut menu, &[sway_view(10, "Editor", 2.0)], |_| Some(10));
+
+  assert_eq!(menu[0].frame, Rect::new(0.0, 655.0, 114.0, 49.0));
+}
+
 #[test]
 fn matching_stage_origin_uses_unique_same_size_stage_rect() {
   let origin = matching_stage_origin(
