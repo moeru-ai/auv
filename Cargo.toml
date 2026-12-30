@@ -53,7 +53,7 @@ default-members = [ "crates/auv-cli" ]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.45"
+version = "0.0.46"
 authors = [ "Moeru AI" ]
 edition = "2024"
 rust-version = "1.91"
