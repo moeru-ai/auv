@@ -121,6 +121,131 @@ fn listed_window(app_name: &str, frame: Rect) -> Window {
   }
 }
 
+/// An AT-SPI object with the `Accessible` members `list_windows` reads.
+struct AccessibleFixture {
+  name: &'static str,
+  role: u32,
+  role_name: &'static str,
+  children: Vec<(String, OwnedObjectPath)>,
+}
+
+#[zbus::interface(name = "org.a11y.atspi.Accessible")]
+impl AccessibleFixture {
+  fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+    self.children.clone()
+  }
+
+  fn get_role(&self) -> u32 {
+    self.role
+  }
+
+  fn get_role_name(&self) -> &str {
+    self.role_name
+  }
+
+  fn get_state(&self) -> Vec<u32> {
+    vec![0, 0]
+  }
+
+  #[zbus(property)]
+  fn child_count(&self) -> i32 {
+    i32::try_from(self.children.len()).unwrap()
+  }
+
+  #[zbus(property)]
+  fn name(&self) -> &str {
+    self.name
+  }
+}
+
+struct ComponentFixture;
+
+#[zbus::interface(name = "org.a11y.atspi.Component")]
+impl ComponentFixture {
+  fn get_extents(&self, _coord_type: u32) -> ((i32, i32, i32, i32),) {
+    ((0, 0, 636, 690),)
+  }
+}
+
+/// The titles `list_windows` reports when one application has the top-level
+/// children `(name, GetRole, GetRoleName)`. The AT-SPI bus is one end of a
+/// socket pair, so this needs no desktop.
+fn listed_titles(top_levels: &[(&'static str, u32, &'static str)]) -> Vec<String> {
+  let object = |path: String| (":1.10".to_string(), OwnedObjectPath::try_from(path).unwrap());
+  let window_path = |index: usize| format!("/window/{index}");
+  let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+  let registry = AccessibleFixture {
+    name: "main",
+    role: 14,
+    role_name: "desktop frame",
+    children: vec![object("/application".to_string())],
+  };
+  let application = AccessibleFixture {
+    name: "fixture",
+    role: 75,
+    role_name: "application",
+    children: (0..top_levels.len()).map(|index| object(window_path(index))).collect(),
+  };
+  let mut bus = zbus::blocking::connection::Builder::async_io_unix_stream(server)
+    .server(zbus::Guid::generate())
+    .unwrap()
+    .p2p()
+    .serve_at(ROOT_PATH, registry)
+    .unwrap()
+    .serve_at("/application", application)
+    .unwrap();
+  for (index, &(name, role, role_name)) in top_levels.iter().enumerate() {
+    let window = AccessibleFixture {
+      name,
+      role,
+      role_name,
+      children: Vec::new(),
+    };
+    bus = bus.serve_at(window_path(index), window).unwrap().serve_at(window_path(index), ComponentFixture).unwrap();
+  }
+  // Both ends take part in the authentication handshake.
+  let bus = std::thread::spawn(move || bus.build().unwrap());
+  let connection = zbus::blocking::connection::Builder::async_io_unix_stream(client).p2p().build().unwrap();
+  let _bus = bus.join().unwrap();
+
+  list_windows_on(&connection).unwrap().into_iter().filter_map(|window| window.title).collect()
+}
+
+// ROOT CAUSE:
+//
+// If an application used GTK 4.12 to 4.16 (Ubuntu 24.04 ships 4.14),
+// `window.list` reported none of its windows, because the listing matched
+// `GetRoleName` and those versions name every `GtkWindow` "application".
+// GTK 3 message dialogs ("alert") and file choosers were dropped the same way.
+//
+// The fix matches `GetRole`, the AT-SPI role number. It is FRAME for a
+// `GtkWindow` in every GTK 4 version.
+#[test]
+fn windows_are_listed_by_role_number_not_by_the_toolkit_role_name() {
+  // Role numbers and names as GTK 4.14.5 and GTK 3.24.41 report them.
+  let titles = listed_titles(&[
+    ("GTK 4 window", 23, "application"),
+    ("GTK 4 dialog", 16, "dialog"),
+    ("GTK 3 window", 23, "frame"),
+    ("GTK 3 message dialog", 2, "alert"),
+    ("GTK 3 file chooser", 19, "file chooser"),
+    ("GTK 3 menu", 69, "window"),
+    ("GTK 3 tooltip", 64, "tool tip"),
+  ]);
+
+  assert_eq!(
+    titles,
+    [
+      "GTK 4 window",
+      "GTK 4 dialog",
+      "GTK 3 window",
+      "GTK 3 message dialog",
+      "GTK 3 file chooser",
+      "GTK 3 menu"
+    ]
+  );
+}
+
 // ROOT CAUSE:
 //
 // `list_windows` walked the whole GNOME Shell "Main stage" tree on every call,
