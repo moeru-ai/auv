@@ -46,9 +46,28 @@ export async function invokeServerStream<I extends DescMessage, O extends DescMe
   options: InvokeServerStreamOptions<I, O>,
 ): Promise<AsyncIterable<MessageShape<O>>> {
   const stream = await invokeDuplex(connection, options)
-  await stream.send(options.request)
-  await stream.halfClose()
-  return stream.responses
+  try {
+    await stream.send(options.request)
+    await stream.halfClose()
+  }
+  catch (error) {
+    await stream.close().catch(() => {})
+    throw error
+  }
+
+  // Only the iterable escapes. It owns cancellation until the server ends
+  // the response stream, including when decoding fails or a loop breaks.
+  return (async function* () {
+    let completed = false
+    try {
+      yield* stream.responses
+      completed = true
+    }
+    finally {
+      if (!completed)
+        await stream.close().catch(() => {})
+    }
+  })()
 }
 
 /** Invokes one generated unary capability operation through a routed Runner. */
