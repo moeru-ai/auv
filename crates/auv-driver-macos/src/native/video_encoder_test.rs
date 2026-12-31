@@ -270,6 +270,45 @@ fn an_empty_size_is_invalid_input_before_any_native_call() {
   assert!(matches!(error, DriverError::InvalidInput { .. }), "{error:?}");
 }
 
+// ROOT CAUSE:
+//
+// If `open_video_encoder` received a width or height above `i32::MAX`, Rust
+// only checked for zero and Swift's `Int32(request.width)` trapped and aborted
+// the process.
+//
+// Before the fix, oversized dimensions crashed the process across the Swift
+// FFI boundary.
+// The fix rejects dimensions above `i32::MAX` as `InvalidInput` in Rust and
+// guards the narrowing conversion in Swift.
+#[test]
+fn an_oversized_dimension_is_invalid_input_and_does_not_trap_in_swift() {
+  let oversized = u32::try_from(i32::MAX).unwrap() + 1;
+  for size in [
+    PixelSize::new(oversized, 720),
+    PixelSize::new(1280, oversized),
+  ] {
+    let config = VideoEncoderConfig {
+      codec: VideoCodec::H264,
+      size,
+      target_bitrate_kbps: 4_000,
+      frame_rate: std::num::NonZeroU32::new(60).unwrap(),
+      keyframe_interval_ms: 2_000,
+    };
+    let error = open(config, Arc::new(Collected::default())).err().expect("an oversized size is refused");
+    assert!(matches!(error, DriverError::InvalidInput { .. }), "{error:?}");
+  }
+  let native = ffi::open_video_encoder(ffi::NativeVideoEncoderOpenRequest {
+    encoder_id: NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed),
+    width: oversized,
+    height: 720,
+    target_bitrate_kbps: 4_000,
+    frame_rate: 60,
+    keyframe_interval_ms: 2_000,
+    keyframe_interval_frames: 120,
+  });
+  assert!(native.error_message.as_deref().is_some_and(|message| message.contains("out of range")), "{:?}", native.error_message);
+}
+
 fn open_response(hardware: bool, refused_sessions: Option<&str>) -> ffi::NativeVideoEncoderOpenResponse {
   ffi::NativeVideoEncoderOpenResponse {
     encoder_name: "videotoolbox.test".to_string(),

@@ -85,6 +85,11 @@ pub(crate) fn open(config: VideoEncoderConfig, sink: Arc<dyn EncodedSink>) -> Dr
       message: format!("video encoder size {}x{} is empty", config.size.width, config.size.height),
     });
   }
+  if i32::try_from(config.size.width).is_err() || i32::try_from(config.size.height).is_err() {
+    return Err(DriverError::InvalidInput {
+      message: format!("video encoder size {}x{} exceeds VideoToolbox dimension limit", config.size.width, config.size.height),
+    });
+  }
   let encoder_id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
   // Registered first: the output handler of the first frame can run before
   // `encode` returns.

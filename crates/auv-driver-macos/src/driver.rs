@@ -81,6 +81,9 @@ impl CaptureStreamCapability for MacosDriverSession {
   fn open_window_stream(&self, window: &Window, config: StreamConfig, sink: Arc<dyn FrameSink>) -> DriverResult<Box<dyn CaptureStream>> {
     use crate::native::capture_stream::StreamSource;
     let window_id = crate::session::window_number(window)?;
+    let window_id = u32::try_from(window_id).map_err(|error| auv_driver_common::DriverError::InvalidInput {
+      message: format!("window id {} is not a native macOS window id: {error}", window.reference.id),
+    })?;
     let origin = Position::in_window(&window.reference, WindowPoint::new(0.0, 0.0));
     open_stream(StreamSource::Window(window_id), config, sink, origin)
   }

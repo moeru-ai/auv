@@ -23,10 +23,16 @@ private func emptyImageCaptureResponse(
 }
 
 func capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse {
+  guard let windowID = UInt32(exactly: request.window_id) else {
+    return emptyImageCaptureResponse(
+      message: "window id \(request.window_id) is not a CGWindowID",
+      recovery: "resolve the window again and retry"
+    )
+  }
   var capturedImage: CGImage?
   var capturedFrame = CGRect.zero
   var captureError: Error?
-  let status = nativeCaptureWindowForAuv(windowID: UInt32(max(request.window_id, 0)), logical: request.logical) { image, frame, error in
+  let status = nativeCaptureWindowForAuv(windowID: windowID, logical: request.logical) { image, frame, error in
     capturedImage = image
     capturedFrame = frame
     captureError = error

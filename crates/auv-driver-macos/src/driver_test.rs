@@ -54,3 +54,42 @@ fn display_streams_reject_a_display_id_that_is_not_native() {
     .expect("a non-numeric display id is refused");
   assert!(matches!(&error, DriverError::InvalidInput { message } if message.contains("primary")), "{error:?}");
 }
+
+// ROOT CAUSE:
+//
+// If `open_window_stream` received a negative or above-`u32::MAX` window id,
+// `window_number` parsed it as `i64` and crossed into Swift, returning a
+// `Backend` error instead of `InvalidInput`.
+//
+// Before the fix, `open_window_stream` differed from `open_display_stream`,
+// which rejects non-`u32` ids as `InvalidInput` before calling ScreenCaptureKit.
+// The fix validates `CGWindowID` (`u32`) bounds in Rust and returns
+// `InvalidInput`.
+#[cfg(target_os = "macos")]
+#[test]
+fn window_streams_reject_out_of_range_window_ids_as_invalid_input() {
+  use auv_driver_common::{CaptureStreamCapability, CoordinateSpace, DriverError, Rect, StreamConfig, Window, WindowRef};
+
+  let session = MacosDriver::new().open_local().expect("session should open");
+  for bad_id in ["-1", "4294967296"] {
+    let window = Window {
+      reference: WindowRef {
+        id: bad_id.to_string(),
+      },
+      title: None,
+      app_name: None,
+      application_id: None,
+      process_id: None,
+      frame: Rect::new(0., 0., 400., 300.),
+      coordinate_space: CoordinateSpace::Screen,
+      is_main: false,
+      is_visible: true,
+      state: Default::default(),
+    };
+    let error = session
+      .open_window_stream(&window, StreamConfig::default(), std::sync::Arc::new(NoSink))
+      .err()
+      .expect("an out-of-range window id is refused");
+    assert!(matches!(&error, DriverError::InvalidInput { message } if message.contains(bad_id)), "{error:?}");
+  }
+}
