@@ -76,3 +76,42 @@ fn remote_desktop_requires_both_keyboard_and_pointer_device_bits() {
   assert_eq!(classify_remote_desktop(2, 3).available, PermissionStatus::Granted);
   assert_eq!(classify_remote_desktop(2, 7).available, PermissionStatus::Granted);
 }
+
+#[test]
+fn wayland_protocol_probe_requires_xdg_output_manager_and_wl_output() {
+  let base = [
+    ("wl_seat", 7),
+    ("zwlr_virtual_pointer_manager_v1", 2),
+    ("zwp_virtual_keyboard_manager_v1", 1),
+    ("zwlr_screencopy_manager_v1", 3),
+    ("wl_shm", 1),
+  ];
+
+  // Missing both zxdg_output_manager_v1 and wl_output.
+  let (virtual_input, screencopy) = classify_wayland_globals(&base);
+  assert_eq!(virtual_input.available, PermissionStatus::Missing);
+  assert_eq!(screencopy.available, PermissionStatus::Missing);
+
+  // Missing zxdg_output_manager_v1 only.
+  let mut with_output = base.to_vec();
+  with_output.push(("wl_output", 4));
+  let (virtual_input, screencopy) = classify_wayland_globals(&with_output);
+  assert_eq!(virtual_input.available, PermissionStatus::Missing);
+  assert_eq!(screencopy.available, PermissionStatus::Missing);
+
+  // Missing wl_output only.
+  let mut with_xdg = base.to_vec();
+  with_xdg.push(("zxdg_output_manager_v1", 3));
+  let (virtual_input, screencopy) = classify_wayland_globals(&with_xdg);
+  assert_eq!(virtual_input.available, PermissionStatus::Missing);
+  assert_eq!(screencopy.available, PermissionStatus::Missing);
+
+  // All required globals present.
+  let mut complete = with_output;
+  complete.push(("zxdg_output_manager_v1", 3));
+  let (virtual_input, screencopy) = classify_wayland_globals(&complete);
+  assert_eq!(virtual_input.available, PermissionStatus::Granted);
+  assert_eq!(virtual_input.version, Some(2));
+  assert_eq!(screencopy.available, PermissionStatus::Granted);
+  assert_eq!(screencopy.version, Some(3));
+}
