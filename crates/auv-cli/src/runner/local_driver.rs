@@ -12,6 +12,7 @@ use auv_api_proto::auv::api::driver::v1::capture_stream_service_server::CaptureS
 use auv_api_proto::auv::api::driver::v1::display_service_server::{DisplayService, DisplayServiceServer};
 use auv_api_proto::auv::api::driver::v1::frame_buffer_service_server::FrameBufferServiceServer;
 use auv_api_proto::auv::api::driver::v1::input_service_server::{InputService, InputServiceServer};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use auv_api_proto::auv::api::driver::v1::overlay_service_server::{OverlayService, OverlayServiceServer};
 use auv_api_proto::auv::api::driver::v1::text_service_server::{TextService, TextServiceServer};
 use auv_api_proto::auv::api::driver::v1::window_service_server::{WindowService, WindowServiceServer};
@@ -67,17 +68,21 @@ impl Drop for LocalInputService {
   }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct LocalOverlayService {
   session: auv_driver::LocalDriverSession,
+  #[cfg(target_os = "macos")]
   owner_thread: std::thread::ThreadId,
 }
 
+#[cfg(target_os = "macos")]
 impl LocalOverlayService {
   fn ensure_owner_thread(&self) -> Result<(), Status> {
     ensure_overlay_owner_thread(self.owner_thread)
   }
 }
 
+#[cfg(target_os = "macos")]
 fn ensure_overlay_owner_thread(owner_thread: std::thread::ThreadId) -> Result<(), Status> {
   if std::thread::current().id() != owner_thread {
     return Err(Status::failed_precondition("OverlayService must execute on the local-driver process main thread"));
@@ -85,9 +90,13 @@ fn ensure_overlay_owner_thread(owner_thread: std::thread::ThreadId) -> Result<()
   Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[tonic::async_trait]
 impl OverlayService for LocalOverlayService {
+  /// Triggering workflow: OverlayService.ShowOverlay -> validated layers/options
+  /// -> the local session's overlay renderer.
   async fn show_overlay(&self, request: Request<proto::ShowOverlayRequest>) -> Result<Response<proto::ShowOverlayResponse>, Status> {
+    #[cfg(target_os = "macos")]
     self.ensure_owner_thread()?;
     let request = request.into_inner();
     let overlay = overlay_from_proto(request.overlay.ok_or_else(|| Status::invalid_argument("overlay is required"))?)?;
@@ -97,20 +106,37 @@ impl OverlayService for LocalOverlayService {
     let options = overlay_options_from_proto(request.options)?;
     #[cfg(target_os = "macos")]
     self.session.overlay().show(&overlay, options).map_err(driver_status)?;
-    #[cfg(not(target_os = "macos"))]
-    return Err(Status::unimplemented("OverlayService is unavailable on this local Driver platform"));
+    #[cfg(target_os = "windows")]
+    {
+      // NOTICE: Win32 AutoAfter sleeps inside the overlay renderer. Keep its
+      // lifetime off Tokio workers; AppKit's owner-thread rule is macOS-only.
+      let session = self.session.clone();
+      tokio::task::spawn_blocking(move || session.overlay().show(&overlay, options))
+        .await
+        .map_err(|error| Status::internal(format!("overlay show task failed: {error}")))?
+        .map_err(driver_status)?;
+    }
     Ok(Response::new(proto::ShowOverlayResponse {}))
   }
 
+  /// Triggering workflow: OverlayService.RemoveOverlay -> the local session's
+  /// overlay removal API, which hides all AUV-owned layers.
   async fn remove_overlay(&self, _request: Request<proto::RemoveOverlayRequest>) -> Result<Response<proto::RemoveOverlayResponse>, Status> {
+    #[cfg(target_os = "macos")]
     self.ensure_owner_thread()?;
     // TODO(overlay-handles): RemoveOverlay currently matches the owner API and
     // removes all AUV-owned layers. Per-scene handles/replace semantics remain
     // deferred until the owner exposes stable presentation identity.
     #[cfg(target_os = "macos")]
     self.session.overlay().remove().map_err(driver_status)?;
-    #[cfg(not(target_os = "macos"))]
-    return Err(Status::unimplemented("OverlayService is unavailable on this local Driver platform"));
+    #[cfg(target_os = "windows")]
+    {
+      let session = self.session.clone();
+      tokio::task::spawn_blocking(move || session.overlay().remove())
+        .await
+        .map_err(|error| Status::internal(format!("overlay remove task failed: {error}")))?
+        .map_err(driver_status)?;
+    }
     Ok(Response::new(proto::RemoveOverlayResponse {}))
   }
 }
@@ -799,6 +825,8 @@ impl InputService for LocalInputService {
     }))
   }
 
+  /// Triggering workflow: InputService.ScrollPoint -> screen/display position
+  /// resolution -> the platform's global scroll API on a blocking input task.
   async fn scroll_point(&self, request: Request<proto::ScrollPointRequest>) -> Result<Response<proto::ScrollPointResponse>, Status> {
     let request = request.into_inner();
     let position = position_from_proto(request.position.ok_or_else(|| Status::invalid_argument("position is required"))?)?;
@@ -808,19 +836,20 @@ impl InputService for LocalInputService {
     let scroll = scroll_from_proto(request.scroll)?;
     let settle = duration_from_proto(request.settle, std::time::Duration::ZERO, "settle")?;
     let point = screen_point_for_position(&position, |id| display_origin(&self.session, id))?;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
       let session = self.session.clone();
+      #[cfg(target_os = "macos")]
+      let action = run_input_blocking(move || session.input().scroll_global_hid(point.point(), scroll, settle)).await?;
+      #[cfg(any(target_os = "linux", target_os = "windows"))]
       let action = run_input_blocking(move || session.input().scroll_at(point.point(), scroll, settle)).await?;
       Ok(Response::new(proto::ScrollPointResponse {
         screen_point: Some(screen_point_to_proto(point)),
         action: Some(input_action_to_proto(action)?),
       }))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-      // TODO(macos-screen-scroll-point): expose this RPC when the macOS driver owns a
-      // typed screen-point scroll capability instead of only window scrolling.
       let _ = (point, scroll, settle);
       Err(Status::unimplemented("scrolling without a target window is unavailable on this Runner platform"))
     }
@@ -2876,8 +2905,10 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     session: session.clone(),
   });
   let media_control = MediaServiceServer::new(LocalMediaService);
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
   let overlay = OverlayServiceServer::new(LocalOverlayService {
     session: session.clone(),
+    #[cfg(target_os = "macos")]
     owner_thread: std::thread::current().id(),
   });
   let recent_frames_service = super::recent_frames::Service::new(session.clone());
@@ -2906,7 +2937,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   health_reporter.set_serving::<AccessibilityServiceServer<LocalAccessibilityService>>().await;
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   health_reporter.set_serving::<MediaServiceServer<LocalMediaService>>().await;
-  #[cfg(target_os = "macos")]
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
   health_reporter.set_serving::<OverlayServiceServer<LocalOverlayService>>().await;
   let mut served_services = vec![
     "auv.api.driver.v1.DisplayService",
@@ -2923,7 +2954,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   served_services.push("auv.api.driver.macos.v1.PermissionService");
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   served_services.push("auv.api.driver.macos.v1.MediaService");
-  #[cfg(target_os = "macos")]
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
   served_services.push("auv.api.driver.v1.OverlayService");
   // Long-form docs for the methods above; the docs service itself is served
   // and reflected too, so clients can discover it.
@@ -2937,7 +2968,7 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
   let reflection =
     auv_api_server::reflection::service(&descriptor_set).map_err(|error| format!("failed to build local Runner reflection: {error}"))?;
 
-  let serve_result = tonic::transport::Server::builder()
+  let server = tonic::transport::Server::builder()
     .layer(rpc_layer)
     .add_service(health)
     .add_service(reflection)
@@ -2952,11 +2983,11 @@ pub(super) async fn serve_inherited() -> Result<(), String> {
     .add_service(permission)
     .add_service(application)
     .add_service(accessibility)
-    .add_service(media_control)
-    .add_service(overlay)
-    .serve_with_incoming_shutdown(incoming, shutdown)
-    .await
-    .map_err(|error| format!("Runner transport failed: {error}"));
+    .add_service(media_control);
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  let server = server.add_service(overlay);
+  let serve_result =
+    server.serve_with_incoming_shutdown(incoming, shutdown).await.map_err(|error| format!("Runner transport failed: {error}"));
   let shutdown_result = recent_frames_service.shutdown().await.map_err(|error| format!("recent-frame shutdown failed: {error}"));
   capture_stream_service.shutdown().await;
   super::recording::finish().await;

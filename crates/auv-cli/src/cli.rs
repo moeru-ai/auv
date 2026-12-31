@@ -23,7 +23,7 @@ use crate::commands::setup::SetupArgs;
   long_about = "AUV turns computer-use operations into command-like, inspectable, and recorded runs.\n\nThe root CLI owns core invoke, doctor, API-server, Device/Run/Runner control, and MCP frontends. Installed auv-* executables extend it with application-owned commands.",
   after_long_help = "Examples:\n  # Inspect available core invoke commands\n  auv invoke --help\n\n  # List displays through the local daemon (started on first use)\n  auv invoke display.list\n\n  # Run the same command in this process, without a daemon\n  auv --no-daemon invoke display.list\n\n  # Diagnose local automation readiness\n  auv doctor\n\n  # Run an installed application plugin\n  auv balatro --help\n\nUse `auv plugin list` to inspect external commands visible on PATH."
 )]
-struct RootArgs {
+pub(crate) struct RootArgs {
   /// Increase connection and RPC diagnostics. Repeat for more detail.
   #[arg(short, long, action = clap::ArgAction::Count, global = true)]
   verbose: u8,
