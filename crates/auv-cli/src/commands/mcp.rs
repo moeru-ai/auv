@@ -618,6 +618,10 @@ mod frontend {
     ) -> Result<CallToolResult, McpError> {
       let options = req.image_options().map_err(invalid_params)?;
       let selection = self.invoke_selection(req.device_name.clone(), req.device_id.clone())?;
+      let cancellation = MCP_REQUEST_CANCELLATION.try_with(Clone::clone).unwrap_or_default();
+      if cancellation.is_cancelled() {
+        return Err(McpError::internal_error("capture_read_image cancelled", None));
+      }
       let _permit = Arc::clone(&self.image_read_slots)
         .try_acquire_owned()
         .map_err(|_| McpError::internal_error("image reader busy; retry after current reads finish", None))?;
@@ -644,24 +648,13 @@ mod frontend {
     ) -> Result<CallToolResult, McpError> {
       let options = req.stream_options().map_err(invalid_params)?;
       let selection = self.invoke_selection(req.device_name, req.device_id)?;
-      cancellable_capture_tool("capture_stream_open", async move {
-        let reservation = match self.capture_stream_leases.reserve(&selection) {
-          Ok(reservation) => reservation,
-          Err(failure) => return Ok(super::capture_tools::failed("capture_stream_open", failure, None)),
-        };
-        let (result, run_id) = super::capture_tools::on_runner(&selection, self.local_runner, |runner| async move {
-          runner.capture_streams().open(auv::client::runner::CaptureStreamTarget::Display(None), options).await.map_err(Into::into)
-        })
-        .await;
-        Ok(match result {
-          Ok(opened) => {
-            reservation.commit(opened.lease.id(), opened.stream.id());
-            CallToolResult::structured(super::capture_tools::opened_stream_result(&opened, run_id.as_deref()))
-          }
-          Err(failure) => super::capture_tools::failed("capture_stream_open", failure, run_id),
-        })
+      let cancellation = MCP_REQUEST_CANCELLATION.try_with(Clone::clone).unwrap_or_default();
+      let (result, run_id) =
+        super::capture_tools::open_stream_lease(&self.capture_stream_leases, &selection, self.local_runner, options, cancellation).await?;
+      Ok(match result {
+        Ok(opened) => CallToolResult::structured(super::capture_tools::opened_stream_result(&opened, run_id.as_deref())),
+        Err(failure) => super::capture_tools::failed("capture_stream_open", failure, run_id),
       })
-      .await
     }
 
     #[tool(
@@ -680,11 +673,8 @@ mod frontend {
         return Ok(super::capture_tools::failed("capture_stream_close", failure, None));
       };
       cancellable_capture_tool("capture_stream_close", async move {
-        let (result, run_id) = super::capture_tools::close_lease(&req.lease_id, &lease, self.local_runner).await;
-        // A lease the Runner no longer knows is gone either way.
-        if result.is_ok() || result.as_ref().is_err_and(|failure| failure.code == auv_cli_invoke::FailureCode::NotFound) {
-          self.capture_stream_leases.remove(&req.lease_id);
-        }
+        let (result, run_id) =
+          super::capture_tools::close_stream_lease(&self.capture_stream_leases, &req.lease_id, &lease, self.local_runner).await;
         Ok(match result {
           Ok(()) => CallToolResult::structured(serde_json::json!({
             "status": "completed",
