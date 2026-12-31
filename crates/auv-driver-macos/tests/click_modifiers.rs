@@ -93,6 +93,7 @@ fn appkit_receives_click_modifiers_on_background_and_foreground_routes() {
         assert!(!result.verified);
         // Allow asynchronous AppKit dispatch to settle; the oracle is its log.
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut settled = false;
         let events = loop {
           std::thread::sleep(Duration::from_millis(100));
           let events: Vec<serde_json::Value> = fs::read_to_string(&event_path)
@@ -102,7 +103,12 @@ fn appkit_receives_click_modifiers_on_background_and_foreground_routes() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
           if events.len() >= 2 {
-            break events;
+            // Read once more, so that a late duplicate is not missed.
+            if settled {
+              break events;
+            }
+            settled = true;
+            continue;
           }
           assert!(Instant::now() < deadline, "no click pair received: {policy:?}/{strategy:?}; {events:?}");
         };
@@ -112,8 +118,8 @@ fn appkit_receives_click_modifiers_on_background_and_foreground_routes() {
         } else {
           modifier_mask
         };
-        assert!(events.iter().any(|event| event["type"].as_u64() == Some(down)), "missing down: {events:?}");
-        assert!(events.iter().any(|event| event["type"].as_u64() == Some(up)), "missing up: {events:?}");
+        let types: Vec<_> = events.iter().filter_map(|event| event["type"].as_u64()).collect();
+        assert_eq!(types, [down, up], "expected one down/up pair: {events:?}");
         for event in &events {
           assert_eq!(event["button"].as_u64(), Some(number));
           assert_eq!(event["flags"].as_u64().unwrap() & modifier_mask, expected_flags, "{policy:?}/{strategy:?}: {event}");
