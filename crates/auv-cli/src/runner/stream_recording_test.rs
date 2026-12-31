@@ -375,7 +375,12 @@ async fn get(service: &Service, id: &str) -> Result<proto::StreamRecording, Stat
 }
 
 /// A viewer on the recording's encoder (same profile), so tests can wait
-/// until a frame was encoded and published to every subscriber.
+/// until a frame was encoded.
+///
+/// NOTICE: the encoder offers each chunk to its subscribers in subscription
+/// order, so a probe sees a chunk only after every earlier subscriber was
+/// offered it. A recording started after the probe may not have it yet; wait
+/// with [`recorded`] instead.
 async fn probe(service: &Service) -> VideoEvents {
   service
     .subscribe_video(Request::new(proto::SubscribeVideoRequest {
@@ -394,6 +399,17 @@ async fn next_chunk(events: &mut VideoEvents) -> proto::VideoChunk {
       return chunk;
     }
   }
+}
+
+/// Waits until the recording reports `frames` written frames.
+async fn recorded(service: &Service, id: &str, frames: u64) {
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while get(service, id).await.unwrap().frames < frames {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .expect("the recording writes the frames");
 }
 
 /// Delivers frame `sequence` at `start + sequence * 40 ms` and waits until the
@@ -564,6 +580,8 @@ async fn a_recording_joining_a_static_stream_records_the_cached_frame() {
   let mut probe = probe(&service).await;
   let started = start(&service, None).await;
   assert_eq!(next_chunk(&mut probe).await.time.unwrap().source_sequence, 9);
+  // The probe subscribed first, so it can see the chunk before the recording.
+  recorded(&service, id(&started), 1).await;
 
   let stopped = stop(&service, id(&started)).await.unwrap();
 
@@ -600,6 +618,11 @@ async fn a_recording_started_late_on_a_static_stream_records_the_last_frame() {
   let repeated = next_chunk(&mut probe).await;
   assert!(repeated.key);
   assert_eq!(repeated.time.unwrap().source_sequence, 2);
+  // NOTICE: the probe subscribed before the recording, so the encoder offers
+  // it the repeated key frame first. Stopping as soon as the probe has it
+  // raced the offer to the recording: on loaded 2-vCPU CI runners the stop
+  // drained an empty queue and the recording had 0 segments.
+  recorded(&service, id(&started), 1).await;
   let stopped = stop(&service, id(&started)).await.unwrap();
 
   assert!(stopped.error.is_empty(), "{}", stopped.error);
