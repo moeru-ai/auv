@@ -436,15 +436,31 @@ fn test_wgc_pixel_correctness_and_gdi_comparison() {
   println!("WGC pixel match ratio against target color: {:.2}% ({}/{})", match_ratio * 100.0, matching_pixels, total_sampled);
   assert!(match_ratio >= 0.99, "Expected >=99% matching pixels in client region, got {:.2}%", match_ratio * 100.0);
 
-  // 4. Compare WGC vs GDI PrintWindow on the same center region
+  // 4. Compare WGC vs GDI PrintWindow on the center region of each capture.
+  // NOTICE(wgc-gdi-dpi-virtualization): the test process is DPI unaware, so on
+  // a scaled display PrintWindow returns the window at its logical size while
+  // WGC returns physical pixels. The same offset then lands on different parts
+  // of the window, so each capture is sampled around its own center.
+  let gdi_center_x = gdi_cap.image.width() / 2;
+  let gdi_center_y = gdi_cap.image.height() / 2;
+  assert!(gdi_center_x >= 50 && gdi_center_y >= 50, "GDI capture too small to sample: {}x{}", gdi_cap.image.width(), gdi_cap.image.height());
+  println!(
+    "WGC capture {}x{}, GDI capture {}x{}",
+    wgc_cap.image.width(),
+    wgc_cap.image.height(),
+    gdi_cap.image.width(),
+    gdi_cap.image.height()
+  );
   let mut diff_pixels = 0;
   for dy in 0..100 {
     for dx in 0..100 {
       let px = center_x - 50 + dx;
       let py = center_y - 50 + dy;
-      if px < gdi_cap.image.width() && py < gdi_cap.image.height() {
+      let gx = gdi_center_x - 50 + dx;
+      let gy = gdi_center_y - 50 + dy;
+      if gx < gdi_cap.image.width() && gy < gdi_cap.image.height() {
         let p_wgc = wgc_cap.image.get_pixel(px, py);
-        let p_gdi = gdi_cap.image.get_pixel(px, py);
+        let p_gdi = gdi_cap.image.get_pixel(gx, gy);
         let dr = (p_wgc[0] as i32 - p_gdi[0] as i32).abs();
         let dg = (p_wgc[1] as i32 - p_gdi[1] as i32).abs();
         let db = (p_wgc[2] as i32 - p_gdi[2] as i32).abs();
