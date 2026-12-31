@@ -10,6 +10,7 @@ pub(crate) mod ffi {
     Missing,
     TimedOut,
     Failed,
+    Unknown,
   }
 
   enum NativeHumanApprovalStatus {
@@ -25,6 +26,29 @@ pub(crate) mod ffi {
     screen_capture_kit: NativePermissionStatus,
     screen_capture_kit_error: Option<String>,
     accessibility: NativePermissionStatus,
+    automation_to_system_events: NativePermissionStatus,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeLiveFrontmostResponse {
+    bundle_id: Option<String>,
+    unavailable_reason: Option<String>,
+    retryable: bool,
+  }
+
+  enum NativeApplicationActivationStatus {
+    Activated,
+    Launched,
+    NotFound,
+    Ambiguous,
+    Failed,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeApplicationActivationResponse {
+    status: NativeApplicationActivationStatus,
+    error_message: Option<String>,
+    recovery_hint: Option<String>,
   }
 
   #[swift_bridge(swift_repr = "struct")]
@@ -37,7 +61,7 @@ pub(crate) mod ffi {
   }
 
   // `bounds_*` and `visible_*` are Cocoa screen coordinates (bottom-left
-  // origin, y up) in `NSScreen.screens` order, primary display first.
+  // origin, y up), primary display first.
   // `decode_display_response` converts them to global CG coordinates.
   #[swift_bridge(swift_repr = "struct")]
   struct NativeDisplayListResponse {
@@ -49,6 +73,7 @@ pub(crate) mod ffi {
     bounds_y_values: Vec<i64>,
     bounds_width_values: Vec<i64>,
     bounds_height_values: Vec<i64>,
+    visible_bounds_known: Vec<bool>,
     visible_x_values: Vec<i64>,
     visible_y_values: Vec<i64>,
     visible_width_values: Vec<i64>,
@@ -87,6 +112,26 @@ pub(crate) mod ffi {
     write_size: bool,
     width: f64,
     height: f64,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeDisplayServerFrameResponse {
+    found: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale_factor: f64,
+  }
+
+  #[swift_bridge(swift_repr = "struct")]
+  struct NativeWindowServerOwnerResponse {
+    found: bool,
+    owner_pid: i64,
+    owner_name: Option<String>,
+    executable_name: Option<String>,
+    localized_name: Option<String>,
+    bundle_id: Option<String>,
   }
 
   // The WindowServer (`CGWindowList`) frame of one window.
@@ -554,6 +599,8 @@ pub(crate) mod ffi {
     fn list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse;
     fn mutate_window(request: NativeWindowMutationRequest) -> NativeWindowMutationResponse;
     fn write_window_frame(request: NativeWindowFrameWriteRequest) -> NativeActionResponse;
+    fn display_server_frame(display_id: u32) -> NativeDisplayServerFrameResponse;
+    fn window_server_owner(window_number: i64) -> NativeWindowServerOwnerResponse;
     fn window_server_frame(window_number: i64) -> NativeWindowServerFrameResponse;
     fn bundle_ids_by_pid(request: NativeBundleIdsByPidRequest) -> NativeBundleIdsByPidResponse;
     fn capture_ax_tree(request: NativeAxTreeRequest) -> NativeAxTreeResponse;
@@ -564,6 +611,7 @@ pub(crate) mod ffi {
     fn find_ocr_text_rgba(request: NativeOcrRgbaRequest) -> NativeOcrTextResponse;
     fn capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse;
     fn window_ax_size(pid: i64, window_number: i64) -> NativeWindowAxSizeResponse;
+    fn capture_display_image(display_id: u32, logical: bool) -> NativeImageCaptureResponse;
     fn capture_display_without_self(display_id: u32) -> NativeImageCaptureResponse;
     fn prepare_capture_stream(request: NativeStreamOpenRequest) -> NativeStreamOpenResponse;
     fn start_capture_stream(stream_id: u64) -> NativeActionResponse;
@@ -614,6 +662,9 @@ pub(crate) mod ffi {
       delta_y: f64,
     ) -> NativeActionResponse;
     fn running_application_pid(bundle_id: String) -> i64;
+    fn activate_input_process(pid: i64) -> NativeActionResponse;
+    fn live_frontmost_application_id(requested_bundle_id: String) -> NativeLiveFrontmostResponse;
+    fn activate_application(bundle_id: String) -> NativeApplicationActivationResponse;
     fn validate_input_target(pid: i64, window_number: i64, require_window_focus: bool) -> NativeActionResponse;
     fn confirm_input_focus(pid: i64, window_number: i64) -> NativeActionResponse;
     fn type_text_foreground(text: String, inter_char_delay_ms: u64) -> NativeActionResponse;

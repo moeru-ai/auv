@@ -29,7 +29,7 @@ use image::RgbaImage;
 use crate::driver::{MacosDriverSession, MaximizedFrames};
 use crate::native::ocr::NativeOcrTextCapture;
 use crate::native::types::{ObservedDisplay, ObservedRect, ObservedWindow, ObservedWindowSnapshot};
-use crate::native::window::ListWindowsOptions;
+use crate::native::window::{ListWindowsOptions, WindowServerOwner};
 use crate::support::{AppLiveness, app_resolution_message, filter_windows_for_app, parse_app_selector, resolve_app_ref};
 use crate::types::{WindowRef as NativeWindowRef, WindowSelection};
 
@@ -141,7 +141,7 @@ impl PermissionApi<'_> {
       screen_recording: permission_status_from_label(native.screen_recording),
       screen_capture_kit: permission_status_from_label(native.screen_capture_kit),
       accessibility: permission_status_from_label(native.accessibility),
-      automation_to_system_events: probe_automation_to_system_events(),
+      automation_to_system_events: permission_status_from_label(native.automation_to_system_events),
     })
   }
 }
@@ -176,25 +176,31 @@ impl DisplayApi<'_> {
   pub fn list(&self) -> DriverResult<ObservedDisplays> {
     let _ = self.session;
     Ok(ObservedDisplays {
-      displays: list_display_targets()?.into_iter().map(|target| target.display).collect(),
+      displays: list_display_targets()?,
     })
   }
 
   pub fn capture(&self, options: CaptureOptions) -> DriverResult<DisplayCapture> {
+    if cfg!(not(target_os = "macos")) {
+      return Err(DriverError::unsupported("display.capture"));
+    }
     if options.window.is_some() || options.region.is_some() {
       return Err(invalid_input("display.capture does not accept window or region capture options"));
     }
     if let Activation::ActivateFirst { .. } = options.activation {
       return Err(invalid_input("display.capture cannot activate an application without an application target"));
     }
-    let resolution = options.resolution;
-    capture_display_xcap(options.display.as_deref()).map(|captured| DisplayCapture {
-      capture: captured.capture.at_resolution(resolution),
-      ..captured
-    })
+    let display = resolve_display_target(&list_display_targets()?, options.display.as_deref())?;
+    // NOTICE: direct CLI display.capture can still register the GUI host in
+    // the Dock when it draws its AppKit border after capture. Preserve that
+    // feedback until overlay policy is revisited. Test capture alone with --no-overlay.
+    capture_display(display, options.resolution)
   }
 
   pub fn capture_region(&self, options: CaptureOptions) -> DriverResult<RegionCapture> {
+    if cfg!(not(target_os = "macos")) {
+      return Err(DriverError::unsupported("display.capture_region"));
+    }
     if options.window.is_some() {
       return Err(invalid_input("display.capture_region does not accept nested window capture options"));
     }
@@ -202,11 +208,8 @@ impl DisplayApi<'_> {
       return Err(invalid_input("display.capture_region cannot activate an application without an application target"));
     }
     let region = options.region.ok_or_else(|| invalid_input("display.capture_region requires CaptureOptions.region"))?;
-    let resolution = options.resolution;
-    capture_region_xcap(options.display.as_deref(), region).map(|captured| RegionCapture {
-      capture: captured.capture.at_resolution(resolution),
-      ..captured
-    })
+    let display = resolve_display_for_global_region(&list_display_targets()?, options.display.as_deref(), region)?;
+    capture_region(display, region, options.resolution)
   }
 
   /// Capture a display without windows owned by this process, leaving those
@@ -219,13 +222,19 @@ impl DisplayApi<'_> {
       return Err(invalid_input("display.capture_excluding_self accepts only display selection and resolution"));
     }
     let target = resolve_display_target(&list_display_targets()?, options.display.as_deref())?;
-    let id = target.display.id.parse::<u32>().map_err(|error| invalid_input(format!("invalid native display id: {error}")))?;
-    let pixels = crate::native::capture::capture_display_rgba_without_self(id).map_err(backend)?;
+    validate_display_size(target.frame)?;
+    let id = target.id.parse::<u32>().map_err(|error| invalid_input(format!("invalid native display id: {error}")))?;
+    let pixels = capture_display_checked(
+      &target,
+      || crate::native::window::display_server_frame(id),
+      || crate::native::capture::capture_display_rgba_without_self(id).map_err(backend),
+    )?;
+    validate_display_capture_frame(target.frame, pixels.window_frame)?;
     let width = u32::try_from(pixels.image_width).map_err(|error| backend(error.to_string()))?;
     let height = u32::try_from(pixels.image_height).map_err(|error| backend(error.to_string()))?;
     let image = RgbaImage::from_raw(width, height, pixels.rgba_bytes).ok_or_else(|| backend("invalid native display RGBA image"))?;
-    let scale_factor = f64::from(width) / target.display.frame.size.width;
-    let captured = display_capture(target.display, image, scale_factor, "macos.screencapturekit.excluding_self");
+    let scale_factor = f64::from(width) / target.frame.size.width;
+    let captured = display_capture(target, image, scale_factor, "macos.screencapturekit.excluding_self");
     Ok(DisplayCapture {
       capture: captured.capture.at_resolution(options.resolution),
       ..captured
@@ -266,7 +275,8 @@ impl WindowApi<'_> {
   pub fn list(&self) -> DriverResult<Vec<Window>> {
     let _ = self.session;
     let snapshot = crate::native::window::list_windows(ListWindowsOptions::all_windows(256)).map_err(backend)?;
-    // Without displays `is_maximized` stays unknown rather than failing the listing.
+    // Display lookup is optional for listing. Fullscreen and frames recorded
+    // by AUV remain usable when the visible work area cannot be measured.
     let displays = crate::native::window::enumerate_displays().map(|snapshot| snapshot.displays).unwrap_or_default();
     Ok(listed_windows(&snapshot, &displays, &self.maximized_windows()))
   }
@@ -420,6 +430,9 @@ impl WindowApi<'_> {
     let window_id = &window.reference.id;
     let before = self.get(window_id)?;
     let step = window_state_step(&before.state, state)?;
+    if state == WindowStateTarget::Maximized && step == Some(crate::native::window::DecodedWindowMutationKind::Unminimize) {
+      require_maximize_work_area(&crate::native::window::enumerate_displays().map_err(backend)?.displays)?;
+    }
 
     let frontmost_before = frontmost_application_id();
     let mut attempts = Vec::new();
@@ -452,10 +465,7 @@ impl WindowApi<'_> {
       WindowStateTarget::Maximized if current.state.is_maximized == Some(true) => None,
       WindowStateTarget::Maximized => {
         let displays = crate::native::window::enumerate_displays().map_err(backend)?.displays;
-        Some(maximized_frame(current.frame, &displays).ok_or_else(|| DriverError::FailedPrecondition {
-          message: format!("window:{window_id} at {:?} is on no display", current.frame),
-          recovery: Some("move the window onto a display with set_frame first".to_string()),
-        })?)
+        Some(maximized_frame(current.frame, &displays)?)
       }
       WindowStateTarget::Normal => {
         let recorded = self.maximized_windows().get(window_id).map(|frames| frames.normal);
@@ -552,10 +562,10 @@ impl WindowApi<'_> {
       }
     }
     if let Err(error) = activate_app_for_window(&before) {
-      attempts.push(WindowMutationAttempt::failure(WindowMutationPath::ForegroundSystemEvents, error.to_string()));
+      attempts.push(WindowMutationAttempt::failure(WindowMutationPath::PlatformNative, error.to_string()));
       return Err(window_mutation_failure(attempts));
     }
-    attempts.push(WindowMutationAttempt::success(WindowMutationPath::ForegroundSystemEvents, "System Events set frontmost"));
+    attempts.push(WindowMutationAttempt::success(WindowMutationPath::PlatformNative, "requested native foreground activation"));
     if !options.settle.is_zero() {
       thread::sleep(options.settle);
     }
@@ -1445,13 +1455,18 @@ fn listed_windows(
         window.state.stack_index = Some(next_stack_index);
         next_stack_index += 1;
       }
-      if !displays.is_empty() {
-        let settled_by_auv = maximized_windows
-          .get(&window.reference.id)
-          .is_some_and(|frames| frames_close(window.frame, frames.maximized, MAXIMIZED_FRAME_TOLERANCE));
-        window.state.is_maximized =
-          Some(window.state.is_fullscreen != Some(true) && (settled_by_auv || fills_maximized_frame(window.frame, displays)));
-      }
+      let settled_by_auv = maximized_windows
+        .get(&window.reference.id)
+        .is_some_and(|frames| frames_close(window.frame, frames.maximized, MAXIMIZED_FRAME_TOLERANCE));
+      window.state.is_maximized = if window.state.is_fullscreen == Some(true) {
+        Some(false)
+      } else if settled_by_auv {
+        Some(true)
+      } else {
+        display_for_frame(window.frame, displays)
+          .and_then(|display| display.visible_bounds.as_ref())
+          .map(|area| frames_close(window.frame, rect_from_observed(area), MAXIMIZED_FRAME_TOLERANCE))
+      };
       window
     })
     .collect()
@@ -1460,9 +1475,9 @@ fn listed_windows(
 /// NOTICE(macos-window-maximized): macOS has no maximized state. The green
 /// button zooms to an app-defined standard frame that need not fill the
 /// screen (TextEdit on a display without a menu bar left a 30 pt gap), so AUV
-/// does not use it. `set_state(Maximized)` sets the frame to the visible frame
-/// (`NSScreen.visibleFrame`: the display minus menu bar and Dock) of the
-/// window's display, as Rectangle and Magnet do, and a window counts as
+/// does not use it. `set_state(Maximized)` sets the frame to the display's
+/// work area, subtracting the CoreGraphics menu bar band and the visible
+/// Dock's AX frame from the display bounds. A window counts as
 /// maximized when its frame matches that frame within this tolerance, or
 /// matches the frame an AUV maximize settled at when the application
 /// constrained it (TextEdit keeps a 30 pt gap at the top of a display without
@@ -1470,14 +1485,28 @@ fn listed_windows(
 /// read `false`, and a window the user sized to the visible frame reads `true`.
 const MAXIMIZED_FRAME_TOLERANCE: f64 = 2.0;
 
-/// The frame `set_state(Maximized)` gives a window at `frame`, or `None` when
-/// the window is on no display.
-fn maximized_frame(frame: Rect, displays: &[ObservedDisplay]) -> Option<Rect> {
-  display_for_frame(frame, displays).map(|display| rect_from_observed(&display.visible_bounds))
+/// A minimized window can return to any display. Check every possible
+/// destination before changing its state.
+fn require_maximize_work_area(displays: &[ObservedDisplay]) -> DriverResult<()> {
+  if !displays.is_empty() && displays.iter().all(|display| display.visible_bounds.is_some()) {
+    return Ok(());
+  }
+  Err(DriverError::FailedPrecondition {
+    message: "maximizing a minimized window requires an active display and known work areas on all displays".to_string(),
+    recovery: Some("check the active displays, Accessibility permission and Dock, then retry".to_string()),
+  })
 }
 
-fn fills_maximized_frame(frame: Rect, displays: &[ObservedDisplay]) -> bool {
-  maximized_frame(frame, displays).is_some_and(|area| frames_close(frame, area, MAXIMIZED_FRAME_TOLERANCE))
+/// Only write a maximized frame if the work area was measured.
+fn maximized_frame(frame: Rect, displays: &[ObservedDisplay]) -> DriverResult<Rect> {
+  let display = display_for_frame(frame, displays).ok_or_else(|| DriverError::FailedPrecondition {
+    message: format!("window at {frame:?} is on no display"),
+    recovery: Some("move the window onto a display with set_frame first".to_string()),
+  })?;
+  display.visible_bounds.as_ref().map(rect_from_observed).ok_or_else(|| DriverError::FailedPrecondition {
+    message: format!("visible work area for display {} is unavailable", display.display_id),
+    recovery: Some("check Accessibility permission and retry when the Dock is available".to_string()),
+  })
 }
 
 /// The display a window is on: the one that contains the window's center, else
@@ -1858,6 +1887,8 @@ fn special_key_code(raw: &str) -> DriverResult<i32> {
   }
 }
 
+// TODO(macos-input-delivery-path-name): keep ForegroundSystemEvents on the wire
+// until the shared contract names the native AX foreground preparation path.
 fn foreground_system_events_result(
   mouse_disturbance: DisturbanceLevel,
   focus_disturbance: DisturbanceLevel,
@@ -2298,16 +2329,7 @@ fn resolve_input_target(target: &auv_driver_common::InputTarget) -> DriverResult
       Ok((pid, number))
     }
     auv_driver_common::InputTarget::Application { id: bundle_id } => {
-      if bundle_id.trim().is_empty() {
-        return Err(invalid_input("application bundle id must not be empty"));
-      }
-      let pid = crate::native::window::running_application_pid(bundle_id).map_err(backend)?;
-      match pid {
-        0 => Err(not_found(format!("running application {bundle_id:?}"))),
-        -1 => Err(invalid_input(format!("application {bundle_id:?} has multiple running instances; select a window"))),
-        pid if pid > 0 => Ok((pid, 0)),
-        _ => Err(backend("invalid running application pid")),
-      }
+      crate::native::window::resolve_running_bundle(bundle_id).map(|pid| (pid, 0))
     }
   }
 }
@@ -2323,7 +2345,7 @@ fn prepare_input_recipient((pid, number): (i64, i64), options: PrepareForInputOp
         return Err(DriverError::unsupported("foreground_restore"));
       }
       crate::native::window::validate_input_target(pid, number, true).map_err(backend)?;
-      activate_process(pid)?;
+      crate::native::window::activate_input_process(pid).map_err(backend)?;
       crate::native::window::confirm_input_focus(pid, number).map_err(backend)?;
       if !settle.is_zero() {
         thread::sleep(settle);
@@ -2339,64 +2361,93 @@ fn prepare_input_recipient((pid, number): (i64, i64), options: PrepareForInputOp
   Ok(InputPreparationLease::noop())
 }
 
-fn activate_process(pid: i64) -> DriverResult<()> {
-  run_osascript(&[&format!(
-    "tell application \"System Events\" to set frontmost of first application process whose unix id is {pid} to true"
-  )])
-}
-
 fn activate_app_for_window(window: &Window) -> DriverResult<()> {
-  if let Some(pid) = window.process_id {
-    return activate_process(i64::from(pid));
-  }
-  run_osascript(&[&foreground_activation_script(window)?])
+  let pid = match window.process_id {
+    Some(pid) => i64::from(pid),
+    None => legacy_window_owner_pid(window, crate::native::window::window_server_owner)?,
+  };
+  crate::native::window::activate_input_process(pid).map_err(backend)
 }
 
-fn foreground_activation_script(window: &Window) -> DriverResult<String> {
-  if let Some(pid) = window.process_id {
-    // NOTICE(bundleless-window-activation): `tell application ... to activate`
-    // cannot resolve executables without a bundle id, including Android
-    // Emulator's `qemu-system-aarch64`. System Events can activate the owning
-    // application process by pid. Keep the bundle/name fallback only for
-    // legacy Window values without an observed owner pid.
-    return Ok(format!("tell application \"System Events\" to set frontmost of first application process whose unix id is {pid} to true"));
+// A workspace snapshot can miss another instance with the same name or bundle.
+// Bind legacy activation to the exact window that capture will use.
+fn legacy_window_owner_pid(window: &Window, lookup: impl FnOnce(i64) -> DriverResult<Option<WindowServerOwner>>) -> DriverResult<i64> {
+  let bundle = window.application_id.as_deref().map(str::trim);
+  let name = window.app_name.as_deref();
+  if bundle.or(name).is_none_or(|id| id.trim().is_empty()) {
+    return Err(invalid_input("foreground input requires a window owner pid, bundle id, or application name"));
   }
-  if let Some(bundle_id) = &window.application_id {
-    return Ok(format!("tell application id \"{}\" to activate", escape_applescript(bundle_id)));
+  let number = window_number(window)?;
+  if !(1..=i64::from(u32::MAX)).contains(&number) {
+    return Err(invalid_input("foreground input requires a positive CGWindowID"));
   }
-  if let Some(app_name) = &window.app_name {
-    return Ok(format!("tell application \"{}\" to activate", escape_applescript(app_name)));
+  let stale = |reason: &str| DriverError::StaleUiReference {
+    message: format!("window {number} {reason}"),
+    recovery: Some("list windows again and select the current window".into()),
+  };
+  let owner = lookup(number)?.ok_or_else(|| stale("no longer has a live WindowServer owner"))?;
+  let matches = if let Some(id) = bundle {
+    owner.bundle_id.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(id))
+  } else {
+    [
+      owner.owner_name,
+      owner.localized_name,
+      owner.executable_name,
+    ]
+    .iter()
+    .any(|candidate| candidate.as_deref() == name)
+  };
+  if !matches || !(1..=i64::from(i32::MAX)).contains(&owner.pid) {
+    return Err(stale("owner identity could not be verified against the requested application"));
   }
-  Err(invalid_input("foreground input requires a window owner pid, bundle id, or application name"))
+  Ok(owner.pid)
 }
 
-#[derive(Clone, Debug)]
-struct MacosDisplayTarget {
-  index: usize,
-  display: Display,
-}
-
-fn resolve_display_target(targets: &[MacosDisplayTarget], selector: Option<&str>) -> DriverResult<MacosDisplayTarget> {
+fn resolve_display_target(targets: &[Display], selector: Option<&str>) -> DriverResult<Display> {
   if let Some(selector) = selector {
     let selector = selector.trim();
     return targets
       .iter()
-      .find(|target| target.display.id == selector || target.display.name.as_deref().is_some_and(|display_ref| display_ref == selector))
+      .find(|target| target.id == selector || target.name.as_deref().is_some_and(|display_ref| display_ref == selector))
       .cloned()
       .ok_or_else(|| not_found(format!("display {selector:?}")));
   }
 
-  targets.iter().find(|target| target.display.is_primary).or_else(|| targets.first()).cloned().ok_or_else(|| not_found("primary display"))
+  targets.iter().find(|target| target.is_primary).or_else(|| targets.first()).cloned().ok_or_else(|| not_found("primary display"))
 }
 
 #[cfg(target_os = "macos")]
-fn list_display_targets() -> DriverResult<Vec<MacosDisplayTarget>> {
-  let monitors = xcap::Monitor::all().map_err(|error| backend(format!("failed to enumerate displays: {error}")))?;
-  display_targets_from_monitors(&monitors)
+fn list_display_targets() -> DriverResult<Vec<Display>> {
+  display_targets_from_native(crate::native::window::enumerate_displays().map_err(backend)?.displays)
+}
+
+#[cfg(target_os = "macos")]
+fn display_targets_from_native(displays: Vec<ObservedDisplay>) -> DriverResult<Vec<Display>> {
+  if displays.is_empty() {
+    return Err(DriverError::FailedPrecondition {
+      message: "no active displays were reported by CoreGraphics".to_string(),
+      recovery: Some("connect or wake a display and check that the GUI session is active".to_string()),
+    });
+  }
+  Ok(
+    displays
+      .into_iter()
+      .enumerate()
+      .map(|(index, display)| Display {
+        id: display.display_id.to_string(),
+        name: Some(format!("display_{index}")),
+        frame: rect_from_observed(&display.bounds),
+        coordinate_space: CoordinateSpace::Screen,
+        scale_factor: display.scale_factor,
+        is_primary: display.is_main,
+        is_builtin: Some(display.is_built_in),
+      })
+      .collect(),
+  )
 }
 
 #[cfg(not(target_os = "macos"))]
-fn list_display_targets() -> DriverResult<Vec<MacosDisplayTarget>> {
+fn list_display_targets() -> DriverResult<Vec<Display>> {
   Err(DriverError::unsupported("display.list"))
 }
 
@@ -2416,111 +2467,185 @@ fn display_capture(display: Display, image: RgbaImage, scale_factor: f64, backen
 }
 
 #[cfg(target_os = "macos")]
-fn capture_display_xcap(selector: Option<&str>) -> DriverResult<DisplayCapture> {
-  let monitors = xcap::Monitor::all().map_err(|error| backend(format!("failed to enumerate displays: {error}")))?;
-  let targets = display_targets_from_monitors(&monitors)?;
-  let target = resolve_display_target(&targets, selector)?;
-  let monitor = monitors.get(target.index).ok_or_else(|| not_found(format!("display index {}", target.index)))?;
-  let image = monitor.capture_image().map_err(|error| backend(format!("failed to capture display: {error}")))?;
-  let image = RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
-    .ok_or_else(|| backend("failed to decode captured display RGBA image"))?;
-  let scale_factor = target.display.scale_factor;
-  Ok(display_capture(target.display, image, scale_factor, "xcap.macos"))
+fn capture_display(display: Display, resolution: CaptureResolution) -> DriverResult<DisplayCapture> {
+  validate_display_size(display.frame)?;
+  let id = display.id.parse::<u32>().map_err(|error| invalid_input(format!("invalid native display id: {error}")))?;
+  let logical = resolution == CaptureResolution::Logical;
+  match crate::native::capture::capture_display_rgba(id, logical) {
+    Ok(pixels) => {
+      validate_post_capture_display(&display, crate::native::window::display_server_frame(id))?;
+      // The bridge carries SCDisplay.frame in the shared capture frame field.
+      // Reject stale coordinates before considering any fallback.
+      validate_display_capture_frame(display.frame, pixels.window_frame)?;
+      let width = u32::try_from(pixels.image_width).map_err(backend)?;
+      let height = u32::try_from(pixels.image_height).map_err(backend)?;
+      let image = RgbaImage::from_raw(width, height, pixels.rgba_bytes).ok_or_else(|| backend("invalid native display RGBA image"))?;
+      let scale_factor = f64::from(width) / display.frame.size.width;
+      Ok(display_capture(display, image, scale_factor, "macos.screencapturekit.ffi"))
+    }
+    Err(reason) => {
+      // NOTICE: xcap 0.9.10 calls NSScreen::screens in Monitor::friendly_name(),
+      // which can register a GUI host Dock tile. Match by CG id only on fallback.
+      let image =
+        capture_display_fallback(&display, || crate::native::window::display_server_frame(id), || capture_display_xcap(id, &display))
+          .map_err(|error| match error {
+            stale @ DriverError::StaleUiReference { .. } => stale,
+            other => backend(format!("native Swift display capture failed: {reason}; xcap fallback also failed: {other}")),
+          })?;
+      let scale = display.scale_factor;
+      let mut result = display_capture(display, image, scale, "xcap.macos");
+      result.capture = result.capture.at_resolution(resolution);
+      result.capture.fallback_reason = Some(reason);
+      Ok(result)
+    }
+  }
+}
+
+// Skip xcap for stale targets. Recheck the layout even if enumeration or
+// capture fails so layout changes take precedence over backend errors.
+#[cfg(any(target_os = "macos", test))]
+fn capture_display_fallback<T>(
+  display: &Display,
+  mut observe: impl FnMut() -> Option<(Rect, f64)>,
+  capture: impl FnOnce() -> DriverResult<T>,
+) -> DriverResult<T> {
+  validate_post_capture_display(display, observe())?;
+  capture_display_checked(display, observe, capture)
+}
+
+// A failed capture can be the first sign of a display change. Check the
+// layout before returning either pixels or the original backend error.
+#[cfg(any(target_os = "macos", test))]
+fn capture_display_checked<T>(
+  display: &Display,
+  observe: impl FnOnce() -> Option<(Rect, f64)>,
+  capture: impl FnOnce() -> DriverResult<T>,
+) -> DriverResult<T> {
+  let result = capture();
+  validate_post_capture_display(display, observe())?;
+  result
+}
+
+#[cfg(target_os = "macos")]
+fn capture_display_xcap(id: u32, display: &Display) -> DriverResult<RgbaImage> {
+  for monitor in xcap::Monitor::all().map_err(backend)? {
+    if monitor.id().map_err(backend)? == id {
+      let frame = Rect::new(
+        f64::from(monitor.x().map_err(backend)?),
+        f64::from(monitor.y().map_err(backend)?),
+        f64::from(monitor.width().map_err(backend)?),
+        f64::from(monitor.height().map_err(backend)?),
+      );
+      // xcap divides by the rotated bounds width. Use the CG mode scale
+      // checked before and after capture, including on portrait displays.
+      validate_display_capture_frame(display.frame, frame)?;
+      let image = monitor.capture_image().map_err(backend)?;
+      return RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
+        .ok_or_else(|| backend("failed to decode captured display RGBA image"));
+    }
+  }
+  Err(not_found(format!("display {id}")))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn capture_display_xcap(_selector: Option<&str>) -> DriverResult<DisplayCapture> {
+fn capture_display(_display: Display, _resolution: CaptureResolution) -> DriverResult<DisplayCapture> {
   Err(DriverError::unsupported("display.capture"))
 }
 
-#[cfg(target_os = "macos")]
-fn capture_region_xcap(selector: Option<&str>, region: Rect) -> DriverResult<RegionCapture> {
-  let monitors = xcap::Monitor::all().map_err(|error| backend(format!("failed to enumerate displays: {error}")))?;
-  let targets = display_targets_from_monitors(&monitors)?;
-  let target = resolve_display_for_global_region(&targets, selector, region)?;
-  // The backend addresses whole capture units, so cover a fractional region
-  // (an OCR box, a layout rect) with whole units inside the display, and
-  // report the covered rect as the capture bounds.
-  let region = region.round_out().intersect(target.display.frame).ok_or_else(|| not_found("display containing region"))?;
-  let monitor = monitors.get(target.index).ok_or_else(|| not_found(format!("display index {}", target.index)))?;
-  let local_x = integral_capture_dimension("x", region.origin.x - target.display.frame.origin.x)?;
-  let local_y = integral_capture_dimension("y", region.origin.y - target.display.frame.origin.y)?;
-  let width = integral_positive_capture_dimension("width", region.size.width)?;
-  let height = integral_positive_capture_dimension("height", region.size.height)?;
-  let image = monitor
-    .capture_region(local_x, local_y, width, height)
-    .map_err(|error| backend(format!("failed to capture display region: {error}")))?;
-  let image = RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
-    .ok_or_else(|| backend("failed to decode captured region RGBA image"))?;
-  let capture = Capture {
-    origin: Some(auv_driver_common::Position::in_screen(auv_driver_common::ScreenPoint::from(region.origin))),
-    image,
-    bounds: region,
-    scale_factor: target.display.scale_factor,
-    backend: "xcap.macos".to_string(),
-    fallback_reason: None,
-  };
-  Ok(RegionCapture {
-    display: target.display,
-    capture,
-  })
+fn validate_display_size(frame: Rect) -> DriverResult<()> {
+  let size = frame.size;
+  if !(size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0) {
+    return Err(backend("display capture requires positive, finite display dimensions"));
+  }
+  Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn capture_region_xcap(_selector: Option<&str>, _region: Rect) -> DriverResult<RegionCapture> {
-  Err(DriverError::unsupported("display.capture_region"))
-}
-
-#[cfg(target_os = "macos")]
-fn display_targets_from_monitors(monitors: &[xcap::Monitor]) -> DriverResult<Vec<MacosDisplayTarget>> {
-  if monitors.is_empty() {
-    return Err(DriverError::PermissionDenied {
-      permission: "screen_recording",
-      message: None,
-      recovery: Some(
-        "xcap returned no displays; run `auv doctor --json` and grant Screen Recording to the terminal or agent process that launches AUV"
-          .to_string(),
-      ),
+#[cfg(any(target_os = "macos", test))]
+fn validate_display_capture_frame(resolved: Rect, captured: Rect) -> DriverResult<()> {
+  if !captured.origin.x.is_finite()
+    || !captured.origin.y.is_finite()
+    || !captured.size.width.is_finite()
+    || !captured.size.height.is_finite()
+    || captured.size.width <= 0.0
+    || captured.size.height <= 0.0
+    || !frames_close(resolved, captured, 1.0)
+  {
+    return Err(DriverError::StaleUiReference {
+      message: format!("display frame changed from {resolved:?} to {captured:?} during capture"),
+      recovery: Some("list displays again and retry after the display layout stabilizes".to_string()),
     });
   }
-  monitors
-    .iter()
-    .enumerate()
-    .map(|(index, monitor)| {
-      let x = monitor.x().map_err(|error| backend(format!("failed to read display x: {error}")))? as f64;
-      let y = monitor.y().map_err(|error| backend(format!("failed to read display y: {error}")))? as f64;
-      let width = monitor.width().map_err(|error| backend(format!("failed to read display width: {error}")))? as f64;
-      let height = monitor.height().map_err(|error| backend(format!("failed to read display height: {error}")))? as f64;
-      let scale_factor = monitor.scale_factor().map_err(|error| backend(format!("failed to read display scale: {error}")))? as f64;
-      let is_builtin = monitor.is_builtin().map_err(|error| backend(format!("failed to read display built-in flag: {error}")))?;
-      let native_id = monitor.id().map_err(|error| backend(format!("failed to read display id: {error}")))?.to_string();
-      Ok(MacosDisplayTarget {
-        index,
-        display: Display {
-          id: native_id,
-          name: Some(format!("display_{index}")),
-          frame: Rect::new(x, y, width, height),
-          coordinate_space: CoordinateSpace::Screen,
-          scale_factor,
-          is_primary: monitor.is_primary().map_err(|error| backend(format!("failed to read display primary flag: {error}")))?,
-          is_builtin: Some(is_builtin),
-        },
-      })
-    })
-    .collect()
+  Ok(())
 }
 
-fn resolve_display_for_global_region(
-  targets: &[MacosDisplayTarget],
-  selector: Option<&str>,
-  region: Rect,
-) -> DriverResult<MacosDisplayTarget> {
+#[cfg(any(target_os = "macos", test))]
+fn validate_post_capture_display(expected: &Display, observed: Option<(Rect, f64)>) -> DriverResult<()> {
+  let (frame, scale) = observed.ok_or_else(|| DriverError::StaleUiReference {
+    message: format!("display {} is no longer available for capture", expected.id),
+    recovery: Some("list displays again and retry after the display layout stabilizes".to_string()),
+  })?;
+  validate_display_geometry(expected, frame, scale)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_display_geometry(display: &Display, frame: Rect, scale: f64) -> DriverResult<()> {
+  validate_display_capture_frame(display.frame, frame)?;
+  if !scale.is_finite() || scale <= 0.0 || (scale - display.scale_factor).abs() > 0.001 {
+    return Err(DriverError::StaleUiReference {
+      message: format!("display {} scale changed from {} to {scale} during capture", display.id, display.scale_factor),
+      recovery: Some("list displays again and retry after the display layout stabilizes".to_string()),
+    });
+  }
+  Ok(())
+}
+
+fn capture_region(display: Display, region: Rect, resolution: CaptureResolution) -> DriverResult<RegionCapture> {
+  // TODO(macos-region-capture-source-rect): keep cropping full captures until
+  // SCK sourceRect matches global edge rounding on fractional-scale displays.
+  // Cover fractional OCR/layout bounds with whole points inside the display.
+  let region = region.round_out().intersect(display.frame).ok_or_else(|| not_found("display containing region"))?;
+  let DisplayCapture {
+    display,
+    mut capture,
+  } = capture_display(display, resolution)?;
+  let (left, top, width, height) = region_crop_pixels(display.frame, region, capture.image.width(), capture.image.height())?;
+  capture.image = image::imageops::crop_imm(&capture.image, left, top, width, height).to_image();
+  capture.bounds = region;
+  capture.origin = Some(auv_driver_common::Position::in_screen(ScreenPoint::from(region.origin)));
+  Ok(RegionCapture { display, capture })
+}
+
+/// ScreenCaptureKit rounds each axis separately. Map whole-point edges to
+/// the actual image dimensions so neighboring regions share a pixel edge.
+fn region_crop_pixels(frame: Rect, region: Rect, image_width: u32, image_height: u32) -> DriverResult<(u32, u32, u32, u32)> {
+  validate_display_size(frame)?;
+  let x = integral_capture_dimension("x", region.origin.x - frame.origin.x)?;
+  let y = integral_capture_dimension("y", region.origin.y - frame.origin.y)?;
+  let width = integral_positive_capture_dimension("width", region.size.width)?;
+  let height = integral_positive_capture_dimension("height", region.size.height)?;
+  let x_end = x.checked_add(width).ok_or_else(|| invalid_input("region right edge overflow"))?;
+  let y_end = y.checked_add(height).ok_or_else(|| invalid_input("region bottom edge overflow"))?;
+  if f64::from(x_end) > frame.size.width || f64::from(y_end) > frame.size.height {
+    return Err(invalid_input("region falls outside display bounds"));
+  }
+  let x_scale = f64::from(image_width) / frame.size.width;
+  let y_scale = f64::from(image_height) / frame.size.height;
+  let pixel = |point: u32, scale: f64| (f64::from(point) * scale).round() as u32;
+  let (left, top) = (pixel(x, x_scale), pixel(y, y_scale));
+  let (right, bottom) = (pixel(x_end, x_scale), pixel(y_end, y_scale));
+  if right > image_width || bottom > image_height || left >= right || top >= bottom {
+    return Err(backend("region falls outside captured display pixels"));
+  }
+  Ok((left, top, right - left, bottom - top))
+}
+
+fn resolve_display_for_global_region(targets: &[Display], selector: Option<&str>, region: Rect) -> DriverResult<Display> {
   let selected = if selector.is_some() {
     vec![resolve_display_target(targets, selector)?]
   } else {
     targets.to_vec()
   };
-  selected.into_iter().find(|target| rect_contains_rect(target.display.frame, region)).ok_or_else(|| not_found("display containing region"))
+  selected.into_iter().find(|target| rect_contains_rect(target.frame, region)).ok_or_else(|| not_found("display containing region"))
 }
 
 fn rect_contains_rect(container: Rect, candidate: Rect) -> bool {
@@ -2794,35 +2919,11 @@ fn duration_millis(duration: Duration) -> DriverResult<u64> {
   u64::try_from(duration.as_millis()).map_err(|error| invalid_input(format!("duration too large: {error}")))
 }
 
-fn run_osascript(scripts: &[&str]) -> DriverResult<()> {
-  let mut command = Command::new("osascript");
-  for script in scripts {
-    command.arg("-e").arg(script);
-  }
-  let output = command.output().map_err(|error| backend(format!("failed to run osascript: {error}")))?;
-  if output.status.success() {
-    Ok(())
-  } else {
-    Err(backend(String::from_utf8_lossy(&output.stderr).trim()))
-  }
-}
-
 fn permission_status_from_label(label: &str) -> PermissionStatus {
   match label {
     "granted" => PermissionStatus::Granted,
     "missing" => PermissionStatus::Missing,
     _ => PermissionStatus::Unknown,
-  }
-}
-
-fn probe_automation_to_system_events() -> PermissionStatus {
-  match run_osascript(&[
-    "tell application \"System Events\"",
-    "return name of first application process whose frontmost is true",
-    "end tell",
-  ]) {
-    Ok(()) => PermissionStatus::Granted,
-    Err(_) => PermissionStatus::Missing,
   }
 }
 
@@ -2887,10 +2988,6 @@ fn process_is_alive(pid: u32) -> bool {
     return false;
   }
   Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().is_ok_and(|status| status.success())
-}
-
-fn escape_applescript(value: &str) -> String {
-  value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 pub(crate) fn backend(message: impl std::fmt::Display) -> DriverError {

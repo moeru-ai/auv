@@ -19,6 +19,7 @@ pub struct NativePermissionProbe {
   pub screen_capture_kit: &'static str,
   pub screen_capture_kit_error: Option<String>,
   pub accessibility: &'static str,
+  pub automation_to_system_events: &'static str,
 }
 
 #[cfg(target_os = "macos")]
@@ -29,6 +30,7 @@ impl From<NativePermissionProbeResponse> for NativePermissionProbe {
       screen_capture_kit: permission_status_label(value.screen_capture_kit),
       screen_capture_kit_error: value.screen_capture_kit_error,
       accessibility: permission_status_label(value.accessibility),
+      automation_to_system_events: permission_status_label(value.automation_to_system_events),
     }
   }
 }
@@ -39,6 +41,7 @@ fn permission_status_label(status: NativePermissionStatus) -> &'static str {
     NativePermissionStatus::Granted => "granted",
     NativePermissionStatus::Missing => "missing",
     NativePermissionStatus::TimedOut => "timed_out",
+    NativePermissionStatus::Unknown => "unknown",
     NativePermissionStatus::Failed => "failed",
   }
 }

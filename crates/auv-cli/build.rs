@@ -20,6 +20,7 @@ fn main() {
   fs::write(output, source).expect("write embedded Windows helper module");
 
   embed_windows_manifest();
+  embed_macos_info_plist();
 }
 
 /// Links `auv.exe.manifest` into the `auv` binary: per-monitor-v2 DPI awareness from process
@@ -39,4 +40,21 @@ fn embed_windows_manifest() {
     .expect("embed the auv Windows application manifest");
   #[cfg(not(windows))]
   println!("cargo:warning=auv.exe is cross-built without its DPI awareness manifest");
+}
+
+/// Keep the CLI and its local-driver child out of the Dock, without giving
+/// either a bundle identity that could change TCC attribution.
+fn embed_macos_info_plist() {
+  if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    return;
+  }
+  let path = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR")).join("auv-macos-info.plist");
+  println!("cargo:rerun-if-changed=auv-macos-info.plist");
+  // Pass the path intact even when the checkout name contains a comma.
+  for arg in ["-sectcreate", "__TEXT", "__info_plist"] {
+    println!("cargo:rustc-link-arg-bin=auv=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=auv={arg}");
+  }
+  println!("cargo:rustc-link-arg-bin=auv=-Xlinker");
+  println!("cargo:rustc-link-arg-bin=auv={}", path.display());
 }

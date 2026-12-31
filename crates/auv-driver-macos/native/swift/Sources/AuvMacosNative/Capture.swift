@@ -23,35 +23,44 @@ private func emptyImageCaptureResponse(
 }
 
 func capture_window_image(request: NativeWindowCaptureRequest) -> NativeImageCaptureResponse {
+  captureImage(id: UInt32(max(request.window_id, 0)), window: true, logical: request.logical)
+}
+
+func capture_display_image(display_id: UInt32, logical: Bool) -> NativeImageCaptureResponse {
+  captureImage(id: display_id, window: false, logical: logical)
+}
+
+private func captureImage(id: UInt32, window: Bool, logical: Bool) -> NativeImageCaptureResponse {
+  let kind = window ? "window" : "display"
   var capturedImage: CGImage?
   var capturedFrame = CGRect.zero
   var captureError: Error?
-  let status = nativeCaptureWindowForAuv(windowID: UInt32(max(request.window_id, 0)), logical: request.logical) { image, frame, error in
+  let status = captureSample(id: id, window: window, logical: logical) { image, frame, error in
     capturedImage = image
     capturedFrame = frame
     captureError = error
   }
   if status == .timedOut {
     return emptyImageCaptureResponse(
-      message: "ScreenCaptureKit window capture timed out after 10s",
+      message: "ScreenCaptureKit \(kind) capture timed out after 10s",
       recovery: "verify Screen Recording permission and retry"
     )
   }
   if let captureError {
     return emptyImageCaptureResponse(
-      message: "ScreenCaptureKit window capture failed: \(captureError)",
-      recovery: "verify the target window is capturable and retry"
+      message: "ScreenCaptureKit \(kind) capture failed: \(captureError)",
+      recovery: "verify the target \(kind) is capturable and retry"
     )
   }
   guard let image = capturedImage else {
     return emptyImageCaptureResponse(
-      message: "ScreenCaptureKit returned no window image",
+      message: "ScreenCaptureKit returned no \(kind) image",
       recovery: "retry capture or use a fallback capture method"
     )
   }
   guard let rgba = nativeRgbaBytes(from: image) else {
     return emptyImageCaptureResponse(
-      message: "failed to extract RGBA bytes from captured window",
+      message: "failed to extract RGBA bytes from captured \(kind)",
       recovery: "retry capture or use a fallback capture method"
     )
   }
@@ -76,6 +85,7 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
   }
   let semaphore = DispatchSemaphore(value: 0)
   var capturedImage: CGImage?
+  var capturedFrame = CGRect.zero
   var captureError: Error?
   SCShareableContent.getWithCompletionHandler { content, error in
     if let error { captureError = error; semaphore.signal(); return }
@@ -84,6 +94,7 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
       semaphore.signal()
       return
     }
+    capturedFrame = display.frame
     // All windows owned by this process, not just currently known layer ids.
     let excluded = content.windows.filter { $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier }
     let filter = SCContentFilter(display: display, excludingWindows: excluded)
@@ -105,7 +116,17 @@ func capture_display_without_self(display_id: UInt32) -> NativeImageCaptureRespo
   guard let image = capturedImage, let rgba = nativeRgbaBytes(from: image) else {
     return emptyImageCaptureResponse(message: "ScreenCaptureKit returned no display image", recovery: "verify Screen Recording permission and retry")
   }
-  return NativeImageCaptureResponse(image_width: Int64(image.width), image_height: Int64(image.height), window_x: 0, window_y: 0, window_width: 0, window_height: 0, rgba_bytes: nativeByteVec(rgba), error_message: nil, recovery_hint: nil)
+  return NativeImageCaptureResponse(
+    image_width: Int64(image.width),
+    image_height: Int64(image.height),
+    window_x: Double(capturedFrame.minX),
+    window_y: Double(capturedFrame.minY),
+    window_width: Double(capturedFrame.width),
+    window_height: Double(capturedFrame.height),
+    rgba_bytes: nativeByteVec(rgba),
+    error_message: nil,
+    recovery_hint: nil
+  )
 }
 
 /// The BGRA/sRGB output every AUV capture uses, without the pointer, at
@@ -214,7 +235,7 @@ func resolveWindowCaptureTarget(
 /// answers or `deadline` passes.
 ///
 /// TODO(macos-display-stream-exclude-self): the filter excludes no windows,
-/// as one-shot `display.capture` (xcap) does not; `capture_display_without_self`
+/// as one-shot `display.capture` does not; `capture_display_without_self`
 /// is the excluding path. Exclude AUV's own windows here once a consumer needs
 /// overlay-free display frames.
 @available(macOS 14.0, *)
@@ -242,8 +263,9 @@ func resolveDisplayCaptureTarget(
   return .success(CaptureTarget(frame: display.frame, pointPixelScale: pointPixelScale, filter: filter, configuration: configuration))
 }
 
-private func nativeCaptureWindowForAuv(
-  windowID: UInt32,
+private func captureSample(
+  id: UInt32,
+  window: Bool,
   logical: Bool,
   completion: @escaping (CGImage?, CGRect, Error?) -> Void
 ) -> DispatchTimeoutResult {
@@ -261,7 +283,10 @@ private func nativeCaptureWindowForAuv(
   }
 
   let target: CaptureTarget
-  switch resolveWindowCaptureTarget(windowID: windowID, logical: logical, deadline: deadline) {
+  let result = window
+    ? resolveWindowCaptureTarget(windowID: id, logical: logical, deadline: deadline)
+    : resolveDisplayCaptureTarget(displayID: id, logical: logical, deadline: deadline)
+  switch result {
   case .success(let resolved):
     target = resolved
   case .failure(.lookupTimedOut):
@@ -295,7 +320,7 @@ private func nativeCaptureWindowForAuv(
       completion(nil, .zero, NSError(
         domain: "AuvMacosNative.Capture",
         code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "window capture returned no image sample"]
+        userInfo: [NSLocalizedDescriptionKey: "capture returned no image sample"]
       ))
       semaphore.signal()
       return

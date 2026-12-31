@@ -1,5 +1,7 @@
 # macOS osascript Backend Design
 
+> Superseded for application activation and the System Events permission probe by [macOS Dock icons inherited from a GUI host](2026-12-29-macos-dock-host-icons.md).
+
 > Status update (2026-08-10): foreground keyboard, text, copy, and paste input
 > moved to the native Swift/CoreGraphics backend. `osascript` remains only for
 > application/Apple Events operations and the Automation-to-System-Events

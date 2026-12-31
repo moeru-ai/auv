@@ -85,36 +85,241 @@ fn main_visible_skips_surfaces_above_the_normal_layer() {
 
 #[test]
 fn display_selector_matches_native_id_and_compat_display_ref() {
-  let targets = vec![display_target(0, "100", "display_0", false)];
+  let targets = vec![display_target("100", "display_0", false)];
 
   let by_native = resolve_display_target(&targets, Some("100")).unwrap();
   let by_ref = resolve_display_target(&targets, Some("display_0")).unwrap();
 
-  assert_eq!(by_native.display.id, "100");
-  assert_eq!(by_ref.display.name.as_deref(), Some("display_0"));
+  assert_eq!(by_native.id, "100");
+  assert_eq!(by_ref.name.as_deref(), Some("display_0"));
 }
 
 #[test]
 fn display_selector_defaults_to_primary_display() {
   let targets = vec![
-    display_target(0, "100", "display_0", false),
-    display_target(1, "200", "display_1", true),
+    display_target("100", "display_0", false),
+    display_target("200", "display_1", true),
   ];
 
   let resolved = resolve_display_target(&targets, None).unwrap();
 
-  assert_eq!(resolved.display.id, "200");
+  assert_eq!(resolved.id, "200");
 }
 
 #[test]
 fn display_region_resolution_requires_contained_global_region() {
-  let targets = vec![display_target(0, "100", "display_0", true)];
+  let targets = vec![display_target("100", "display_0", true)];
 
   let resolved = resolve_display_for_global_region(&targets, None, Rect::new(10.0, 20.0, 40.0, 50.0)).unwrap();
   let outside = resolve_display_for_global_region(&targets, None, Rect::new(10.0, 20.0, 2000.0, 50.0));
 
-  assert_eq!(resolved.display.id, "100");
+  assert_eq!(resolved.id, "100");
   assert!(matches!(outside, Err(DriverError::NotFound { .. })));
+}
+
+// ROOT CAUSE:
+//
+// A horizontal scale of 1502/1001 predicted 2401 rows for a 2400-row
+// image. Each edge must use its own axis, including on offset displays.
+#[test]
+fn fractional_display_crops_reach_all_four_edges() {
+  let frame = Rect::new(-1001.0, 200.0, 1001.0, 1600.0);
+  let crop = |rect| region_crop_pixels(frame, rect, 1502, 2400).unwrap();
+  assert_eq!(crop(Rect::new(-1001.0, 200.0, 1001.0, 2.0)), (0, 0, 1502, 3));
+  assert_eq!(crop(Rect::new(-1001.0, 1798.0, 1001.0, 2.0)), (0, 2397, 1502, 3));
+  assert_eq!(crop(Rect::new(-1001.0, 200.0, 2.0, 1600.0)), (0, 0, 3, 2400));
+  assert_eq!(crop(Rect::new(-2.0, 200.0, 2.0, 1600.0)), (1499, 0, 3, 2400));
+  assert!(region_crop_pixels(frame, Rect::new(-2.0, 200.0, 3.0, 1.0), 1502, 2400).is_err());
+  assert!(region_crop_pixels(frame, Rect::new(-2.0, 200.0, f64::from(u32::MAX), 1.0), 1502, 2400).is_err());
+}
+
+// ROOT CAUSE:
+//
+// Display layout could change between CG enumeration and ScreenCaptureKit.
+// Using the previous frame silently mapped pixels to stale screen coordinates.
+#[test]
+fn display_capture_rejects_moved_or_resized_frames() {
+  let frame = Rect::new(-100.0, 20.0, 1920.0, 1080.0);
+  validate_display_capture_frame(frame, Rect::new(-99.0, 19.0, 1921.0, 1079.0)).unwrap();
+  for changed in [
+    Rect::new(-98.0, 20.0, 1920.0, 1080.0),
+    Rect::new(-100.0, 20.0, 1080.0, 1920.0),
+  ] {
+    assert!(matches!(
+      validate_display_capture_frame(frame, changed),
+      Err(DriverError::StaleUiReference {
+        recovery: Some(_),
+        ..
+      })
+    ));
+  }
+  assert!(validate_display_size(Rect::new(0.0, 0.0, 0.0, 100.0)).is_err());
+  assert!(validate_display_size(Rect::new(0.0, 0.0, 100.0, 0.0)).is_err());
+}
+
+// ROOT CAUSE:
+//
+// A missing SCDisplay frame bypassed validation, and NaN comparisons
+// or the one-point tolerance could accept invalid frame components.
+#[test]
+fn display_capture_rejects_missing_and_nonfinite_frames() {
+  let expected = Rect::new(0.0, 0.0, 1.0, 1.0);
+  for frame in [
+    Rect::new(0.0, 0.0, 0.0, 0.0),
+    Rect::new(0.0, 0.0, 0.0, 1.0),
+    Rect::new(0.0, 0.0, 1.0, 0.0),
+    Rect::new(f64::NAN, 0.0, 1.0, 1.0),
+    Rect::new(0.0, f64::NAN, 1.0, 1.0),
+    Rect::new(0.0, 0.0, f64::NAN, 1.0),
+    Rect::new(0.0, 0.0, 1.0, f64::INFINITY),
+  ] {
+    assert!(matches!(validate_display_capture_frame(expected, frame), Err(DriverError::StaleUiReference { .. })), "{frame:?}");
+  }
+}
+
+// ROOT CAUSE:
+//
+// A CG display id can survive a layout or scale change. The fallback
+// reused the original coordinates even when the monitor had moved.
+#[test]
+fn xcap_rejects_same_display_with_changed_frame_or_scale() {
+  let display = display_target("42", "display_0", true);
+  validate_display_geometry(&display, display.frame, 2.000_001).unwrap();
+  for (frame, scale) in [
+    (Rect::new(100.0, 0.0, 1000.0, 800.0), 2.0),
+    (Rect::new(0.0, 0.0, 800.0, 1000.0), 2.0),
+    (display.frame, 1.0),
+  ] {
+    assert!(matches!(
+      validate_display_geometry(&display, frame, scale),
+      Err(DriverError::StaleUiReference {
+        recovery: Some(_),
+        ..
+      })
+    ));
+  }
+}
+
+// ROOT CAUSE:
+//
+// Both capture backends could return pixels after the monitor moved or
+// changed mode. Image dimensions alone cannot detect an origin change.
+#[test]
+fn post_capture_display_rejects_move_resize_rescale_and_disconnect() {
+  let display = display_target("42", "display_0", true);
+  validate_post_capture_display(&display, Some((display.frame, display.scale_factor))).unwrap();
+  validate_post_capture_display(&display, Some((Rect::new(1.0, -1.0, 1001.0, 799.0), 2.000_001))).unwrap();
+  for observed in [
+    Some((Rect::new(-1000.0, 0.0, 1000.0, 800.0), 2.0)),
+    Some((Rect::new(0.0, 0.0, 1200.0, 800.0), 2.0)),
+    Some((display.frame, 1.0)),
+    None,
+  ] {
+    assert!(
+      matches!(
+        validate_post_capture_display(&display, observed),
+        Err(DriverError::StaleUiReference {
+          recovery: Some(_),
+          ..
+        })
+      ),
+      "observed {observed:?}"
+    );
+  }
+}
+
+// ROOT CAUSE:
+//
+// A native failure could enter NSScreen after a disconnect or move.
+// A second layout change during xcap was masked by the fallback error.
+#[test]
+fn stale_display_skips_fallback_after_native_failure() {
+  let display = display_target("42", "display_0", true);
+  for observed in [None, Some((Rect::new(-1000.0, 0.0, 1000.0, 800.0), 2.0))] {
+    let result = capture_display_fallback(&display, || observed, || -> DriverResult<()> { panic!("stale display entered xcap") });
+    assert!(matches!(result, Err(DriverError::StaleUiReference { .. })));
+  }
+}
+
+#[test]
+fn stale_display_takes_precedence_over_fallback_failure() {
+  let display = display_target("42", "display_0", true);
+  let original = Some((display.frame, display.scale_factor));
+  for (after, error) in [
+    (None, not_found("display 42")),
+    (Some((Rect::new(1000.0, 0.0, 1000.0, 800.0), 2.0)), backend("capture failed")),
+  ] {
+    let mut observations = [original, after].into_iter();
+    let result = capture_display_fallback(&display, || observations.next().unwrap(), || Err::<(), _>(error));
+    assert!(matches!(result, Err(DriverError::StaleUiReference { .. })));
+  }
+  let result = capture_display_fallback(&display, || original, || Err::<(), _>(backend("capture failed")));
+  assert!(matches!(result, Err(DriverError::Backend { .. })));
+}
+
+// ROOT CAUSE:
+//
+// Self-excluding capture returned the native error before checking
+// for a lost or moved display. It cannot retry with an unfiltered image.
+#[test]
+fn self_excluding_capture_checks_display_even_on_native_error() {
+  let display = display_target("42", "display_0", true);
+  let failed_capture = |observed| capture_display_checked(&display, || observed, || Err::<(), _>(backend("exclusion failed")));
+  for observed in [None, Some((Rect::new(-1000.0, 0.0, 1000.0, 800.0), 2.0))] {
+    assert!(matches!(failed_capture(observed), Err(DriverError::StaleUiReference { .. })));
+  }
+  assert!(matches!(failed_capture(Some((display.frame, display.scale_factor))), Err(DriverError::Backend { message })
+    if message == "exclusion failed"));
+}
+
+// ROOT CAUSE:
+//
+// In xcap 0.9.10, Monitor::friendly_name() calls NSScreen::screens and can
+// register the host again. Verify the native backend and both pixel scales
+// without storing any desktop pixels.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires macOS 14+, an awake display and Screen Recording permission"]
+fn native_display_and_region_capture_keep_screen_coordinates() {
+  let session = MacosDriverSession::new();
+  for resolution in [CaptureResolution::Native, CaptureResolution::Logical] {
+    let options = CaptureOptions {
+      resolution,
+      ..Default::default()
+    };
+    let full = session.display().capture(options.clone()).unwrap();
+    let frame = full.display.frame;
+    let scale = if resolution == CaptureResolution::Native {
+      full.display.scale_factor
+    } else {
+      1.0
+    };
+    assert_eq!(full.capture.image.width(), (frame.size.width * scale).round() as u32);
+    assert_eq!(full.capture.image.height(), (frame.size.height * scale).round() as u32);
+    let x_scale = f64::from(full.capture.image.width()) / frame.size.width;
+    let y_scale = f64::from(full.capture.image.height()) / frame.size.height;
+    let region = session
+      .display()
+      .capture_region(CaptureOptions {
+        region: Some(Rect::new(10.5, 20.25, 39.5, 49.75)),
+        ..options
+      })
+      .unwrap();
+    assert_eq!(full.display, region.display);
+    assert_eq!(full.capture.bounds, full.display.frame);
+    assert_eq!(region.capture.bounds, Rect::new(10.0, 20.0, 40.0, 50.0));
+    // Fractional backing scales round each full-image axis independently.
+    let bounds = region.capture.bounds;
+    let span = |start: f64, length: f64, ratio: f64| (((start + length) * ratio).round() - (start * ratio).round()) as u32;
+    assert_eq!(region.capture.image.width(), span(bounds.origin.x - frame.origin.x, bounds.size.width, x_scale));
+    assert_eq!(region.capture.image.height(), span(bounds.origin.y - frame.origin.y, bounds.size.height, y_scale));
+    for captured in [full.capture, region.capture] {
+      assert_eq!(captured.backend, "macos.screencapturekit.ffi");
+      assert_eq!(captured.fallback_reason, None);
+      assert_eq!(captured.scale_factor, x_scale);
+      assert_eq!(captured.origin, Some(auv_driver_common::Position::in_screen(ScreenPoint::from(captured.bounds.origin))));
+    }
+  }
 }
 
 #[cfg(target_os = "macos")]
@@ -180,18 +385,15 @@ fn observed_window(
   }
 }
 
-fn display_target(index: usize, native_id: &str, display_ref: &str, is_primary: bool) -> MacosDisplayTarget {
-  MacosDisplayTarget {
-    index,
-    display: Display {
-      id: native_id.to_string(),
-      name: Some(display_ref.to_string()),
-      frame: Rect::new(0.0, 0.0, 1000.0, 800.0),
-      coordinate_space: CoordinateSpace::Screen,
-      scale_factor: 2.0,
-      is_primary,
-      is_builtin: Some(false),
-    },
+fn display_target(native_id: &str, display_ref: &str, is_primary: bool) -> Display {
+  Display {
+    id: native_id.to_string(),
+    name: Some(display_ref.to_string()),
+    frame: Rect::new(0.0, 0.0, 1000.0, 800.0),
+    coordinate_space: CoordinateSpace::Screen,
+    scale_factor: 2.0,
+    is_primary,
+    is_builtin: Some(false),
   }
 }
 
@@ -359,22 +561,98 @@ mod no_steal_tests {
     assert_eq!(permission_status_from_label("new-native-status"), PermissionStatus::Unknown);
   }
 
+  // ROOT CAUSE:
+  //
+  // CoreGraphics lists displays without Screen Recording permission.
+  // An empty list identifies a missing active display, not a TCC denial.
   #[cfg(target_os = "macos")]
   #[test]
-  fn empty_display_monitor_list_reports_permission_context() {
-    let error = display_targets_from_monitors(&[]).expect_err("empty xcap monitor list should explain the likely permission boundary");
+  fn empty_display_list_requires_an_active_gui_session() {
+    let error = display_targets_from_native(vec![]).unwrap_err();
+    assert!(matches!(error, DriverError::FailedPrecondition { message, recovery: Some(recovery) }
+      if message.contains("no active displays") && recovery.contains("GUI session")));
+  }
 
-    match error {
-      DriverError::PermissionDenied {
-        permission,
-        message,
-        recovery,
-      } => {
-        assert_eq!(permission, "screen_recording");
-        assert_eq!(message, None);
-        assert!(recovery.as_deref().is_some_and(|message| message.contains("auv doctor --json")));
-      }
-      other => panic!("unexpected error: {other}"),
+  fn live_window_owner(pid: i64) -> WindowServerOwner {
+    WindowServerOwner {
+      pid,
+      owner_name: Some("Editor".into()),
+      executable_name: Some("editor-bin".into()),
+      localized_name: Some("Localized Editor".into()),
+      bundle_id: Some("org.example.Editor".into()),
+    }
+  }
+
+  // ROOT CAUSE:
+  //
+  // A resident workspace snapshot could show only instance A (123) while
+  // instance B (456) owned window 42. Name lookup then activated A before
+  // capturing B. Only the current WindowServer owner may receive activation.
+  #[test]
+  fn legacy_window_uses_the_live_owner_even_with_same_named_instances() {
+    let mut window = sample_window();
+    window.process_id = None;
+    for name in ["Editor", "Localized Editor", "editor-bin"] {
+      window.app_name = Some(name.into());
+      let pid = legacy_window_owner_pid(&window, |number| {
+        assert_eq!(number, 42);
+        Ok(Some(live_window_owner(456)))
+      })
+      .unwrap();
+      assert_eq!(pid, 456);
+    }
+    window.application_id = Some("ORG.EXAMPLE.EDITOR".into());
+    assert_eq!(legacy_window_owner_pid(&window, |_| Ok(Some(live_window_owner(456)))).unwrap(), 456);
+  }
+
+  #[test]
+  fn legacy_window_rejects_missing_or_unverified_owners_without_name_fallback() {
+    let mut window = sample_window();
+    window.process_id = None;
+    window.app_name = Some("Wrong".into());
+    let stale = |result| assert!(matches!(result, Err(DriverError::StaleUiReference { .. })));
+    stale(legacy_window_owner_pid(&window, |_| Ok(None)));
+    stale(legacy_window_owner_pid(&window, |_| Ok(Some(live_window_owner(456)))));
+    window.app_name = Some("Editor".into());
+    window.application_id = Some("org.example.Other".into());
+    stale(legacy_window_owner_pid(&window, |_| Ok(Some(live_window_owner(456)))));
+    window.application_id = Some("org.example.Editor".into());
+    let mut unverified = live_window_owner(456);
+    unverified.bundle_id = None;
+    stale(legacy_window_owner_pid(&window, |_| Ok(Some(unverified))));
+    stale(legacy_window_owner_pid(&window, |_| Ok(Some(live_window_owner(0)))));
+  }
+
+  // Exercise both identity paths through the live bridge without activating a window.
+  #[cfg(target_os = "macos")]
+  #[test]
+  #[ignore = "requires a stable, visible macOS application window with a bundle id"]
+  fn live_legacy_window_resolves_the_listed_owner_without_activation() {
+    let snapshot = crate::native::window::list_windows(ListWindowsOptions::all_visible(256)).unwrap();
+    let observed = snapshot
+      .windows
+      .iter()
+      .find(|w| w.layer == 0 && !w.owner_bundle_id.is_empty() && !w.app_name.is_empty())
+      .expect("visible bundled application window");
+    let mut window = window_from_observed(observed, None);
+    window.process_id = None;
+    let lookup = crate::native::window::window_server_owner;
+    assert_eq!(legacy_window_owner_pid(&window, lookup).unwrap(), observed.owner_pid);
+    window.application_id = None;
+    assert_eq!(legacy_window_owner_pid(&window, lookup).unwrap(), observed.owner_pid);
+  }
+
+  #[test]
+  fn legacy_window_rejects_invalid_window_numbers_before_lookup() {
+    let mut window = sample_window();
+    window.process_id = None;
+    window.app_name = Some("Editor".into());
+    for id in ["0", "-1", "4294967296", "not-a-number"] {
+      window.reference.id = id.into();
+      assert!(matches!(
+        legacy_window_owner_pid(&window, |_| panic!("invalid CGWindowID reached WindowServer")),
+        Err(DriverError::InvalidInput { .. })
+      ));
     }
   }
 
@@ -472,11 +750,22 @@ mod no_steal_tests {
     assert_eq!(candidates, vec![InputDeliveryPath::ForegroundSystemEvents]);
   }
 
+  // ROOT CAUSE:
+  //
+  // System Events reported -1719 for a stale PID and registered a temporary
+  // Dock tile. Reject the exited owner directly, even with a bundle id.
+  #[cfg(target_os = "macos")]
   #[test]
-  fn foreground_activation_targets_bundleless_windows_by_pid() {
-    let script = foreground_activation_script(&sample_window()).expect("foreground activation script");
-
-    assert_eq!(script, "tell application \"System Events\" to set frontmost of first application process whose unix id is 123 to true");
+  fn foreground_activation_rejects_exited_owner() {
+    let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let mut window = sample_window();
+    window.process_id = Some(pid);
+    window.application_id = Some("invalid.example.auv.no-such-application".into());
+    let error = activate_app_for_window(&window).unwrap_err().to_string();
+    assert!(error.contains(&format!("target process {pid} is no longer running")), "{error}");
+    assert!(!error.contains("-1719") && !error.contains("osascript"));
   }
 
   #[test]
@@ -700,7 +989,7 @@ mod no_steal_tests {
       pixel_width: bounds.width * 2,
       pixel_height: bounds.height * 2,
       bounds,
-      visible_bounds,
+      visible_bounds: Some(visible_bounds),
       scale_factor: 2.0,
     }
   }
@@ -723,15 +1012,63 @@ mod no_steal_tests {
     ]
   }
 
+  // ROOT CAUSE:
+  //
+  // Accepting one known work area allowed a minimized window to restore
+  // onto a different, unknown display before maximize failed.
+  #[test]
+  fn maximize_requires_all_work_areas_before_unminimizing() {
+    let mut displays = stacked_displays();
+    require_maximize_work_area(&displays).unwrap();
+    displays[0].visible_bounds = None;
+    assert!(matches!(require_maximize_work_area(&displays), Err(DriverError::FailedPrecondition { .. })));
+    // An already restored window on the known display is still eligible.
+    assert!(maximized_frame(Rect::new(100.0, 1800.0, 600.0, 400.0), &displays).is_ok());
+    displays[1].visible_bounds = None;
+    for unavailable in [displays.as_slice(), &[]] {
+      assert!(matches!(require_maximize_work_area(unavailable), Err(DriverError::FailedPrecondition { .. })));
+    }
+  }
+
   #[test]
   fn maximized_frame_is_the_visible_frame_of_the_display_under_the_center() {
     let displays = stacked_displays();
 
     // Mostly on the lower display, center too.
-    assert_eq!(maximized_frame(Rect::new(100.0, 1600.0, 600.0, 400.0), &displays), Some(Rect::new(0.0, 1692.0, 3008.0, 1692.0)));
+    assert_eq!(maximized_frame(Rect::new(100.0, 1600.0, 600.0, 400.0), &displays).unwrap(), Rect::new(0.0, 1692.0, 3008.0, 1692.0));
     // Center off every display: the largest overlap wins.
-    assert_eq!(maximized_frame(Rect::new(-500.0, 1600.0, 600.0, 400.0), &displays), Some(Rect::new(0.0, 1692.0, 3008.0, 1692.0)));
-    assert_eq!(maximized_frame(Rect::new(-900.0, 100.0, 600.0, 400.0), &displays), None);
+    assert_eq!(maximized_frame(Rect::new(-500.0, 1600.0, 600.0, 400.0), &displays).unwrap(), Rect::new(0.0, 1692.0, 3008.0, 1692.0));
+    assert!(maximized_frame(Rect::new(-900.0, 100.0, 600.0, 400.0), &displays).is_err());
+  }
+
+  // ROOT CAUSE:
+  //
+  // Missing Dock AX geometry was treated as a full work area, so listing
+  // claimed false and maximizing could write a frame underneath the Dock.
+  #[test]
+  fn unknown_work_area_does_not_authorize_maximize_or_guess_state() {
+    let mut displays = stacked_displays();
+    displays[0].visible_bounds = None;
+    let mut snapshot = super::observed_windows(vec![
+      super::observed_window(1, 10, "app", "App", "Unknown", 600, 400),
+      super::observed_window(2, 10, "app", "App", "Fullscreen", 600, 400),
+      super::observed_window(3, 10, "app", "App", "Settled", 600, 400),
+    ]);
+    snapshot.windows[1].state.fullscreen = Some(true);
+    let frame = rect_from_observed(&snapshot.windows[2].bounds);
+    let recorded = std::collections::HashMap::from([(
+      "3".to_string(),
+      MaximizedFrames {
+        normal: frame,
+        maximized: frame,
+      },
+    )]);
+    let windows = listed_windows(&snapshot, &displays, &recorded);
+    assert_eq!(windows[0].state.is_maximized, None);
+    assert_eq!(windows[1].state.is_maximized, Some(false));
+    assert_eq!(windows[2].state.is_maximized, Some(true));
+    assert!(matches!(maximized_frame(windows[0].frame, &displays), Err(DriverError::FailedPrecondition { message, recovery: Some(_) })
+      if message.contains("visible work area for display 1")));
   }
 
   #[test]
@@ -1205,7 +1542,7 @@ fn keyboard_combination_accepts_navigation_and_function_keys_with_modifiers() {
 }
 
 // https://github.com/moeru-ai/auv/pull/177
-// Exercise the real validate -> System Events activation -> focus confirmation
+// Exercise the real validate -> native AX activation -> focus confirmation
 // chain against the running AppKit fixture, without posting input events.
 #[test]
 #[ignore = "requires the keyboard AppKit fixture and Accessibility permission"]
