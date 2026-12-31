@@ -21,6 +21,17 @@ describe('millisecond durations', () => {
     expect(begin.step?.case === 'motion' && begin.step.value.timing?.case === 'fixedDuration' && begin.step.value.timing.value.duration).toEqual({ nanos: 2_500_000, seconds: 0n })
   })
 
+  it('carries rounded nanoseconds into the next whole second', () => {
+    // Summing 60 frame intervals leaves a fraction of a nanosecond below 1 s.
+    let elapsed = 0
+    for (let frame = 0; frame < 60; frame++)
+      elapsed += 1000 / 60
+
+    expect(durationsFromMillis(ScrollUntilBeginSchema, { settle: elapsed }).settle).toEqual({ nanos: 0, seconds: 1n })
+    expect(durationsFromMillis(ScrollUntilBeginSchema, { settle: -elapsed }).settle).toEqual({ nanos: 0, seconds: -1n })
+    expect(durationsFromMillis(ScrollUntilBeginSchema, { settle: 999.999999 }).settle).toEqual({ nanos: 999_999_999, seconds: 0n })
+  })
+
   it('keeps Duration objects as they are', () => {
     const settle = { nanos: 7, seconds: 3n }
     expect(durationsFromMillis(ScrollUntilBeginSchema, { settle }).settle).toBe(settle)
