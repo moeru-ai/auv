@@ -369,10 +369,9 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
     }
     "window.setFrame" | "window.setState" | "window.focus" => execute_window_mutation(&input, &runner).await,
     "window.capture" => {
-      let selector = selected_window_selector(&input);
-      let response = match runner.windows().resolve(selector).await {
+      let response = match resolve_optional_runner_window(&runner, &input).await {
         Err(error) => Err(error),
-        Ok(window) => window.capture().await,
+        Ok(window) => window.capture().await.map_err(Into::into),
       };
       match response {
         Err(error) => Err(step_failure("WindowService/ResolveWindow or WindowService/CaptureWindow", error)),
@@ -391,9 +390,9 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
     "window.findText" => match input.inputs.get("query").cloned() {
       None => Err("window.findText omitted its typed query argument".to_string().into()),
       Some(query) => {
-        let response = match runner.windows().resolve(selected_window_selector(&input)).await {
+        let response = match resolve_optional_runner_window(&runner, &input).await {
           Err(error) => Err(error),
-          Ok(window) => window.find_text(query).await,
+          Ok(window) => window.find_text(query).await.map_err(Into::into),
         };
         match response {
           Err(error) => Err(step_failure("WindowService/ResolveWindow or WindowService/FindWindowText", error)),
@@ -412,7 +411,7 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
     },
     "window.waitForText" => match crate::commands::window::WaitForWindowTextArgs::decode(&input) {
       Err(error) => Err(error.into()),
-      Ok((query, options)) => match runner.windows().resolve(selected_window_selector(&input)).await {
+      Ok((query, options)) => match resolve_optional_runner_window(&runner, &input).await {
         Err(error) => Err(step_failure("WindowService/ResolveWindow", error)),
         Ok(window) => {
           let response = wait_for_selected_text(
@@ -525,11 +524,8 @@ async fn invoke_selected(input: crate::InvokeCommandInput, daemon: SelectedDaemo
           .map(|value| value.parse::<usize>().map_err(|error| format!("window.clickText has invalid --index: {error}")))
           .transpose()?
           .unwrap_or(0);
-        let resolved = runner
-          .windows()
-          .resolve(selected_window_selector(&input))
-          .await
-          .map_err(|error| step_failure("WindowService/ResolveWindow", error))?;
+        let resolved =
+          resolve_optional_runner_window(&runner, &input).await.map_err(|error| step_failure("WindowService/ResolveWindow", error))?;
         let resolved_window = resolved.resource().clone();
         let recognized = resolved.find_text(query.clone()).await.map_err(|error| step_failure("WindowService/FindWindowText", error))?;
         let matches = recognized.matches;
@@ -991,6 +987,20 @@ async fn execute_window_mutation(
     (None, None) => window.focus().await.map_err(|error| step_failure("WindowService/FocusWindow", error))?,
   };
   crate::commands::window::window_mutation_output(window.resource(), &result).map_err(Into::into)
+}
+
+/// Resolves an optional `app:` (optionally by title) or `window:` target
+/// through the Runner for window observation and OCR commands.
+async fn resolve_optional_runner_window(
+  runner: &auv::client::runner::RunnerClient,
+  input: &crate::InvokeCommandInput,
+) -> Result<auv::client::runner::WindowClient, crate::InvokeFailure> {
+  let windows = runner.windows();
+  match input.target.as_ref() {
+    Some(crate::ExecutionTarget::Window { id }) => Ok(windows.get(id).await?),
+    Some(crate::ExecutionTarget::Application { .. }) | None => Ok(windows.resolve(selected_window_selector(input)).await?),
+    Some(crate::ExecutionTarget::Display { .. }) => unreachable!("target validated"),
+  }
 }
 
 /// Resolves an `app:` (optionally by title) or `window:` target through the
