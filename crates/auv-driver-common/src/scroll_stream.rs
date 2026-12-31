@@ -6,7 +6,7 @@
 //! bounds how long delivery continues without fresh caller input. See
 //! `docs/ai/references/driver/2026-10-06-scroll-motion-design.md`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,7 @@ struct ControlState {
 #[derive(Clone, Debug)]
 pub struct ScrollStreamControl {
   state: Arc<Mutex<ControlState>>,
+  changed: Arc<Condvar>,
 }
 
 impl Default for ScrollStreamControl {
@@ -151,6 +152,7 @@ impl ScrollStreamControl {
         stop: false,
         cancel: false,
       })),
+      changed: Arc::new(Condvar::new()),
     }
   }
 
@@ -167,9 +169,11 @@ impl ScrollStreamControl {
     self.state.lock().unwrap().stop = true;
   }
 
-  /// Ends delivery at the next sample without ramping.
+  /// Wakes a sleeping stream and ends delivery without ramping.
   pub fn cancel(&self) {
-    self.state.lock().unwrap().cancel = true;
+    let mut state = self.state.lock().unwrap();
+    state.cancel = true;
+    self.changed.notify_all();
   }
 }
 
@@ -203,21 +207,43 @@ pub fn run_window_scroll_stream<W: WindowInput + ?Sized>(
     settle: Duration::ZERO,
     ..options.clone()
   };
-  let reason = loop {
-    next_tick += period;
-    wait_until(next_tick, "scroll motion")?;
-    let now = Instant::now();
-    let (target, ending) = {
-      let state = control.state.lock().unwrap();
-      if state.cancel {
-        break ScrollStreamStopReason::Cancelled;
+  let cancellation = current_input_cancellation();
+  if let Some(cancellation) = &cancellation {
+    let state = Arc::downgrade(&control.state);
+    let changed = Arc::downgrade(&control.changed);
+    cancellation.register_wakeup(move || {
+      if let (Some(state), Some(changed)) = (state.upgrade(), changed.upgrade()) {
+        let _guard = state.lock().unwrap();
+        changed.notify_all();
       }
+    });
+  }
+  let reason = 'samples: loop {
+    next_tick += period;
+    let (now, target, ending) = {
+      let mut state = control.state.lock().unwrap();
+      loop {
+        if cancellation.as_ref().is_some_and(|cancellation| cancellation.is_cancelled()) {
+          return Err(invalid("scroll motion cancelled"));
+        }
+        if state.cancel {
+          break 'samples ScrollStreamStopReason::Cancelled;
+        }
+        let remaining = next_tick.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+          break;
+        }
+        // Both explicit and transport cancellation notify under this mutex,
+        // so neither can be lost between its flag check and this wait.
+        state = control.changed.wait_timeout(state, remaining).unwrap().0;
+      }
+      let now = Instant::now();
       if state.stop {
-        (ScrollVelocity::ZERO, Some(ScrollStreamStopReason::Stopped))
+        (now, ScrollVelocity::ZERO, Some(ScrollStreamStopReason::Stopped))
       } else if now.duration_since(state.renewed) > stream.lease {
-        (ScrollVelocity::ZERO, Some(ScrollStreamStopReason::LeaseExpired))
+        (now, ScrollVelocity::ZERO, Some(ScrollStreamStopReason::LeaseExpired))
       } else {
-        (state.target, None)
+        (now, state.target, None)
       }
     };
     let dt = now.duration_since(last).as_secs_f64();
