@@ -4,18 +4,6 @@ import CoreGraphics
 import Darwin
 import Foundation
 
-private func boundsDict(_ value: NSDictionary?) -> [String: Int64]? {
-  guard let value else { return nil }
-  var rect = CGRect.zero
-  guard CGRectMakeWithDictionaryRepresentation(value, &rect) else { return nil }
-  return [
-    "x": Int64(rect.origin.x.rounded()),
-    "y": Int64(rect.origin.y.rounded()),
-    "width": Int64(rect.size.width.rounded()),
-    "height": Int64(rect.size.height.rounded())
-  ]
-}
-
 func list_displays() -> NativeDisplayListResponse {
   // Frames stay in Cocoa coordinates (bottom-left origin, y up) in
   // `NSScreen.screens` order; the first screen is the primary display.
@@ -44,21 +32,25 @@ func list_displays() -> NativeDisplayListResponse {
     let frame = screen.frame
     let visibleFrame = screen.visibleFrame
     let scaleFactor = screen.backingScaleFactor
+    // Validate the whole row before appending to the parallel response vectors.
+    guard let bounds = roundedBounds(frame), let visible = roundedBounds(visibleFrame),
+          let pixelWidth = finiteRoundedInt64(frame.width * scaleFactor),
+          let pixelHeight = finiteRoundedInt64(frame.height * scaleFactor) else { continue }
 
     ids.append(Int64(displayId))
     mainFlags.append(CGDisplayIsMain(displayId) != 0)
     builtInFlags.append(CGDisplayIsBuiltin(displayId) != 0)
-    boundsXValues.append(Int64(frame.origin.x.rounded()))
-    boundsYValues.append(Int64(frame.origin.y.rounded()))
-    boundsWidthValues.append(Int64(frame.width.rounded()))
-    boundsHeightValues.append(Int64(frame.height.rounded()))
-    visibleXValues.append(Int64(visibleFrame.origin.x.rounded()))
-    visibleYValues.append(Int64(visibleFrame.origin.y.rounded()))
-    visibleWidthValues.append(Int64(visibleFrame.width.rounded()))
-    visibleHeightValues.append(Int64(visibleFrame.height.rounded()))
+    boundsXValues.append(bounds.x)
+    boundsYValues.append(bounds.y)
+    boundsWidthValues.append(bounds.width)
+    boundsHeightValues.append(bounds.height)
+    visibleXValues.append(visible.x)
+    visibleYValues.append(visible.y)
+    visibleWidthValues.append(visible.width)
+    visibleHeightValues.append(visible.height)
     scaleFactors.append(Double(scaleFactor))
-    pixelWidthValues.append(Int64((frame.width * scaleFactor).rounded()))
-    pixelHeightValues.append(Int64((frame.height * scaleFactor).rounded()))
+    pixelWidthValues.append(pixelWidth)
+    pixelHeightValues.append(pixelHeight)
   }
 
   return NativeDisplayListResponse(
@@ -165,13 +157,15 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
 
   var applications: [Int: NSRunningApplication?] = [:]
   func application(_ pid: Int) -> NSRunningApplication? {
+    guard let processId = pid_t(exactly: pid) else { return nil }
     if let cached = applications[pid] { return cached }
-    let app = NSRunningApplication(processIdentifier: pid_t(pid))
+    let app = NSRunningApplication(processIdentifier: processId)
     applications[pid] = app
     return app
   }
   var axStates: [Int: [Int64: WindowAxState]] = [:]
   func axState(_ pid: Int, _ windowNumber: Int64) -> WindowAxState? {
+    guard let processId = pid_t(exactly: pid) else { return nil }
     if axStates[pid] == nil {
       // NOTICE(window-list-ax-latency): the first AX message to a process costs
       // about 10-40 ms. Only regular (Dock) applications own user windows, so
@@ -180,7 +174,7 @@ func list_windows(request: NativeWindowListRequest) -> NativeWindowListResponse 
       // `NSRunningApplication(processIdentifier:)` can transiently miss a
       // live app on worker threads (see `inputProcessIsRunning`).
       let isRegular = application(pid).map { $0.activationPolicy == .regular } ?? true
-      axStates[pid] = isRegular ? windowAxStates(pid: pid_t(pid)) : [:]
+      axStates[pid] = isRegular ? windowAxStates(pid: processId) : [:]
     }
     return axStates[pid]?[windowNumber]
   }
@@ -495,7 +489,10 @@ func window_server_frame(window_number: Int64) -> NativeWindowServerFrameRespons
         let bounds = window[kCGWindowBounds as String] as? NSDictionary
   else { return missing }
   var rect = CGRect.zero
-  guard CGRectMakeWithDictionaryRepresentation(bounds, &rect) else { return missing }
+  guard CGRectMakeWithDictionaryRepresentation(bounds, &rect),
+        !rect.isNull, !rect.isInfinite,
+        rect.origin.x.isFinite, rect.origin.y.isFinite,
+        rect.size.width.isFinite, rect.size.height.isFinite else { return missing }
   return NativeWindowServerFrameResponse(
     found: true,
     x: Double(rect.origin.x),
