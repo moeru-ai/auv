@@ -473,10 +473,29 @@ mod no_steal_tests {
   }
 
   #[test]
-  fn foreground_activation_targets_bundleless_windows_by_pid() {
-    let script = foreground_activation_script(&sample_window()).expect("foreground activation script");
+  fn foreground_activation_preserves_legacy_pidless_windows() {
+    let mut window = sample_window();
+    window.process_id = None;
+    window.app_name = Some("Example".into());
+    assert_eq!(foreground_activation_script(&window).unwrap(), r#"tell application "Example" to activate"#);
+    window.application_id = Some("com.example.app".into());
+    assert_eq!(foreground_activation_script(&window).unwrap(), r#"tell application id "com.example.app" to activate"#);
+  }
 
-    assert_eq!(script, "tell application \"System Events\" to set frontmost of first application process whose unix id is 123 to true");
+  // https://github.com/moeru-ai/auv/issues/482
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn foreground_activation_reports_exited_bundleless_owner_482() {
+    // System Events could not distinguish an exited PID from a live app missing from its process list.
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let mut window = sample_window();
+    window.process_id = Some(pid);
+
+    let error = activate_app_for_window(&window).unwrap_err().to_string();
+    assert!(error.contains(&format!("process {pid} is no longer running")), "{error}");
+    assert!(!error.contains("-1719"));
   }
 
   #[test]

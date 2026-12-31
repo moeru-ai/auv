@@ -184,3 +184,20 @@ fn decode_window_mutation_response_maps_native_error() {
 
   assert_eq!(error, "macos native mutate_window failed: target AX window was not found; recovery=refresh the window list and retry");
 }
+
+// https://github.com/moeru-ai/auv/issues/482
+#[cfg(target_os = "macos")]
+#[test]
+fn activation_rejects_live_non_gui_process_482() {
+  use std::process::{Command, Stdio};
+
+  // Keep a non-GUI process alive until both PID-bound activation routes return.
+  let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+  let pid = child.id();
+  let result = activate_input_process(i64::from(pid));
+  child.wait().unwrap();
+
+  let error = result.unwrap_err();
+  assert!(error.contains(&format!("could not activate process {pid}")), "{error}");
+  assert!(error.contains("AXFrontmost") && error.contains("AppKit"), "{error}");
+}

@@ -536,6 +536,19 @@ pub fn validate_input_target(pid: i64, number: i64, require_window_focus: bool) 
   }
 }
 
+/// Request activation of this PID only. Input still requires focus confirmation.
+pub(crate) fn activate_input_process(pid: i64) -> AuvResult<()> {
+  #[cfg(target_os = "macos")]
+  {
+    super::input::action_result("activate_input_process", super::binding::ffi::activate_input_process(pid))
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    let _ = pid;
+    Err("input process activation is unavailable".into())
+  }
+}
+
 pub fn confirm_input_focus(pid: i64, number: i64) -> AuvResult<()> {
   #[cfg(target_os = "macos")]
   {
