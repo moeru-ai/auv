@@ -76,3 +76,5 @@ tempfile = "3"
 # An in-process compositor for Wayland client tests; no live display needed.
 wayland-protocols = { version = "0.32", features = ["client", "server", "unstable"] }
 wayland-server = "0.31"
+# A peer-to-peer connection serves D-Bus fixtures without a bus daemon.
+zbus = { version = "5.19", features = ["p2p"] }

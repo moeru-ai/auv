@@ -15,6 +15,13 @@ const ACCESSIBLE_IFACE: &str = "org.a11y.atspi.Accessible";
 const ACTION_IFACE: &str = "org.a11y.atspi.Action";
 const COMPONENT_IFACE: &str = "org.a11y.atspi.Component";
 const SELECTION_IFACE: &str = "org.a11y.atspi.Selection";
+/// `GetRole` numbers (`AtspiRole`, `atspi/atspi-constants.h`) of the top-level
+/// windows `list_windows` reports: alert, dialog, file chooser, frame, window.
+///
+/// NOTICE(linux-atspi-role-name): the number is the AT-SPI contract, while
+/// `GetRoleName` is toolkit text. GTK 4.12 to 4.16 name every `GtkWindow`
+/// "application" and still answer FRAME here (`gtk_atspi_role_for_context`).
+const WINDOW_ROLES: [u32; 5] = [2, 16, 19, 23, 69];
 const STATE_ACTIVE: u32 = 1;
 const STATE_FOCUSED: u32 = 12;
 const COORD_TYPE_SCREEN: u32 = 0;
@@ -104,21 +111,30 @@ struct Accessible {
 }
 
 pub fn list_windows() -> DriverResult<Vec<Window>> {
-  let connection = connect()?;
+  list_windows_on(&connect()?)
+}
+
+fn list_windows_on(connection: &Connection) -> DriverResult<Vec<Window>> {
   let root = ObjectRef {
     dest: REGISTRY_DEST.to_string(),
     path: ROOT_PATH.to_string(),
   };
-  let applications = children(&connection, &root)?
+  let applications = children(connection, &root)?
     .into_iter()
-    .filter_map(|reference| application(&connection, reference).transpose())
+    .filter_map(|reference| application(connection, reference).transpose())
     .collect::<DriverResult<Vec<_>>>()?;
   let mut windows = Vec::new();
 
   for app in &applications {
-    for child in children(&connection, &app.reference)? {
-      let accessible = accessible(&connection, child)?;
-      if matches!(accessible.role.as_str(), "window" | "frame" | "dialog") && rect_has_area(accessible.bounds) {
+    for child in children(connection, &app.reference)? {
+      let role: u32 = accessible_proxy(connection, &child)?
+        .call("GetRole", &())
+        .map_err(|error| backend(format!("failed to read AT-SPI role number: {error}")))?;
+      if !WINDOW_ROLES.contains(&role) {
+        continue;
+      }
+      let accessible = accessible(connection, child)?;
+      if rect_has_area(accessible.bounds) {
         // Only the first active window is main, matching `active_window`, even
         // if a toolkit leaves a stale ACTIVE state on another window.
         let is_main = accessible.active && !windows.iter().any(|window: &Window| window.is_main);
@@ -134,7 +150,7 @@ pub fn list_windows() -> DriverResult<Vec<Window>> {
   {
     first.is_main = true;
   }
-  apply_shell_stage_window_origins(&connection, &applications, &mut windows);
+  apply_shell_stage_window_origins(connection, &applications, &mut windows);
 
   Ok(windows)
 }
