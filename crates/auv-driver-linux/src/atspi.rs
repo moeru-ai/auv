@@ -7,6 +7,7 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 use crate::error::{backend, invalid_input};
+use crate::native::sway_ipc::{SwayView, bind_view};
 
 pub const WINDOW_REF_PREFIX: &str = "atspi:";
 const REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
@@ -142,6 +143,11 @@ fn list_windows_on(connection: &Connection) -> DriverResult<Vec<Window>> {
       }
     }
   }
+  if let Some(socket) = std::env::var_os("SWAYSOCK").filter(|socket| !socket.is_empty())
+    && let Ok(views) = crate::native::sway_ipc::views(std::path::Path::new(&socket))
+  {
+    apply_sway_views(&mut windows, &views, |reference| process_id_on(&connection, reference).ok());
+  }
   // The active (keyboard-focused) top-level window is the main one, so a
   // modal dialog wins over the frame behind it. When no listed window is
   // active, the first window stays main as before.
@@ -194,8 +200,11 @@ pub fn active_window() -> DriverResult<Option<Window>> {
 /// a proxy, so the bus reports the proxy's pid; binding by it then finds no
 /// compositor view and fails as not found rather than binding another window.
 pub fn process_id(reference: &ObjectRef) -> DriverResult<u32> {
-  let connection = connect()?;
-  let bus = Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+  process_id_on(&connect()?, reference)
+}
+
+fn process_id_on(connection: &Connection, reference: &ObjectRef) -> DriverResult<u32> {
+  let bus = Proxy::new(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
     .map_err(|error| backend(format!("failed to create AT-SPI bus daemon proxy: {error}")))?;
   bus
     .call("GetConnectionUnixProcessID", &(reference.dest.as_str(),))
@@ -565,6 +574,35 @@ fn window_from_accessible(app: &Application, accessible: &Accessible, is_main: b
       is_focused: Some(accessible.active),
       ..WindowState::default()
     },
+  }
+}
+
+/// Gives every titled window the content box and visibility of its Sway view.
+///
+/// NOTICE(linux-sway-window-frame): a Wayland client does not know where the
+/// compositor put it, so AT-SPI reports every top-level window at `(0, 0)`.
+/// Sway knows the position. Its content box also leaves out the client-side
+/// shadow that GTK 3 counts into the AT-SPI size.
+///
+/// A window on a hidden workspace has a content box too, in a place where Sway
+/// shows other windows. It must not count as visible, or `window.capture` would
+/// return their pixels for it.
+///
+/// Other windows keep what AT-SPI reports. A popup menu has no title and no view
+/// of its own, and `bind_view` would give it the view of its application.
+///
+/// TODO(linux-sway-window-title): a window whose AT-SPI name is not its title
+/// also keeps its `(0, 0)` origin; GTK 3 names a message dialog after its type
+/// ("Question"). Pairing the last unmatched window and view of a process would
+/// place it, but would not prove that they are the same window. Revisit when a
+/// workflow needs these dialogs on Sway.
+fn apply_sway_views(windows: &mut [Window], views: &[SwayView], process_id: impl Fn(&ObjectRef) -> Option<u32>) {
+  for window in windows.iter_mut().filter(|window| window.title.is_some()) {
+    let pid = ObjectRef::decode(&window.reference.id).ok().and_then(|reference| process_id(&reference));
+    if let Some(view) = pid.and_then(|pid| bind_view(window, pid, views).ok()) {
+      window.frame = view.content;
+      window.is_visible = view.visible;
+    }
   }
 }
 

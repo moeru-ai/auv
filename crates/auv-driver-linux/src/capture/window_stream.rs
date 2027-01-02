@@ -18,15 +18,13 @@ use std::sync::Arc;
 use auv_driver_common::DriverError;
 #[cfg(target_os = "linux")]
 use auv_driver_common::error::DriverResult;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use auv_driver_common::window::Window;
 #[cfg(target_os = "linux")]
 use auv_driver_common::{CaptureStream, FrameSink, StreamConfig};
 
-#[cfg(any(target_os = "linux", test))]
-use crate::error::{invalid_input, not_found};
-#[cfg(any(target_os = "linux", test))]
-use crate::native::sway_ipc::SwayView;
+#[cfg(target_os = "linux")]
+use crate::native::sway_ipc::bind_view;
 
 /// Opens a stream of `window`'s own content (see the module docs).
 #[cfg(target_os = "linux")]
@@ -36,8 +34,14 @@ pub(crate) fn open_window_stream(window: &Window, config: StreamConfig, sink: Ar
   let pid = crate::atspi::process_id(&reference)?;
   let views = crate::native::sway_ipc::views(&socket)?;
   let view = bind_view(window, pid, &views)?;
+  let Some(identifier) = view.toplevel_identifier.clone() else {
+    return Err(DriverError::unsupported_with_recovery(
+      "window capture stream on this Sway version",
+      "Sway names the toplevel of a window since 1.11 and captures it since 1.12; stream the window's display",
+    ));
+  };
   let target = crate::native::toplevel_capture::ToplevelTarget {
-    identifier: view.toplevel_identifier.clone(),
+    identifier,
     content: view.content,
     position: auv_driver_common::Position::in_window(&window.reference, auv_driver_common::WindowPoint::new(0.0, 0.0)),
   };
@@ -86,44 +90,6 @@ fn sway_socket(sway_socket: Option<std::ffi::OsString>, current_desktop: Option<
       "only Sway can name the toplevel of an AT-SPI window; stream the window's display",
     )
   })
-}
-
-/// The Sway view that shows `window`, whose AT-SPI connection belongs to
-/// process `pid`: the view of that process, narrowed by exact title when the
-/// window has one. A titled window must match a view's title even when the
-/// process has one view, so an AT-SPI window that is not that toplevel never
-/// binds to the process's main view. An untitled window binds only when its
-/// process has exactly one view.
-///
-/// Geometry is never used: an AT-SPI window on Wayland does not know its
-/// screen position, and similar geometry does not prove identity. Two views
-/// of one process with the same title cannot be told apart and fail as
-/// ambiguous instead of streaming either.
-#[cfg(any(target_os = "linux", test))]
-fn bind_view<'a>(window: &Window, pid: u32, views: &'a [SwayView]) -> auv_driver_common::error::DriverResult<&'a SwayView> {
-  let of_process = views.iter().filter(|view| view.pid == pid).collect::<Vec<_>>();
-  if of_process.is_empty() {
-    return Err(not_found(format!("Sway view of process {pid} for window {}", window.reference.id)));
-  }
-  let title = window.title.as_deref().filter(|title| !title.trim().is_empty());
-  let matching = match title {
-    Some(title) => of_process.iter().copied().filter(|view| view.title.as_deref() == Some(title)).collect::<Vec<_>>(),
-    None => of_process.clone(),
-  };
-  match matching.as_slice() {
-    [view] => Ok(view),
-    [] => Err(not_found(format!(
-      "Sway view titled {:?} of process {pid}; its views are titled {:?}",
-      title.unwrap_or_default(),
-      of_process.iter().map(|view| view.title.as_deref().unwrap_or_default()).collect::<Vec<_>>()
-    ))),
-    several => Err(invalid_input(format!(
-      "{} Sway views of process {pid} match window {} ({:?}); they cannot be told apart",
-      several.len(),
-      window.reference.id,
-      title
-    ))),
-  }
 }
 
 #[cfg(test)]
