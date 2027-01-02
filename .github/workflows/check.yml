@@ -21,15 +21,15 @@ jobs:
     name: release tooling
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: scripts/tests/render-homebrew-formula
 
   proto-naming:
     name: proto method naming
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
       # The config enables only method-naming rules; see proto/api-linter.yaml.
@@ -43,8 +43,8 @@ jobs:
     name: python checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: prefix-dev/setup-pixi@v0.10.0
+      - uses: actions/checkout@v7
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: v0.73.0
           cache: true
@@ -71,7 +71,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       # NOTICE(ci-disk): the hosted Ubuntu image ships toolchains this job
@@ -167,7 +167,7 @@ jobs:
     # missing from crates.io; this checks all of them.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
@@ -187,11 +187,11 @@ jobs:
           - windows-2025
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Set up Buf
         uses: bufbuild/buf-action@v1
         with:
-          version: "1.71.0"
+          version: "1.76.0"
           setup_only: true
       - name: Install yq
         if: runner.os == 'Windows'

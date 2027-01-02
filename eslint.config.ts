@@ -19,6 +19,7 @@ export default defineConfig({
     '**/drizzle/**',
     '**/.astro/**',
     'docs/**',
+    'evals/auv-base/results/**', // Generated receipts and browser profiles (evals/auv-base/.gitignore).
     '.agents/**',
     '.worktrees/**',
     '.github/**',

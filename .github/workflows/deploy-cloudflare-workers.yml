@@ -21,16 +21,16 @@ jobs:
       name: Playground Production
       url: https://auv.moeru.ai/
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Set up Buf
         uses: bufbuild/buf-action@v1
         with:
-          version: "1.71.0"
+          version: "1.76.0"
           setup_only: true
       - uses: pnpm/action-setup@v6
         with:
           run_install: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
           cache: pnpm

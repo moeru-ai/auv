@@ -23,7 +23,7 @@ jobs:
     name: Update Homebrew tap
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Require the Homebrew tap token
         env:
