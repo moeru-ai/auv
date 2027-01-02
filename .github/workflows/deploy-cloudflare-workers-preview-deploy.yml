@@ -17,7 +17,7 @@ jobs:
       contents: read
     steps:
       - name: Download preview metadata
-        uses: dawidd6/action-download-artifact@v19
+        uses: dawidd6/action-download-artifact@v28
         with:
           workflow_conclusion: success
           run_id: ${{ github.event.workflow_run.id }}
@@ -69,7 +69,7 @@ jobs:
       deployments: write
     steps:
       - name: Download preview metadata
-        uses: dawidd6/action-download-artifact@v19
+        uses: dawidd6/action-download-artifact@v28
         with:
           workflow_conclusion: success
           run_id: ${{ github.event.workflow_run.id }}
@@ -98,6 +98,7 @@ jobs:
           ].join('\n'))
           NODE
       - name: Checkout pull request
+        # NOTICE: checkout v7 blocks fork refs on workflow_run. Upgrade once preview builds move to pull_request.
         uses: actions/checkout@v6
         with:
           repository: ${{ steps.meta.outputs.REPO_FULL_NAME }}
@@ -107,12 +108,12 @@ jobs:
       - name: Set up Buf
         uses: bufbuild/buf-action@v1
         with:
-          version: "1.71.0"
+          version: "1.76.0"
           setup_only: true
       - uses: pnpm/action-setup@v6
         with:
           run_install: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
           cache: pnpm
